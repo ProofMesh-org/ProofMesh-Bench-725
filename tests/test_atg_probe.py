@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -20,7 +19,9 @@ class TestATGProbeIntegrity(unittest.TestCase):
         }
         for label, path in files.items():
             with self.subTest(label=label):
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                raw = path.read_bytes()
+                self.assertNotIn(b"\r\n", raw)
+                digest = hashlib.sha256(raw).hexdigest()
                 self.assertEqual(digest, PROBE_SHA256[label])
 
     def test_actual_pinned_source_and_declaration_hashes(self) -> None:

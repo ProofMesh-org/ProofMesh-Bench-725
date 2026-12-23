@@ -26,8 +26,8 @@ DECL_SHA256 = {
     "leakage_factor_bound": "197a419bdad0241f447912a705070b06b8661772c9ef582b7621c752971b7498",
 }
 PROBE_SHA256 = {
-    "positive": "bdc99951a8e14ba9097ac715a9f920eb81cfa1fcd7653b71340b004844423151",
-    "negative": "97d235a40f33f7ffa7d22afa6be4315cc21d62c7c3ff7ef6276d2ef6469b5fa4",
+    "positive": "a8c87287c06df62053f3084079d35d0706e504b5dde497fbc6775a3c7ee6e0d5",
+    "negative": "1ef1ddcefbcc73b9e22a8d8acddde87324286290b0beb61a987a0ae60ae49c7f",
     "dependencies": "ac83bc60d1b2927baa9511a0537efdf70c2216c66a1518fd3a7591f44c451a14",
 }
 AXIOM_ALLOWLIST = {"propext", "Classical.choice", "Quot.sound"}

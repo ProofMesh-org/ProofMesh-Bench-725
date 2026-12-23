@@ -10,6 +10,10 @@
     "alpha_rank_split_sha256": "291ce6185efc8219fd638f6d5bd15d99b4971e679d56a62d3e4d3e57292e229c",
     "leakage_factor_bound_sha256": "197a419bdad0241f447912a705070b06b8661772c9ef582b7621c752971b7498"
   },
+  "probe_sha256": {
+    "positive": "a8c87287c06df62053f3084079d35d0706e504b5dde497fbc6775a3c7ee6e0d5",
+    "negative": "1ef1ddcefbcc73b9e22a8d8acddde87324286290b0beb61a987a0ae60ae49c7f"
+  },
   "freshly_compiled_alpha_leakage_olean_sha256": "5a8fd012961bb04316719abbff8e3b96effd3353a0d6b0fab22665c7fb382bda",
   "positive_consumer": {
     "returncode": 0,
