@@ -234,6 +234,7 @@ def audit(pin_root: Path, lean_arg: str) -> tuple[dict[str, Any], int]:
         receipt["status"] = "rejected_probe_tampering"
         receipt["error"] = "fixed dependency extractor hash mismatch"
         return receipt, 3
+    receipt["probe_sha256"] = dict(PROBE_SHA256)
 
     env = os.environ.copy()
     env["PATH"] = str(Path(lean).resolve().parent) + os.pathsep + env.get("PATH", "")

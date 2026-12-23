@@ -23,7 +23,18 @@ python3 -m research.atg_probe.cli \
 
 CLI 只执行固定 Git HEAD 与 manifest 下的已固定 AlphaLeakage 源、仓内固定 consumer/negative probe 和固定依赖提取器。它不运行 `lake`，不加载任意外部 `lakefile`，也不运行用户可替换的 Lean probe。用 `git` 复核主仓及已检出 manifest package HEAD；检查原文整文件和两个声明字节摘要；将源声明重新编译到临时 olean；在依赖闭包中检查 theorem root/module、公理集合与 consumer 目标类型。完整 receipt 由 `--out` 写出，stdout 只显示摘要。
 
-退出码 `0` 表示正向 consumer、目标改写负控和依赖/公理检查都通过；`1` 表示编译/验证失败；`2` 表示输入缺失或工具链版本不符，回执状态为 `unverified_*`；`3` 表示 pin、源或探针摘要不符而拒绝。
+Issue #39 的统一入口在同一命令中先运行上述真实 Lean consumer audit，再运行 M3 合成候选的 V4/V5 API gate，并写入绑定 task、claim、slot、pin、声明、probe 和审计证据的回执：
+
+```sh
+python3 -m research.atg_k10_d9.check \
+  --atg-root "$ATG_PIN" \
+  --lean "$LEAN437" \
+  --out /tmp/issue39-k10-d9-receipt.json
+```
+
+统一入口只有在退出码、正向类型检查、负向目标位置拒绝、两条依赖摘要、pin/声明/probe 摘要全部匹配时，才标记 consumer verification 为 `verified`；缺失证据保持未验证或拒绝绑定。M3 结果是该候选输入上的 API gate 诊断，不是 Lean 证明，也不代表真实 pinned atlas provenance dispatch 已完成。V4 与 V5 分别报告实际 gate 结果；现有 fixture 的 blocked 结果不能外推为其他 route 可派发。
+
+统一入口的外层退出码只有 `0` 和 `1`：仅当 consumer 消费核验与 formal 回归都成功时返回 `0`，否则返回 `1`。V4/V5 的预期阻断会如实列在摘要中，不会单独导致外层失败。内部 `research.atg_probe.cli` 探针保留自己的 `0/1/2/3`：依次表示通过、编译/验证失败、输入缺失或工具链不符、pin/源/probe 摘要被拒绝；外层回执会保留该内部结果。
 
 ## 输入缺失与信任边界
 
