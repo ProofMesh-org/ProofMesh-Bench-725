@@ -414,6 +414,50 @@ class TestFreezeScoreVerify(unittest.TestCase):
         self.assertEqual(report["summary"]["tokens_used_actual"], 555)
         self.assertEqual(report["summary"]["tokens_estimated_separate"], 100)
 
+    def test_swapped_pack_goal_or_order_is_rejected_even_with_recomputed_digest(self):
+        """复审回归：换目标或只反转题序，重算 pack 摘要，再冻结/评分/复算——不得当有效成绩。"""
+        for mutate in ("goal", "order"):
+            with self.subTest(mutate=mutate):
+                pack = copy.deepcopy(self.docs["pack"])
+                if mutate == "goal":
+                    pack["items"][0]["task"]["goal"] = "Different goal"
+                else:
+                    pack["items"] = list(reversed(pack["items"]))
+                pack["pack_sha256"] = publish.pack_digest(pack)
+                # 冻结必须拒绝错配包（保管端按承诺与固定发布策略重建投影）
+                with self.assertRaises(BlindError):
+                    freeze_responses(
+                        self.docs["responses"], pack, now=NOW, bundle=self.docs["bundle"], commitment=self.docs["commitment"]
+                    )
+                # 即使强行用错配包做出冻结回执，评分也必须判不完整
+                frozen_bad = copy.deepcopy(self.docs["frozen"])
+                frozen_bad["pack_sha256"] = pack["pack_sha256"]
+                report = score.score_run(self.docs["bundle"], self.docs["commitment"], pack, frozen_bad, self.docs["responses"])
+                self.assertFalse(report["integrity_ok"])
+                self.assertTrue(any("pack_mismatch" in i for i in report["integrity_issues"]))
+                self.assertEqual(report["summary"]["verdict_counts"]["correct"], 0)
+                self.assertEqual(report["summary"]["verdict_counts"]["tampered"], len(report["items"]))
+                # 复算：同一错配包 + 同一错配报告不得 ok
+                verified = verify_run(self.docs["bundle"], self.docs["commitment"], pack, frozen_bad, self.docs["responses"], report)
+                self.assertFalse(verified["ok"])
+                self.assertFalse(verified["checks"]["pack_projection_ok"])
+
+    def test_publish_policy_is_traceable_and_normal_publish_passes(self):
+        """正常发布（含/不含 unqualified 两种策略）可复算；策略由包内容可追溯。"""
+        bundle, commitment = self.docs["bundle"], self.docs["commitment"]
+        for include in (False, True):
+            pack = publish.build_public_pack(bundle, commitment, include_unqualified=include)
+            self.assertEqual(publish.published_policy(pack, bundle), include)
+            self.assertEqual(publish.pack_mismatch_reasons(pack, bundle, commitment), [])
+            frozen = freeze_responses(self.docs["responses"], pack, now=NOW, bundle=bundle, commitment=commitment)
+            self.assertEqual(frozen["pack_sha256"], pack["pack_sha256"])
+            # 包内含未定题则未定题不可测；不含则未定题不在包内但作答仍会出现在报告里
+            report = score.score_run(bundle, commitment, pack, frozen, self.docs["responses"])
+            self.assertTrue(report["integrity_ok"], report["integrity_issues"])
+            verified = verify_run(bundle, commitment, pack, frozen, self.docs["responses"], report)
+            self.assertTrue(verified["ok"], verified["issues"])
+            self.assertTrue(verified["checks"]["pack_projection_ok"])
+
     def test_response_edited_after_freeze_is_tampered(self):
         edited = copy.deepcopy(self.docs["responses"])
         target = next(r for r in edited["responses"] if r["item_id"] == "syn-004")

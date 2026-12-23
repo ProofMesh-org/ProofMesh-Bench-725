@@ -5,15 +5,27 @@ from __future__ import annotations
 from typing import Any
 
 from .canonical import BlindError, digest_obj, utc_now
-from .publish import pack_digest
+from .publish import pack_digest, pack_mismatch_reasons
 from .validate import require_valid
 
 
-def freeze_responses(responses_doc: dict[str, Any], pack: dict[str, Any], *, now: str | None = None) -> dict[str, Any]:
+def freeze_responses(
+    responses_doc: dict[str, Any],
+    pack: dict[str, Any],
+    *,
+    now: str | None = None,
+    bundle: dict[str, Any] | None = None,
+    commitment: dict[str, Any] | None = None,
+    include_unqualified: bool | None = None,
+) -> dict[str, Any]:
     require_valid(responses_doc, "documents.schema.json", "responses document", "#/$defs/ResponsesDoc")
     require_valid(pack, "documents.schema.json", "public pack", "#/$defs/PublicPack")
     if pack["pack_sha256"] != pack_digest(pack):
         raise BlindError("public pack digest mismatch (pack edited after publishing)")
+    if bundle is not None and commitment is not None:
+        reasons = pack_mismatch_reasons(pack, bundle, commitment, include_unqualified=include_unqualified)
+        if reasons:
+            raise BlindError("public pack does not match the sealed bundle's published projection: " + "; ".join(reasons[:6]))
     responses = responses_doc["responses"]
     ids = [r["item_id"] for r in responses]
     if len(set(ids)) != len(ids):

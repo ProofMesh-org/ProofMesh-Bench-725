@@ -1,5 +1,6 @@
 {
   "commitment_sha256": "f6821dfb39b1b8605290aa41e867035c70b3970f841f81a433c935599b583133",
+  "include_unqualified": true,
   "item_count": 10,
   "items": [
     {
@@ -154,7 +155,7 @@
       }
     }
   ],
-  "pack_sha256": "bd8e0ccea389b68b467e5e5c5b0a1fd1053e949fcca4faf1fb1a101fe1943d42",
+  "pack_sha256": "727f760475f8c5e9a63c5312bb7f3540cb867076eafadf39d3c11ecd2fece70b",
   "profile": "synthetic-demo",
   "schema": "pm-blind/public-pack/v1",
   "set_id": "syn-demo-0",

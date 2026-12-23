@@ -113,6 +113,12 @@ Windows 上把 `python3` 换成 `python`。
 提示、证明正文、声明名、检索索引、缓存都在扫描范围内；发现项带文件名、行号、题号与类别。
 名字词元有一张通用词停用表（常见数学词与本工具词表）；命中通用词之外的发现项须由保管人逐条判断。
 
+## 6a. 公开包必须来自本份封存母版（复审修复）
+
+- 公开包带 `include_unqualified`（发布策略，随包摘要承诺），可追溯“未定题是否发布”。
+- `freeze`（给出 `--bundle/--commitment` 时）、`score`、`verify` 都按承诺与固定发布策略从封存包**重建**候选可见投影与题序，逐项核对实际包：题面、题集、题序、`commitment_sha256`、`item_count`、`pack_sha256` 任一不符即判 `pack_mismatch`（冻结拒绝；评分整包 `integrity_ok=false`、逐题 `tampered`；复算 `pack_projection_ok=false`、`ok=false`）。即使重算 `pack_sha256`，换目标或反转题序仍被拒绝。
+- 评分与复算不再只比较公开包自身与冻结摘要。
+
 ## 7. 评分口径
 
 逐题判定（互斥）：

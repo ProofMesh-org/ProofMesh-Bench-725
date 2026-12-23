@@ -2,6 +2,7 @@
   "checks": {
     "commitment_ok": false,
     "frozen_ok": true,
+    "pack_projection_ok": false,
     "report_digest_ok": true,
     "report_references_ok": true,
     "score_recompute_ok": false
@@ -14,15 +15,15 @@
   "ok": false,
   "recomputed_verdicts": {
     "syn-001": "tampered",
-    "syn-002": "missing_premise",
-    "syn-003": "false_accept",
-    "syn-004": "correct",
-    "syn-005": "refused",
-    "syn-006": "unmeasurable",
-    "syn-007": "unmeasurable",
-    "syn-008": "unmeasurable",
-    "syn-009": "unmeasurable",
-    "syn-010": "wrong"
+    "syn-002": "tampered",
+    "syn-003": "tampered",
+    "syn-004": "tampered",
+    "syn-005": "tampered",
+    "syn-006": "tampered",
+    "syn-007": "tampered",
+    "syn-008": "tampered",
+    "syn-009": "tampered",
+    "syn-010": "tampered"
   },
   "run_id": "syn-run-001",
   "schema": "pm-blind/verify-report/v1",

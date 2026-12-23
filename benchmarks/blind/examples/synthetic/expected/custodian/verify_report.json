@@ -2,6 +2,7 @@
   "checks": {
     "commitment_ok": true,
     "frozen_ok": true,
+    "pack_projection_ok": true,
     "report_digest_ok": true,
     "report_references_ok": true,
     "score_recompute_ok": true

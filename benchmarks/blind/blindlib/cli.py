@@ -82,7 +82,13 @@ def _cmd_leak_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
-    frozen = freeze_responses(load_json(args.responses), load_json(args.pack), now=args.now)
+    bundle = load_json(args.bundle) if args.bundle else None
+    commitment = load_json(args.commitment) if args.commitment else None
+    if (bundle is None) != (commitment is None):
+        raise BlindError("--bundle and --commitment must be given together")
+    frozen = freeze_responses(
+        load_json(args.responses), load_json(args.pack), now=args.now, bundle=bundle, commitment=commitment
+    )
     dump_json(args.out, frozen)
     _emit({"frozen": args.out, "responses_sha256": frozen["responses_sha256"], "response_count": frozen["response_count"]})
     return EXIT_OK
@@ -163,10 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--include-unqualified", action="store_true")
     s.set_defaults(func=_cmd_leak_check)
 
-    s = sub.add_parser("freeze", help="冻结候选作答")
+    s = sub.add_parser("freeze", help="冻结候选作答（给出 --bundle/--commitment 时同时核对公开包来自本份封存母版）")
     s.add_argument("--responses", required=True)
     s.add_argument("--pack", required=True)
     s.add_argument("--out", required=True)
+    s.add_argument("--bundle", default=None, help="保管端封存包（可选；给出时按承诺与固定发布策略重建投影核对公开包）")
+    s.add_argument("--commitment", default=None, help="公开承诺（与 --bundle 同时给出）")
     s.add_argument("--now", default=None)
     s.set_defaults(func=_cmd_freeze)
 

@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from .canonical import BlindError, TOOL_VERSION, digest_obj, statement_key, statement_set
-from .publish import pack_digest
+from .publish import pack_digest, pack_mismatch_reasons
 from .seal import check_bundle_against_commitment
 from .validate import require_valid, validate_instance
 
@@ -122,9 +122,17 @@ def score_run(
         raise BlindError("frozen receipt and responses document belong to different runs")
 
     integrity_issues: list[str] = []
-    pack_ok = pack["pack_sha256"] == pack_digest(pack) and frozen["pack_sha256"] == pack["pack_sha256"]
+    projection_reasons = pack_mismatch_reasons(pack, bundle, commitment)
+    pack_ok = (
+        pack["pack_sha256"] == pack_digest(pack)
+        and frozen["pack_sha256"] == pack["pack_sha256"]
+        and not projection_reasons
+    )
     if not pack_ok:
-        integrity_issues.append("pack_mismatch: frozen receipt was made against a different or edited public pack")
+        detail = "; ".join(projection_reasons[:4]) if projection_reasons else "digest mismatch"
+        integrity_issues.append(
+            "pack_mismatch: frozen receipt was made against a different or edited public pack (" + detail + ")"
+        )
     responses = responses_doc["responses"]
     if frozen["responses_sha256"] != digest_obj(responses):
         integrity_issues.append("responses_sha256_mismatch: responses document differs from the frozen digest")
