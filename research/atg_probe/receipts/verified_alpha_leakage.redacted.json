@@ -1,0 +1,62 @@
+{
+  "schema": "atg-alpha-leakage-consumer/v1",
+  "status": "verified_consumer_probe",
+  "pin": {
+    "git_head": "74a700e63781b4368f17f884ac9e849b5e3b043a",
+    "lean_toolchain": "leanprover/lean4:v4.37.0",
+    "mathlib_rev": "435c53e99f12b8534ea80b5ca0248dc4d373ab29",
+    "mathlib_head": "435c53e99f12b8534ea80b5ca0248dc4d373ab29",
+    "source_sha256": "9cfbec42066b23bd5d9bfeeec87a32b51ad36b083d10b8c1b499326358100923",
+    "alpha_rank_split_sha256": "291ce6185efc8219fd638f6d5bd15d99b4971e679d56a62d3e4d3e57292e229c",
+    "leakage_factor_bound_sha256": "197a419bdad0241f447912a705070b06b8661772c9ef582b7621c752971b7498"
+  },
+  "freshly_compiled_alpha_leakage_olean_sha256": "5a8fd012961bb04316719abbff8e3b96effd3353a0d6b0fab22665c7fb382bda",
+  "positive_consumer": {
+    "returncode": 0,
+    "types_checked": [
+      "consumed_alpha_rank_split (n : Nat): (alphaRows 10 9 n).card = rank(flattenInt n) + (leakageRows 10 9 n).card",
+      "consumed_leakage_factor_bound {n p} (h : p ∈ leakageRows 10 9 n): ∃ r, Prime r ∧ r ∣ n-p ∧ r^19 ≤ (n-p)^9"
+    ],
+    "consumer_axioms": {
+      "consumed_alpha_rank_split": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "consumed_leakage_factor_bound": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    }
+  },
+  "transitive_dependencies": {
+    "alpha_rank_split": {
+      "count": 21623,
+      "names_sha256": "d9df7cde8fdd91c958a5d721f255cf57126f243347718500c39877cdec71f90a",
+      "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    },
+    "leakage_factor_bound": {
+      "count": 2412,
+      "names_sha256": "b9f49922a18bf07c08af7ece4747b912ec21f8d6ed2adefd9afbb7ce9948d03d",
+      "axioms": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "same_target_rewrite_negative": {
+    "target": "alpha_rank_split exact conclusion with k=10,d=9",
+    "returncode": 1,
+    "rejected": true,
+    "diagnostic_matches_target_line": true,
+    "diagnostic_mentions_locked_target": true
+  },
+  "absolute_paths_removed": true,
+  "trust_boundary": "The fixed AlphaLeakage source is compiled fresh; imported dependency oleans are trusted outputs from the pinned manifest build. The probe runs Lean directly and never executes Lake or a lakefile. This is not a sandbox for untrusted oleans or executables."
+}
