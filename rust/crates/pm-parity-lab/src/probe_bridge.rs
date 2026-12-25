@@ -38,6 +38,12 @@ use crate::{DataSplit, LabError, LabResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// CRLF-normalised SHA-256 of `probe_bridge.rs` (used by `pm-parity-daemon`
+/// without cross-crate relative parent `include_str!` paths).
+pub fn probe_bridge_source_sha256() -> String {
+    crate::sha256::sha256_normalized_hex(include_str!("probe_bridge.rs").as_bytes())
+}
+
 /// Frozen search split: two scales, each covering residues 0, 2 and 4 mod 6.
 pub const SEARCH_N: [u32; 6] = [10_000, 10_002, 10_004, 100_000, 100_002, 100_004];
 /// Frozen holdout split: three scales, each covering residues 0, 2 and 4 mod 6,

@@ -3416,11 +3416,13 @@ fn scales_json(samples: &[u32]) -> Value {
 
 fn engine_source_sha256() -> String {
     let mut material = String::new();
-    material.push_str(include_str!("gap_campaign.rs"));
+    material.push_str(&sha256_hex(&normalize_crlf(
+        include_str!("gap_campaign.rs").as_bytes(),
+    )));
     material.push('\n');
-    material.push_str(include_str!("../../pm-parity-lab/src/probe_bridge.rs"));
+    material.push_str(&pm_parity_lab::probe_bridge::probe_bridge_source_sha256());
     material.push('\n');
-    material.push_str(include_str!("../../pm-barrier-ledger/src/lib.rs"));
+    material.push_str(&pm_barrier_ledger::crate_source_sha256());
     sha256_hex(material.as_bytes())
 }
 

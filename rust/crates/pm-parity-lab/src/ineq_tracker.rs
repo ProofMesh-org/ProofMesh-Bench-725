@@ -7,24 +7,7 @@ use crate::{LabError, LabResult};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ReachabilityTier {
-    R0ClassicalEstablished,
-    R1KnownLocalReduction,
-    R2OpenOrUnprovedConjecture,
-    InsufficientEvidence,
-}
-
-impl ReachabilityTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReachabilityTier::R0ClassicalEstablished => "R0_classical_established",
-            ReachabilityTier::R1KnownLocalReduction => "R1_known_local_reduction",
-            ReachabilityTier::R2OpenOrUnprovedConjecture => "R2_open_or_unproved_conjecture",
-            ReachabilityTier::InsufficientEvidence => "insufficient_evidence",
-        }
-    }
-}
+pub use pm_barrier_ledger::ReachabilityTier;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AnalyticRule {

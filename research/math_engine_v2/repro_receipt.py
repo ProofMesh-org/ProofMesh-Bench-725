@@ -50,7 +50,7 @@ def _make_job(job_id: str, runner_kind: str, params: dict[str, Any], timeout: in
             "max_memory_mb": 512,
             "max_cpus": 1,
             "max_output_bytes": 524288,
-            "network": False,
+            "network": "none",
         },
         "params": {"compute_tier": "lite", **params},
     }
@@ -81,10 +81,11 @@ def run_campaign(binary: Path | None, date_str: str) -> dict[str, Any]:
             {
                 "job_file": fname,
                 "runner_kind": job["runner_kind"],
-                "verdict": r1["verdict"],
+                "verdict": r1["summary"]["engine_verdict"],
+                "canonical_verdict": r1["verdict"],
                 "config_sha256": r1["config_sha256"],
                 "result_sha256": r1["result_sha256"],
-                "content_sha256": r1["metrics"]["content_sha256"],
+                "content_sha256": r1["summary"]["content_sha256"],
                 "independent_rerun_bit_identical": ok,
             }
         )

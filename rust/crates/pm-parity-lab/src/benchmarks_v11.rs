@@ -357,13 +357,7 @@ fn benchmark_harman_parameter_optimization() -> LabResult<(Json, bool, f64)> {
 /// replacement gain.
 fn benchmark_lichtman_and_inequality_chain() -> LabResult<(Json, bool, f64)> {
     let started = Instant::now();
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("lichtman_2612_01398v1.json");
-    let raw = fs::read_to_string(&fixture_path)
-        .map_err(|error| LabError::Io(format!("fixture {}: {error}", fixture_path.display())))?;
-    let fixture = DualRepFixture::from_json(&raw)?;
+    let fixture = DualRepFixture::from_json(crate::dual_rep::EMBEDDED_DUAL_FIXTURE)?;
     let function_field = evaluate_dual_representations(&fixture, Some("FunctionFieldLargeShift"))?;
     let integer_target = evaluate_dual_representations(&fixture, Some("IntegerStrongGoldbach"))?;
     let mut expected_missing: Vec<String> = INTEGER_STRONGGOLDBACH_REQUIRED_THEOREMS

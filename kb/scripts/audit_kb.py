@@ -57,6 +57,8 @@ def audit_kb(kb_root: Path, max_per_author_day: int = 20) -> dict[str, Any]:
     # Reverse graph: target_id -> list of dependent canonical_ids.
     rev_deps: dict[str, list[str]] = defaultdict(list)
     seeds: dict[str, str] = {}
+    archived_refuted_seeds: list[dict[str, Any]] = []
+    refutes_pairs: list[tuple[str, str]] = []
     for cid, meta in entries.items():
         d = meta["data"]
         for dep in d.get("depends_on", []):
@@ -68,7 +70,32 @@ def audit_kb(kb_root: Path, max_per_author_day: int = 20) -> dict[str, Any]:
                 seeds.setdefault(sup, f"superseded_by_tombstone:{cid}")
         refutes = d.get("refutes")
         if isinstance(refutes, str) and refutes in entries:
-            seeds.setdefault(refutes, f"refuted_by:{cid}")
+            refutes_pairs.append((cid, refutes))
+
+    # Align direct `refutes` exemption with `audit_snapshot_drift.py`:
+    # archived counterexample regression_seed entries with 0 active downstream
+    # dependents are recorded under `archived_refuted_seeds`, not active
+    # `needs_review_targets`.
+    for refuter_cid, target_cid in sorted(refutes_pairs):
+        target_data = entries[target_cid]["data"]
+        has_active_dependents = any(
+            entries.get(dep_cid, {}).get("data", {}).get("status") not in ("retracted", "refuted")
+            for dep_cid in rev_deps.get(target_cid, [])
+        )
+        if (
+            target_data.get("kind") == "counterexample"
+            and target_data.get("dataset_split") == "regression_seed"
+            and not has_active_dependents
+        ):
+            archived_refuted_seeds.append(
+                {
+                    "canonical_id": target_cid,
+                    "path": entries[target_cid]["path"],
+                    "reason": f"refuted_by:{refuter_cid}",
+                }
+            )
+        else:
+            seeds.setdefault(target_cid, f"refuted_by:{refuter_cid}")
 
     # BFS over reverse dependency graph to collect downstream needs-review targets.
     affected: dict[str, str] = {}
@@ -150,6 +177,7 @@ def audit_kb(kb_root: Path, max_per_author_day: int = 20) -> dict[str, Any]:
         "schema_version": 1,
         "entry_count": len(entries),
         "needs_review_targets": needs_review_targets,
+        "archived_refuted_seeds": archived_refuted_seeds,
         "flood_warnings": flood_warnings,
         "derived_index": derived_index,
     }

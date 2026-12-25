@@ -226,32 +226,209 @@ class RunnerAdapterTests(unittest.TestCase):
             self.assertIsNone(data)
             self.assertIn("exceeds max_output_bytes", err or "")
 
-        # 5. build_clean_env strips sensitive bridge, GitHub, and LLM API secrets.
+        # 5. build_clean_env enforces strict env_clear() allowlist (drops unenumerated secrets & HOME).
         secret_vars = (
             "PM_BRIDGE_TOKEN",
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "GH_ENTERPRISE_TOKEN",
             "PROOFMESH_TOKEN",
+            "PROOFMESH_HOST_TOKEN",
+            "PROOFMESH_REPORT_SECRET",
+            "PM_VERIFY_RECEIPT_KEY",
+            "AWS_ACCESS_KEY_ID",
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",
             "GEMINI_API_KEY",
             "DATABASE_URL",
+            "PGHOST",
+            "PGPASSFILE",
             "PGPASSWORD",
+            "HOME",
+            "SAFE_FLAG",
         )
-        saved = {k: os.environ.get(k) for k in secret_vars}
-        try:
-            for k in secret_vars:
-                os.environ[k] = "dummy-secret"
-            cleaned = runner_adapter.build_clean_env()
-            for k in secret_vars:
-                self.assertNotIn(k, cleaned)
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        sample_env = {"PATH": "/usr/bin", **{k: "dummy-secret" for k in secret_vars}}
+        cleaned = runner_adapter.build_clean_env(sample_env)
+        self.assertEqual(cleaned, {"PATH": "/usr/bin"})
+        cleaned_py = runner_adapter.build_clean_env(sample_env, python_child=True)
+        self.assertEqual(
+            cleaned_py,
+            {
+                "PATH": "/usr/bin",
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+        )
+
+    def test_all_fourteen_examples_validate_and_dry_run_cleanly(self) -> None:
+        examples = sorted((REPO_ROOT / "contracts" / "runner-v1" / "examples").glob("*.json"))
+        self.assertEqual(len(examples), 14)
+        with tempfile.TemporaryDirectory() as td:
+            for ex in examples:
+                with self.subTest(example=ex.name):
+                    pv = self._run_adapter("--validate-job", str(ex))
+                    self.assertEqual(pv.returncode, 0, pv.stderr)
+                    out = Path(td) / f"{ex.stem}.result.json"
+                    pd = self._run_adapter("--job", str(ex), "--out", str(out), "--dry-run")
+                    self.assertEqual(pd.returncode, 0, pd.stderr)
+                    res = json.loads(out.read_text(encoding="utf-8"))
+                    self.assertEqual(res["verdict"], "not_run")
+                    self.assertIs(res["ok"], False)
+                    self.assertIsNone(res["failure_class"])
+                    self.assertIs(res["trusted_execution"], False)
+                    vr = self._run_adapter("--validate-result", str(out))
+                    self.assertEqual(vr.returncode, 0, vr.stderr)
+
+    def test_canonical_ids_offline_network_shared_tokens_and_verify_farkas(self) -> None:
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO_ROOT / "contracts" / "runner-v1"))
+        import adapter as runner_adapter  # noqa: E402
+
+        # Shared canonical protocol identifier test vector (C-038).
+        for valid in ("alpha", "lab725:holdout-check", "lean4:l1-glue", "v0.1.0", "proj:2026"):
+            self.assertTrue(runner_adapter.is_valid_protocol_identifier(valid), valid)
+        for invalid in ("", ".", "..", "a..b", ".dot", "-dash", "_under", "abc\n", "a/b", "a" * 129):
+            self.assertFalse(runner_adapter.is_valid_protocol_identifier(invalid), repr(invalid))
+
+        # Reject network='restricted' and bools offline, and reject non-finite/bool tokens_used on math_core/front2.
+        mc_job = json.loads((REPO_ROOT / "contracts" / "runner-v1" / "examples" / "mathcore-parity-job.json").read_text(encoding="utf-8"))
+        bad_net = json.loads(json.dumps(mc_job))
+        bad_net["resource_limits"]["network"] = "restricted"
+        self.assertTrue(any("restricted" in e for e in runner_adapter.validate_job(bad_net)))
+
+        bad_tok = json.loads(json.dumps(mc_job))
+        bad_tok["params"]["tokens_used"] = True
+        self.assertTrue(any("tokens_used" in e for e in runner_adapter.validate_job(bad_tok)))
+
+        bad_est = json.loads(json.dumps(mc_job))
+        bad_est["params"]["tokens_estimated"] = float("inf")
+        self.assertTrue(any("tokens_estimated" in e for e in runner_adapter.validate_job(bad_est)))
+
+        # validate_result rejects non-numeric/bool metrics.
+        res_ok = runner_adapter.build_result(
+            job=mc_job,
+            raw_input_sha="0" * 64,
+            verdict="not_run",
+            failure_class=None,
+            trusted_execution=False,
+            duration_ms=5,
+            diagnostics="ok",
+        )
+        self.assertEqual(runner_adapter.validate_result(res_ok), [])
+        res_bad_metric = json.loads(json.dumps(res_ok))
+        res_bad_metric["metrics"]["bogus"] = "not-a-number"
+        self.assertTrue(any("metrics.bogus" in e for e in runner_adapter.validate_result(res_bad_metric, skip_digest=True)))
+
+        # dependentRequired: source_delivery_id <-> source_version in both build_result and validate_result.
+        lone_del_job = json.loads(json.dumps(mc_job))
+        lone_del_job["source_delivery_id"] = "del-only-1"
+        res_lone_del = runner_adapter.build_result(
+            job=lone_del_job,
+            raw_input_sha="0" * 64,
+            verdict="infra_fault",
+            failure_class="invalid_input",
+            trusted_execution=False,
+            duration_ms=1,
+            diagnostics="invalid job",
+        )
+        self.assertNotIn("source_delivery_id", res_lone_del)
+        self.assertNotIn("source_version", res_lone_del)
+        self.assertEqual(runner_adapter.validate_result(res_lone_del), [])
+
+        lone_ver_job = json.loads(json.dumps(mc_job))
+        lone_ver_job["source_version"] = 2
+        res_lone_ver = runner_adapter.build_result(
+            job=lone_ver_job,
+            raw_input_sha="0" * 64,
+            verdict="infra_fault",
+            failure_class="invalid_input",
+            trusted_execution=False,
+            duration_ms=1,
+            diagnostics="invalid job",
+        )
+        self.assertNotIn("source_delivery_id", res_lone_ver)
+        self.assertNotIn("source_version", res_lone_ver)
+        self.assertEqual(runner_adapter.validate_result(res_lone_ver), [])
+
+        paired_job = json.loads(json.dumps(mc_job))
+        paired_job["source_delivery_id"] = "del-pair-1"
+        paired_job["source_version"] = 3
+        res_paired = runner_adapter.build_result(
+            job=paired_job,
+            raw_input_sha="0" * 64,
+            verdict="not_run",
+            failure_class=None,
+            trusted_execution=False,
+            duration_ms=1,
+            diagnostics="ok",
+        )
+        self.assertEqual(res_paired["source_delivery_id"], "del-pair-1")
+        self.assertEqual(res_paired["source_version"], 3)
+        self.assertEqual(runner_adapter.validate_result(res_paired), [])
+
+        # validate_result catches lone source_delivery_id or lone source_version directly.
+        bad_res_only_id = json.loads(json.dumps(res_ok))
+        bad_res_only_id["source_delivery_id"] = "del-only-1"
+        self.assertTrue(
+            any("source_delivery_id and source_version" in e for e in runner_adapter.validate_result(bad_res_only_id, skip_digest=True))
+        )
+        bad_res_only_ver = json.loads(json.dumps(res_ok))
+        bad_res_only_ver["source_version"] = 2
+        self.assertTrue(
+            any("source_delivery_id and source_version" in e for e in runner_adapter.validate_result(bad_res_only_ver, skip_digest=True))
+        )
+
+        # math_core mode='verify_farkas' (valid & invalid cert + dry-run).
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td) / "repo"
+            fake_repo.mkdir()
+            spec_file = fake_repo / "farkas.json"
+            spec_file.write_text(
+                json.dumps({"dict_rows": [["1", "0"]], "target": ["1", "1"], "separator": ["0", "1"]}),
+                encoding="utf-8",
+            )
+            vf_job = {
+                "schema_version": 1,
+                "job_id": "job-verify-farkas-1",
+                "runner_kind": "math_core",
+                "timeout_secs": 15,
+                "resource_limits": {"max_memory_mb": 128, "max_cpus": 1, "max_output_bytes": 65536, "network": "none"},
+                "params": {"mode": "verify_farkas", "spec_path": "farkas.json"},
+            }
+            self.assertEqual(runner_adapter.validate_job(vf_job), [])
+            jp = Path(td) / "vf.json"
+            jp.write_text(json.dumps(vf_job), encoding="utf-8")
+
+            dry_out = Path(td) / "vf-dry.json"
+            rc_dry = runner_adapter.run_job(jp, dry_out, None, True, None, fake_repo, None)
+            self.assertEqual(rc_dry, 0)
+            self.assertEqual(runner_adapter.validate_result(json.loads(dry_out.read_text(encoding="utf-8"))), [])
+
+            for cert_valid, expected_rc, expected_verdict, expected_fc in (
+                (True, 0, "passed", None),
+                (False, 1, "failed", "proof_rejected"),
+            ):
+                def _fake_run(cmd, **_kwargs):
+                    out_idx = cmd.index("--out") + 1
+                    payload = {
+                        "schema_version": 1,
+                        "engine": "pm-math-core",
+                        "mode": "verify_farkas",
+                        "content_sha256": "e" * 64,
+                        "summary": {"certificate": {"valid": cert_valid}},
+                    }
+                    Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+                live_out = Path(td) / f"vf-{cert_valid}.json"
+                with mock.patch.object(runner_adapter.subprocess, "run", side_effect=_fake_run):
+                    rc = runner_adapter.run_job(jp, live_out, None, False, None, fake_repo, str(ADAPTER))
+                self.assertEqual(rc, expected_rc)
+                parsed = json.loads(live_out.read_text(encoding="utf-8"))
+                self.assertEqual(parsed["verdict"], expected_verdict)
+                self.assertEqual(parsed["failure_class"], expected_fc)
+                self.assertEqual(runner_adapter.validate_result(parsed), [])
 
 
 if __name__ == "__main__":

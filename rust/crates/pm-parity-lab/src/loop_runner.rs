@@ -1,6 +1,8 @@
 //! End-to-end failure-driven research loop (`pm-parity-lab run-loop`, #725 Slice 6).
 
-use crate::dual_rep::{evaluate_dual_representations, DualRepEvaluation, DualRepFixture};
+use crate::dual_rep::{
+    evaluate_dual_representations, DualRepEvaluation, DualRepFixture, EMBEDDED_DUAL_FIXTURE,
+};
 use crate::harman_opt::{solve_harman_lp, HarmanSolution, Rational};
 use crate::ineq_tracker::{
     search_analytic_derivations, AnalyticRule, AnalyticTarget, DerivationReport, ReachabilityTier,
@@ -19,8 +21,6 @@ use crate::{LabError, LabResult};
 use pm_barrier_ledger::{
     check_route_barriers, load_failure_ledger, BarrierHit, FailureLedgerSnapshot, RouteBarrierQuery,
 };
-
-const EMBEDDED_DUAL_FIXTURE: &str = include_str!("../tests/fixtures/lichtman_2612_01398v1.json");
 
 /// Shared failure-ledger hit type (single source of truth: `pm-barrier-ledger`).
 pub type LedgerHit = BarrierHit;

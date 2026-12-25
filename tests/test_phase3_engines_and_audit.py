@@ -66,6 +66,9 @@ class Phase3EnginesAndAuditTests(unittest.TestCase):
     def test_repo_kb_audit_has_no_flood_warnings(self) -> None:
         rep = audit_kb.audit_kb(REPO_ROOT / "kb")
         self.assertEqual(rep["flood_warnings"], [], rep["flood_warnings"])
+        self.assertEqual(rep["needs_review_targets"], [], rep["needs_review_targets"])
+        archived_ids = {item["canonical_id"] for item in rep["archived_refuted_seeds"]}
+        self.assertIn("seed:2026-12-19/b1-w15-c5-muz-negative", archived_ids)
         self.assertGreaterEqual(rep["entry_count"], 5)
 
     def test_audit_propagates_tombstone_and_detects_flood(self) -> None:

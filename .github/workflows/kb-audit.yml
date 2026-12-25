@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Run read-only #830 KB audit and emit derived index
         run: python3 kb/scripts/audit_kb.py --kb-root kb --emit-index /tmp/kb-index.json --strict
+      - name: Run read-only #830 upstream snapshot drift & git tree audit
+        run: python3 kb/scripts/audit_snapshot_drift.py --kb-root kb --fail-on-drift

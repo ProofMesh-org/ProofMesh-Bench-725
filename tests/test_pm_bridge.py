@@ -78,8 +78,10 @@ def _make_handler(state: _MockPMState):
                 })
                 return
 
-            if path == "/api/v4/projects/alpha/work/w1/deliveries":
-                key = ("alpha", "w1", body["request_id"])
+            if path == "/api/v4/projects/alpha/work/w1/deliveries" or path == "/api/v4/projects/proj%3Aads/work/w%3A1/deliveries":
+                proj_key = "proj:ads" if "proj%3Aads" in path else "alpha"
+                work_key = "w:1" if "w%3A1" in path else "w1"
+                key = (proj_key, work_key, body["request_id"])
                 if key in state.deliveries:
                     prev_body, prev_receipt = state.deliveries[key]
                     if prev_body != body:
@@ -89,8 +91,8 @@ def _make_handler(state: _MockPMState):
                     return
                 content_sha = hashlib.sha256(body["content"].encode("utf-8")).hexdigest()
                 receipt = {
-                    "project_id": "alpha",
-                    "work_id": "w1",
+                    "project_id": proj_key,
+                    "work_id": work_key,
                     "delivery_id": "del-1",
                     "version": body["work_version"],
                     "request_id": body["request_id"],
@@ -311,8 +313,11 @@ class PMBridgeTests(unittest.TestCase):
 
     def test_submit_delivery_validates_record_ids_and_requires_receipt_sha256(self) -> None:
         c = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-1")
-        # Reject path traversal / colon NTFS ADS / trailing newline in record IDs & sha256.
-        for bad_id in ("../escape", "proj:ads", "a/b", "alpha\n"):
+        # Shared canonical protocol ID vector (C-038): allow Host ':', reject '..' & trailing '\n'.
+        for valid_id in ("alpha", "lab725:holdout-check", "lean4:l1-glue", "v0.1.0", "proj:2026", "proj:ads"):
+            self.assertTrue(pm_bridge.is_valid_protocol_identifier(valid_id), valid_id)
+        for bad_id in ("", ".", "..", "a..b", ".dot", "-dash", "_under", "../escape", "a/b", "alpha\n", "a" * 129):
+            self.assertFalse(pm_bridge.is_valid_protocol_identifier(bad_id), repr(bad_id))
             bad_rec = {
                 "project_id": bad_id,
                 "work_id": "w1",
@@ -324,6 +329,62 @@ class PMBridgeTests(unittest.TestCase):
                 c.submit_delivery(bad_rec)
         self.assertIsNone(pm_bridge.SHA256_RE.match(("a" * 64) + "\n"))
         self.assertIsNone(pm_bridge.ID_RE.match("alpha\n"))
+
+        # Colon-containing IDs ('proj:ads', 'w:1') percent-encode URLs & use hashed outbox filenames.
+        with tempfile.TemporaryDirectory() as td:
+            c_colon = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-1", outbox_dir=Path(td))
+            rec_colon = c_colon.prepare_delivery(
+                project_id="proj:ads",
+                work_id="w:1",
+                work_version=1,
+                lease_epoch=1,
+                request_id="req:colon-1",
+                kind="probe_report",
+                config_sha256="d" * 64,
+                evidence_level="numerical",
+                content_text='{"ok":true}',
+            )
+            outbox_files = list(Path(td).iterdir())
+            self.assertEqual(len(outbox_files), 1)
+            self.assertNotIn(":", outbox_files[0].name)
+            self.assertRegex(outbox_files[0].name, r"\A[0-9a-f]{64}\.json\Z")
+            receipt_colon = c_colon.submit_delivery(rec_colon)
+            self.assertEqual(receipt_colon["project_id"], "proj:ads")
+            self.assertEqual(receipt_colon["work_id"], "w:1")
+
+            # Legacy outbox filename fallback still loads & enforces conflict protection.
+            legacy_rec = {
+                "schema_version": 1,
+                "state": "prepared",
+                "project_id": "alpha",
+                "work_id": "w1",
+                "request_id": "req-legacy",
+                "expected_content_sha256": hashlib.sha256(b'{"legacy":true}\n').hexdigest(),
+                "payload": {
+                    "work_version": 1,
+                    "lease_epoch": 1,
+                    "request_id": "req-legacy",
+                    "kind": "probe_report",
+                    "input_fingerprint": "sha256:" + ("e" * 64),
+                    "config_sha256": "e" * 64,
+                    "evidence_level": "numerical",
+                    "content": '{"legacy":true}\n',
+                },
+                "receipt": None,
+            }
+            (Path(td) / "alpha__w1__req-legacy.json").write_text(json.dumps(legacy_rec), encoding="utf-8")
+            reloaded = c_colon.prepare_delivery(
+                project_id="alpha",
+                work_id="w1",
+                work_version=1,
+                lease_epoch=1,
+                request_id="req-legacy",
+                kind="probe_report",
+                config_sha256="e" * 64,
+                evidence_level="numerical",
+                content_text='{"legacy":true}',
+            )
+            self.assertEqual(reloaded["payload"], legacy_rec["payload"])
 
         # Receipt omitting content_sha256 must be rejected.
         rec = c.prepare_delivery(

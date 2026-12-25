@@ -39,11 +39,18 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
                 "GH_TOKEN": "dummy_gh_2",
                 "GH_ENTERPRISE_TOKEN": "dummy_gh_3",
                 "PROOFMESH_MAINTAINER_PAT": "dummy_pmt",
+                "PROOFMESH_HOST_TOKEN": "dummy_host",
+                "PROOFMESH_REPORT_SECRET": "dummy_rep",
+                "PM_VERIFY_RECEIPT_KEY": "dummy_key",
+                "AWS_ACCESS_KEY_ID": "dummy_aws",
+                "PGHOST": "db.internal",
+                "PGPASSFILE": "/etc/pgpass",
+                "HOME": "/root",
                 "CUSTOM_API_SECRET": "dummy_sec",
                 "SAFE_FLAG": "1",
             }
         )
-        self.assertEqual(env, {"PATH": "/usr/bin", "SAFE_FLAG": "1"})
+        self.assertEqual(env, {"PATH": "/usr/bin"})
 
     def test_validator_rejects_booleans_nan_traversal_and_bad_domain(self) -> None:
         base_id = json.loads((EXAMPLES_DIR / "mathv2-identity-job.json").read_text(encoding="utf-8"))
@@ -71,17 +78,163 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         bad_sieve["params"]["theta"] = float("nan")
         self.assertTrue(self.disp.validate_job(bad_sieve))
 
-        # Reject network: true.
-        bad_net = copy.deepcopy(base_id)
-        bad_net["resource_limits"]["network"] = True
-        self.assertTrue(self.disp.validate_job(bad_net))
+        # Reject network: true, false, and 'restricted' (offline numerical runs require 'none').
+        for bad_net_val in (True, False, "restricted", None):
+            bad_net = copy.deepcopy(base_id)
+            bad_net["resource_limits"]["network"] = bad_net_val
+            self.assertTrue(
+                self.disp.validate_job(bad_net),
+                f"expected network={bad_net_val!r} to be rejected offline",
+            )
+
+        # Accept omitted network or network='none'.
+        ok_omitted = copy.deepcopy(base_id)
+        del ok_omitted["resource_limits"]["network"]
+        self.assertEqual(self.disp.validate_job(ok_omitted), [])
 
     def test_dry_run_never_fakes_passed(self) -> None:
         job = json.loads((EXAMPLES_DIR / "mathv2-sieve-job.json").read_text(encoding="utf-8"))
         res = self.disp.run_job(job, dry_run=True)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["verdict"], "dry_run_unexecuted")
+        self.assertEqual(res["verdict"], "not_run")
+        self.assertIsNone(res["failure_class"])
         self.assertFalse(res["trusted_execution"])
+        self.assertEqual(res["artifacts"], [])
+        self.assertEqual(res["summary"]["engine_verdict"], "dry_run_unexecuted")
+        self.assertEqual(self.disp.validate_result(res), [])
+
+    def test_all_mathv2_paths_emit_schema_valid_12_field_results(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_job = json.loads((EXAMPLES_DIR / "mathv2-identity-job.json").read_text(encoding="utf-8"))
+
+        # 1. Invalid input -> infra_fault / invalid_input
+        bad_job = copy.deepcopy(base_job)
+        bad_job["resource_limits"]["network"] = "restricted"
+        res_inv = self.disp.run_job(bad_job, dry_run=True)
+        self.assertEqual(res_inv["verdict"], "infra_fault")
+        self.assertEqual(res_inv["failure_class"], "invalid_input")
+        self.assertEqual(self.disp.validate_result(res_inv), [])
+
+        # 1b. Invalid input containing NaN / Inf / unserializable params must not crash build_result().
+        nan_job = json.loads((EXAMPLES_DIR / "mathv2-sieve-job.json").read_text(encoding="utf-8"))
+        nan_job["params"]["theta"] = float("nan")
+        res_nan = self.disp.run_job(nan_job, dry_run=True)
+        self.assertEqual(res_nan["verdict"], "infra_fault")
+        self.assertEqual(res_nan["failure_class"], "invalid_input")
+        self.assertEqual(self.disp.validate_result(res_nan), [])
+
+        inf_job = json.loads((EXAMPLES_DIR / "mathv2-sieve-job.json").read_text(encoding="utf-8"))
+        inf_job["params"]["theta"] = float("inf")
+        res_inf = self.disp.run_job(inf_job, dry_run=True)
+        self.assertEqual(res_inf["verdict"], "infra_fault")
+        self.assertEqual(res_inf["failure_class"], "invalid_input")
+        self.assertEqual(self.disp.validate_result(res_inf), [])
+
+        unser_job = copy.deepcopy(base_job)
+        unser_job["params"]["bad_obj"] = object()
+        res_unser = self.disp.run_job(unser_job, dry_run=True)
+        self.assertEqual(res_unser["verdict"], "infra_fault")
+        self.assertEqual(res_unser["failure_class"], "invalid_input")
+        self.assertEqual(self.disp.validate_result(res_unser), [])
+
+        # 2. Missing binary -> infra_fault / environment
+        res_missing = self.disp.run_job(base_job, binary=Path("/nonexistent/pm-math-core"), dry_run=False)
+        self.assertEqual(res_missing["verdict"], "infra_fault")
+        self.assertEqual(res_missing["failure_class"], "environment")
+        self.assertEqual(self.disp.validate_result(res_missing), [])
+
+        adapter_mod = self.disp._ADAPTER
+        fake_bin = DISPATCH_PATH
+
+        # 3. Timeout -> infra_fault / timeout
+        with mock.patch.object(
+            adapter_mod.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["pm-math-core"], timeout=5),
+        ):
+            res_to = self.disp.run_job(base_job, binary=fake_bin, dry_run=False)
+        self.assertEqual(res_to["verdict"], "infra_fault")
+        self.assertEqual(res_to["failure_class"], "timeout")
+        self.assertEqual(self.disp.validate_result(res_to), [])
+
+        # 4. Nonzero exit -> infra_fault / environment
+        with mock.patch.object(
+            adapter_mod.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(args=["pm-math-core"], returncode=2, stdout="", stderr="bad flag"),
+        ):
+            res_err = self.disp.run_job(base_job, binary=fake_bin, dry_run=False)
+        self.assertEqual(res_err["verdict"], "infra_fault")
+        self.assertEqual(res_err["failure_class"], "environment")
+        self.assertEqual(self.disp.validate_result(res_err), [])
+
+        # 5. Oversized output -> infra_fault / resource_limit
+        def _write_oversized(cmd, **_kwargs):
+            out_idx = cmd.index("--out") + 1
+            Path(cmd[out_idx]).write_bytes(b" " * (base_job["resource_limits"]["max_output_bytes"] + 64))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(adapter_mod.subprocess, "run", side_effect=_write_oversized):
+            res_big = self.disp.run_job(base_job, binary=fake_bin, dry_run=False)
+        self.assertEqual(res_big["verdict"], "infra_fault")
+        self.assertEqual(res_big["failure_class"], "resource_limit")
+        self.assertEqual(self.disp.validate_result(res_big), [])
+
+        # 6. Live domain failure (*_failed) -> failed / proof_rejected / trusted_execution=True
+        def _write_failed_cert(cmd, **_kwargs):
+            out_idx = cmd.index("--out") + 1
+            payload = {
+                "schema_version": 1,
+                "content_sha256": "a" * 64,
+                "summary": {
+                    "heath_brown": {"identity_domain_valid": True, "max_abs_err": 1e-13},
+                    "farkas_certificate": {"valid": False},
+                    "report_sha256": "b" * 64,
+                },
+            }
+            Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(adapter_mod.subprocess, "run", side_effect=_write_failed_cert):
+            res_fail = self.disp.run_job(base_job, binary=fake_bin, dry_run=False)
+        self.assertEqual(res_fail["verdict"], "failed")
+        self.assertIs(res_fail["ok"], False)
+        self.assertEqual(res_fail["failure_class"], "proof_rejected")
+        self.assertIs(res_fail["trusted_execution"], True)
+        self.assertEqual(res_fail["summary"]["engine_verdict"], "certificate_failed")
+        self.assertEqual(self.disp.validate_result(res_fail), [])
+
+        # 7. Live passed -> passed / ok=True / trusted_execution=True / numeric-only metrics
+        def _write_passed_cert(cmd, **_kwargs):
+            out_idx = cmd.index("--out") + 1
+            payload = {
+                "schema_version": 1,
+                "content_sha256": "c" * 64,
+                "summary": {
+                    "heath_brown": {"identity_domain_valid": True, "max_abs_err": 1e-13},
+                    "farkas_certificate": {"valid": True},
+                    "auto_separator": ["0", "1"],
+                    "report_sha256": "d" * 64,
+                },
+            }
+            Path(cmd[out_idx]).write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(adapter_mod.subprocess, "run", side_effect=_write_passed_cert):
+            res_ok = self.disp.run_job(base_job, binary=fake_bin, dry_run=False)
+            ok_v, errs_v = self.disp.verify_receipt(base_job, res_ok, binary=fake_bin)
+        self.assertEqual(res_ok["verdict"], "passed")
+        self.assertIs(res_ok["ok"], True)
+        self.assertIsNone(res_ok["failure_class"])
+        self.assertIs(res_ok["trusted_execution"], True)
+        self.assertEqual(res_ok["summary"]["engine_verdict"], "certificate_valid")
+        self.assertEqual(res_ok["summary"]["content_sha256"], "c" * 64)
+        self.assertNotIn("content_sha256", res_ok["metrics"])
+        self.assertNotIn("evidence_level", res_ok)
+        self.assertEqual(self.disp.validate_result(res_ok), [])
+        self.assertTrue(ok_v, errs_v)
 
     def test_real_analytic_boundary_suite_when_binary_available(self) -> None:
         if self.bin_path is None:
@@ -95,7 +248,7 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
             "job_id": "boundary-sieve-blocked",
             "runner_kind": "math_v2_sieve_deficit",
             "timeout_secs": 30,
-            "resource_limits": {"max_memory_mb": 256, "max_cpus": 1, "max_output_bytes": 262144, "network": False},
+            "resource_limits": {"max_memory_mb": 256, "max_cpus": 1, "max_output_bytes": 262144, "network": "none"},
             "params": {"compute_tier": "lite", "theta": 0.5, "type2_lo": 0.5, "type2_hi": 0.5},
         }
         wide_job = copy.deepcopy(blocked_job)
@@ -105,7 +258,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         rb = self.disp.run_job(blocked_job, binary=self.bin_path)
         rw = self.disp.run_job(wide_job, binary=self.bin_path)
         for result in (rb, rw):
-            self.assertEqual(result["verdict"], "legacy_proxy_only")
+            self.assertEqual(result["verdict"], "passed")
+            self.assertEqual(result["summary"]["engine_verdict"], "legacy_proxy_only")
+            self.assertEqual(self.disp.validate_result(result), [])
             self.assertIs(result["summary"]["v3_eligible"], False)
             self.assertNotIn("breaks_parity_wall", result["summary"])
         self.assertFalse(rb["summary"]["proxy_positive"])
@@ -120,7 +275,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         id_job = json.loads((EXAMPLES_DIR / "mathv2-identity-job.json").read_text(encoding="utf-8"))
         id_job["params"] = {"compute_tier": "lite", "n": 1000, "z": 11, "k": 3}
         ri = self.disp.run_job(id_job, binary=self.bin_path)
-        self.assertEqual(ri["verdict"], "certificate_valid")
+        self.assertEqual(ri["verdict"], "passed")
+        self.assertEqual(ri["summary"]["engine_verdict"], "certificate_valid")
+        self.assertEqual(self.disp.validate_result(ri), [])
         self.assertLess(ri["summary"]["heath_brown"]["max_abs_err"], 1e-11)
         ops = {o["name"]: o for o in ri["summary"]["operator_checks"]}
         self.assertEqual(ops["type1_unit_cutoff_le_z"]["separator_dot"], "0")
@@ -130,7 +287,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         exp_job = json.loads((EXAMPLES_DIR / "mathv2-expander-job.json").read_text(encoding="utf-8"))
         exp_job["params"] = {"compute_tier": "lite", "n": 1000, "p_min": 2, "p_max": 19, "q_max": 12, "u": 10, "v": 12}
         re_ = self.disp.run_job(exp_job, binary=self.bin_path)
-        self.assertEqual(re_["verdict"], "diagnostics_verified")
+        self.assertEqual(re_["verdict"], "passed")
+        self.assertEqual(re_["summary"]["engine_verdict"], "diagnostics_verified")
+        self.assertEqual(self.disp.validate_result(re_), [])
         self.assertLess(re_["summary"]["dyadic_type2"]["conservation_err"], 1e-9)
         ok, errs = self.disp.verify_receipt(exp_job, re_, binary=self.bin_path)
         self.assertTrue(ok, f"receipt verify failed: {errs}")
@@ -139,7 +298,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         iq_job = json.loads((EXAMPLES_DIR / "mathv2-inequality-job.json").read_text(encoding="utf-8"))
         iq_job["params"] = {"compute_tier": "lite", "n": 1000, "q_max": 12}
         rq = self.disp.run_job(iq_job, binary=self.bin_path)
-        self.assertEqual(rq["verdict"], "audit_verified")
+        self.assertEqual(rq["verdict"], "passed")
+        self.assertEqual(rq["summary"]["engine_verdict"], "audit_verified")
+        self.assertEqual(self.disp.validate_result(rq), [])
         chains = {c["chain_name"]: c for c in rq["summary"]["chains"]}
         self.assertEqual(chains["circular_parity_reduction_trap"]["reachability_status"], "REJECTED_CIRCULAR_PARITY")
         self.assertEqual(chains["lichtman_dual_rep_complementarity_model"]["reachability_status"], "conditional_missing_bridge")
@@ -147,7 +308,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         # 5. Math Engine v3: autonomous operator discovery + closed-loop nullspace reduction.
         disc_job = json.loads((EXAMPLES_DIR / "mathv3-discovery-job.json").read_text(encoding="utf-8"))
         rd = self.disp.run_job(disc_job, binary=self.bin_path)
-        self.assertEqual(rd["verdict"], "discovery_loop_verified")
+        self.assertEqual(rd["verdict"], "passed")
+        self.assertEqual(rd["summary"]["engine_verdict"], "discovery_loop_verified")
+        self.assertEqual(self.disp.validate_result(rd), [])
         ids = {x["family_name"]: x for x in rd["summary"]["identities_rediscovered"]}
         self.assertEqual(ids["vaughan_four_term"]["integer_coefficients"], [1, 1, -1, 1])
         self.assertEqual(ids["heath_brown_k3"]["integer_coefficients"], [3, -3, 1])
@@ -159,7 +322,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         # 6. Math Engine v3: Montgomery-Vaughan additive & multiplicative large sieve.
         ls_job = json.loads((EXAMPLES_DIR / "mathv3-largesieve-job.json").read_text(encoding="utf-8"))
         rls = self.disp.run_job(ls_job, binary=self.bin_path)
-        self.assertEqual(rls["verdict"], "large_sieve_verified")
+        self.assertEqual(rls["verdict"], "passed")
+        self.assertEqual(rls["summary"]["engine_verdict"], "large_sieve_verified")
+        self.assertEqual(self.disp.validate_result(rls), [])
         self.assertTrue(all(row["bound_holds"] for row in rls["summary"]["additive_rows"]))
         self.assertTrue(all(row["max_parseval_rel_err"] < 1e-10 for row in rls["summary"]["multiplicative_rows"]))
         ok_ls, errs_ls = self.disp.verify_receipt(ls_job, rls, binary=self.bin_path)
@@ -168,7 +333,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         # 7. Math Engine v4: exceptional-set variance, 4th-moment Parseval & odd-target Linnik short-shift.
         exc_job = json.loads((EXAMPLES_DIR / "mathv4-exceptional-job.json").read_text(encoding="utf-8"))
         rexc = self.disp.run_job(exc_job, binary=self.bin_path)
-        self.assertEqual(rexc["verdict"], "exceptional_set_verified")
+        self.assertEqual(rexc["verdict"], "passed")
+        self.assertEqual(rexc["summary"]["engine_verdict"], "exceptional_set_verified")
+        self.assertEqual(self.disp.validate_result(rexc), [])
         self.assertTrue(rexc["summary"]["parseval_fourth_holds"])
         lin = rexc["summary"]["linnik_short_shift"]
         self.assertTrue(lin["variance_identity_holds"])
@@ -186,7 +353,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         # 8. Math Engine v4: rigorous Chen (1+2) & Harman frontier optimizer.
         hopt_job = json.loads((EXAMPLES_DIR / "mathv4-harman-opt-job.json").read_text(encoding="utf-8"))
         rhopt = self.disp.run_job(hopt_job, binary=self.bin_path)
-        self.assertEqual(rhopt["verdict"], "harman_opt_proxy_only")
+        self.assertEqual(rhopt["verdict"], "passed")
+        self.assertEqual(rhopt["summary"]["engine_verdict"], "harman_opt_proxy_only")
+        self.assertEqual(self.disp.validate_result(rhopt), [])
         self.assertIs(rhopt["summary"]["v3_eligible"], False)
         self.assertTrue(rhopt["summary"]["frontier_monotone_nonincreasing"])
         self.assertLessEqual(rhopt["summary"]["chen_best"]["v"], 3.0)
@@ -201,7 +370,9 @@ class MathEngineV2BoundaryTests(unittest.TestCase):
         infeas_job["job_id"] = "boundary-harman-infeasible-035"
         infeas_job["params"]["theta_base"] = 0.35
         rinfeas = self.disp.run_job(infeas_job, binary=self.bin_path)
-        self.assertEqual(rinfeas["verdict"], "harman_opt_infeasible_domain")
+        self.assertEqual(rinfeas["verdict"], "passed")
+        self.assertEqual(rinfeas["summary"]["engine_verdict"], "harman_opt_infeasible_domain")
+        self.assertEqual(self.disp.validate_result(rinfeas), [])
         self.assertFalse(rinfeas["summary"]["chen_1973_feasible"])
 
     def test_v3_validator_rejects_bad_params(self) -> None:

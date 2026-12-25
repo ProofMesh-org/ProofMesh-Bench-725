@@ -485,22 +485,32 @@ class Phase2KitsAndAbTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
 
+    def _make_sealed_report(self, overrides: dict | None = None) -> tuple[bytes, dict]:
+        body: dict = {
+            "candidate_id": "goldbach-reflection-mobius-small",
+            "config_sha256": "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3",
+            "control_precondition_match": {},
+            "deduction": "stub",
+            "missing_inputs": [],
+            "proof_status": "numerical",
+            "rough_control_verdict": "negative_finding",
+            "samples": [1000, 1002, 1004, 1006],
+            "source_sha256": "0" * 64,
+            "split": "explore",
+        }
+        if overrides:
+            body.update(overrides)
+        raw_no_sha = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        body["report_sha256"] = e6_handoff.compute_report_sha256_from_bytes(raw_no_sha)
+        raw = (json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+        return raw, body
+
     def test_e6_handoff_real_stage_rejects_cleartext_http_and_oversized_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rep = Path(td) / "rep.json"
-            rep.write_text(json.dumps({
-                "candidate_id": "c1",
-                "config_sha256": "a" * 64,
-                "control_precondition_match": {},
-                "deduction": "stub",
-                "missing_inputs": [],
-                "proof_status": "numerical",
-                "report_sha256": "b" * 64,
-                "rough_control_verdict": "negative_finding",
-                "samples": [100],
-                "source_sha256": "0" * 64,
-                "split": "explore",
-            }), encoding="utf-8")
+            outbox = Path(td) / "outbox"
+            raw, _ = self._make_sealed_report()
+            rep.write_bytes(raw)
             with self.assertRaises(ValueError):
                 e6_handoff.run_handoff(
                     stage="real",
@@ -510,6 +520,7 @@ class Phase2KitsAndAbTests(unittest.TestCase):
                     request_id="req-clear",
                     base_url="http://example.com",
                     token="pmt_tok",
+                    outbox_dir=outbox,
                     confirm_real=True,
                 )
             with self.assertRaises(ValueError):
@@ -521,6 +532,30 @@ class Phase2KitsAndAbTests(unittest.TestCase):
                     request_id="req-loop",
                     base_url="http://127.0.0.1:8080",
                     token="pmt_tok",
+                    outbox_dir=outbox,
+                    confirm_real=True,
+                )
+            # Sandbox and real stages must fail closed when outbox_dir is omitted.
+            with self.assertRaisesRegex(ValueError, "outbox-dir"):
+                e6_handoff.run_handoff(
+                    stage="sandbox",
+                    report_path=rep,
+                    project_id="demo",
+                    work_id="w1",
+                    request_id="req-no-outbox",
+                    base_url="http://127.0.0.1:8080",
+                    outbox_dir=None,
+                )
+            with self.assertRaisesRegex(ValueError, "outbox-dir"):
+                e6_handoff.run_handoff(
+                    stage="real",
+                    report_path=rep,
+                    project_id="demo",
+                    work_id="w1",
+                    request_id="req-real-no-outbox",
+                    base_url="https://proofmesh.example.org",
+                    token="pmt_tok",
+                    outbox_dir=None,
                     confirm_real=True,
                 )
             big_rep = Path(td) / "big.json"
@@ -535,31 +570,30 @@ class Phase2KitsAndAbTests(unittest.TestCase):
                 )
 
     def test_e6_handoff_dry_run_and_real_guard(self) -> None:
+        import hashlib
         import os
-        import subprocess
+
         with tempfile.TemporaryDirectory() as td:
             report = Path(td) / "reflection-small-report.json"
+            cand_fixture = (
+                REPO_ROOT
+                / "rust"
+                / "crates"
+                / "pm-parity-lab"
+                / "tests"
+                / "fixtures"
+                / "reflection_small.v02.json"
+            )
             lab_bin = os.environ.get("PM_PARITY_LAB_BIN")
             if lab_bin and Path(lab_bin).is_file():
-                cand = REPO_ROOT / "rust" / "crates" / "pm-parity-lab" / "tests" / "fixtures" / "reflection_small.v02.json"
                 subprocess.run(
-                    [lab_bin, "run", str(cand), "--max-n", "1006", "--split", "explore", "--timeout-secs", "10", "--out", str(report)],
+                    [lab_bin, "run", str(cand_fixture), "--max-n", "1006", "--split", "explore", "--timeout-secs", "10", "--out", str(report)],
                     check=True, capture_output=True,
                 )
             else:
-                report.write_text(json.dumps({
-                    "candidate_id": "goldbach-reflection-mobius-small",
-                    "config_sha256": "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3",
-                    "control_precondition_match": {},
-                    "deduction": "stub",
-                    "missing_inputs": [],
-                    "proof_status": "numerical",
-                    "report_sha256": "8e75d81f666469bf9bef0a2d605094e681310cce349cfc5ee815964553a58890",
-                    "rough_control_verdict": "negative_finding",
-                    "samples": [1000, 1002, 1004, 1006],
-                    "source_sha256": "0" * 64,
-                    "split": "explore",
-                }), encoding="utf-8")
+                cand_sha = hashlib.sha256(cand_fixture.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                raw, _ = self._make_sealed_report({"config_sha256": cand_sha})
+                report.write_bytes(raw)
             res = e6_handoff.run_handoff(
                 stage="dry-run",
                 report_path=report,
@@ -569,7 +603,89 @@ class Phase2KitsAndAbTests(unittest.TestCase):
             )
             self.assertEqual(res["stage"], "dry-run")
             self.assertEqual(len(res["excerpt_keys"]), 11)
+            self.assertNotIn("candidate", res["excerpt_keys"])
             self.assertTrue(res["response"]["dry_run"])
+
+            # Opt-in --candidate attaches candidate JSON verified against config_sha256 (DEC-08 Option A).
+            res_cand = e6_handoff.run_handoff(
+                stage="dry-run",
+                report_path=report,
+                candidate_path=cand_fixture,
+                project_id="demo",
+                work_id="w1",
+                request_id="req-e6-cand",
+            )
+            self.assertEqual(len(res_cand["excerpt_keys"]), 12)
+            self.assertIn("candidate", res_cand["excerpt_keys"])
+            excerpt_payload = json.loads(res_cand["response"]["body"]["content"])
+            self.assertEqual(excerpt_payload["candidate"]["id"], "goldbach-reflection-mobius-small")
+
+            # Mismatched candidate fails closed.
+            bad_cand = Path(td) / "wrong-cand.json"
+            bad_cand.write_text('{"id": "wrong"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "candidate SHA-256 mismatch"):
+                e6_handoff.run_handoff(
+                    stage="dry-run",
+                    report_path=report,
+                    candidate_path=bad_cand,
+                    project_id="demo",
+                    work_id="w1",
+                    request_id="req-e6-bad-cand",
+                )
+
+            # Lexeme-preserving canonicalization preserves Rust Display `0.00001` (not Python `1e-05`)!
+            rust_like_no_sha = (
+                '{"candidate_id":"c-float","config_sha256":"' + ("a" * 64) + '",'
+                '"control_precondition_match":{"eps":0.00001},'
+                '"deduction":"stub","missing_inputs":[],"proof_status":"numerical",'
+                '"rough_control_verdict":"negative_finding","samples":[100],'
+                '"source_sha256":"' + ("0" * 64) + '","split":"explore"}'
+            )
+            rust_digest = hashlib.sha256(rust_like_no_sha.encode("utf-8")).hexdigest()
+            rust_report_raw = (
+                '{\n  "candidate_id": "c-float",\n  "config_sha256": "' + ("a" * 64) + '",\n'
+                '  "control_precondition_match": { "eps": 0.00001 },\n'
+                '  "deduction": "stub",\n  "missing_inputs": [],\n  "proof_status": "numerical",\n'
+                '  "report_sha256": "' + rust_digest + '",\n'
+                '  "rough_control_verdict": "negative_finding",\n  "samples": [100],\n'
+                '  "source_sha256": "' + ("0" * 64) + '",\n  "split": "explore"\n}\n'
+            ).encode("utf-8")
+            float_rep = Path(td) / "rust-float.json"
+            float_rep.write_bytes(rust_report_raw)
+            res_float = e6_handoff.run_handoff(
+                stage="dry-run",
+                report_path=float_rep,
+                project_id="demo",
+                work_id="w1",
+                request_id="req-float-lexeme",
+            )
+            self.assertEqual(res_float["stage"], "dry-run")
+
+            # Tampered report_sha256 and non-numerical proof_status fail closed.
+            tampered_raw, tampered_obj = self._make_sealed_report()
+            tampered_obj["report_sha256"] = "f" * 64
+            tampered_path = Path(td) / "tampered.json"
+            tampered_path.write_text(json.dumps(tampered_obj), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "report_sha256 mismatch"):
+                e6_handoff.run_handoff(
+                    stage="dry-run",
+                    report_path=tampered_path,
+                    project_id="demo",
+                    work_id="w1",
+                    request_id="req-tampered",
+                )
+
+            non_num_raw, _ = self._make_sealed_report({"proof_status": "formal_verified"})
+            non_num_path = Path(td) / "non-num.json"
+            non_num_path.write_bytes(non_num_raw)
+            with self.assertRaisesRegex(ValueError, "proof_status must be 'numerical'"):
+                e6_handoff.run_handoff(
+                    stage="dry-run",
+                    report_path=non_num_path,
+                    project_id="demo",
+                    work_id="w1",
+                    request_id="req-non-num",
+                )
 
             with self.assertRaises(ValueError):
                 e6_handoff.run_handoff(
@@ -578,6 +694,7 @@ class Phase2KitsAndAbTests(unittest.TestCase):
                     project_id="demo",
                     work_id="w1",
                     request_id="req-e6-real",
+                    outbox_dir=Path(td) / "outbox-real",
                     confirm_real=False,
                 )
 

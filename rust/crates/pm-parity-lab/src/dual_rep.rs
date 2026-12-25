@@ -6,6 +6,9 @@ use crate::provenance::contains_local_path;
 use crate::{LabError, LabResult};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub(crate) const EMBEDDED_DUAL_FIXTURE: &str =
+    include_str!("../tests/fixtures/lichtman_2612_01398v1.json");
+
 pub const INTEGER_STRONGGOLDBACH_REQUIRED_THEOREMS: [&str; 3] = [
     "positive_char_derivative_fiber",
     "pellet_formula",

@@ -5,7 +5,6 @@ members = [
     "crates/pm-math-core",
     "crates/pm-parity-lab",
     "crates/pm-parity-daemon",
-    "crates/pm-success-miner",
 ]
 
 [workspace.package]

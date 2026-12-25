@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Non-Beurling Integer Arithmetic Tensor Rigidity Sandbox (Front II · Module E, v4.2 Phase 3).
 
+NOTICE (DEC-25 Option B): Retained strictly as a pure-Python differential
+verification oracle (`SCOREBOARD.md` & `test_phase3_front2_and_drift.py`).
+`rust/crates/pm-math-core` is the sole production numerical engine.
+
 Finite, reproducible, zero-dependency sandbox probing the elementary mechanisms from
 `openai/math` 382-1 / 382-2 (`thm:robust-cut-rank` and local scaling `T = diag(1, p^m)`)
 on two contrasting arithmetic tensor families:

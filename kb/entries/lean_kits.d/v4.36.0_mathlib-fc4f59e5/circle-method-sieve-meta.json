@@ -3,7 +3,7 @@
   "kit_name": "circle-method-sieve-kit-v436",
   "status": "machine_verified_statement_pending",
   "upstream_repo": "ProofMesh-org/ProofMesh-Bench-725",
-  "commit_sha": "f6e5c15f5346f7752667002b376e76f48df41314",
+  "commit_sha": "a8421c37124c1b89696cdeb1de987e7af36408f1",
   "slot_id": "v4.36.0_mathlib-fc4f59e5",
   "lean_toolchain": "leanprover/lean4:v4.36.0",
   "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",

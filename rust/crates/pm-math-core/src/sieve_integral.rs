@@ -13,7 +13,7 @@
 //! external dependencies).
 
 use crate::harman::{BuchstabTable, E_MINUS_GAMMA};
-use crate::{sha256_hex, CoreError, CoreResult};
+use crate::{sha256_hex, CoreError, CoreResult, Deadline};
 use serde::Serialize;
 
 /// `e^γ ≈ 1.781072417990198` (exact reciprocal of `e^{-γ}`).
@@ -349,7 +349,9 @@ fn integrate_harman_deficit(
     type2_lo: f64,
     type2_hi: f64,
     grid_n: usize,
-) -> (f64, f64, f64, f64, f64, f64, f64) {
+    deadline: &Deadline,
+) -> CoreResult<(f64, f64, f64, f64, f64, f64, f64)> {
+    deadline.check("sieve-deficit")?;
     // Baseline prime mass on the normalized scale `S(N) * N / (ln N)^2`:
     //   S(A, N^{1/2}) = π(N) - Σ_{p < N^{1/2}} S(A_p, p)
     // In standard Buchstab accounting, the exact prime target mass is `1.0`.
@@ -376,6 +378,7 @@ fn integrate_harman_deficit(
     let mut peak_t2 = 0.0f64;
 
     for i in 0..grid_n {
+        deadline.check("sieve-deficit")?;
         let t1 = t_min + (i as f64 + 0.5) * dt1;
         let t2_max = t1.min(0.5 * (1.0 - t1));
         if t2_max <= t_min {
@@ -414,6 +417,7 @@ fn integrate_harman_deficit(
     let mut recovered_3d = 0.0f64;
 
     for i in 0..g3 {
+        deadline.check("sieve-deficit")?;
         let t1 = t_min + (i as f64 + 0.5) * dt1_3;
         let t2_max = t1.min(0.5 * (1.0 - t1));
         if t2_max <= t_min {
@@ -455,7 +459,7 @@ fn integrate_harman_deficit(
     let norm_recovered_3d = (recovered_3d / total_2d).min(norm_loss_2d);
     let net_lower = base_prime_mass - (norm_loss_2d - norm_recovered_3d) * 2.0;
 
-    (
+    Ok((
         base_prime_mass,
         norm_covered_2d,
         norm_loss_2d,
@@ -463,7 +467,7 @@ fn integrate_harman_deficit(
         net_lower,
         peak_t1,
         peak_t2,
-    )
+    ))
 }
 
 /// Run the full multi-dimensional sieve parity-deficit audit.
@@ -472,6 +476,17 @@ pub fn evaluate_harman_parity_deficit(
     type2_lo: f64,
     type2_hi: f64,
 ) -> CoreResult<SieveDeficitReport> {
+    evaluate_harman_parity_deficit_with_deadline(theta, type2_lo, type2_hi, &Deadline::none())
+}
+
+/// Run the full multi-dimensional sieve parity-deficit audit enforcing `deadline`.
+pub fn evaluate_harman_parity_deficit_with_deadline(
+    theta: f64,
+    type2_lo: f64,
+    type2_hi: f64,
+    deadline: &Deadline,
+) -> CoreResult<SieveDeficitReport> {
+    deadline.check("sieve-deficit")?;
     if !theta.is_finite() || theta <= 0.0 || theta >= 1.0 {
         return Err(CoreError::Invalid(format!(
             "theta must be in (0, 1), got {theta}"
@@ -490,6 +505,7 @@ pub fn evaluate_harman_parity_deficit(
 
     let sieve = LinearSieveTable::build(12, 256)?;
     let buchstab = BuchstabTable::build(12, 256)?;
+    deadline.check("sieve-deficit")?;
 
     // Pure linear sieve at z = N^{1/2}: parameter s = theta / (1/2) = 2 * theta.
     let s_pure = 2.0 * theta;
@@ -497,7 +513,7 @@ pub fn evaluate_harman_parity_deficit(
     let chen = evaluate_chen_1_2(&sieve);
 
     let (base_mass, cov2, loss2, rec3, net_lower, peak_t1, peak_t2) =
-        integrate_harman_deficit(&buchstab, theta, type2_lo, type2_hi, 48);
+        integrate_harman_deficit(&buchstab, theta, type2_lo, type2_hi, 48, deadline)?;
 
     // Peak density at `(peak_t1, peak_t2)` for diagnostic reporting.
     let peak_density = if peak_t2 > 0.0 {
@@ -515,10 +531,12 @@ pub fn evaluate_harman_parity_deficit(
     // that yields a strictly positive net prime lower bound.
     let mut min_hw = None;
     for step in 1..=22usize {
+        deadline.check("sieve-deficit")?;
         let hw = (step as f64) * 0.02;
         let lo = (0.5 - hw).max(0.01);
         let hi = (0.5 + hw).min(0.99);
-        let (_, _, _, _, nl, _, _) = integrate_harman_deficit(&buchstab, theta, lo, hi, 28);
+        let (_, _, _, _, nl, _, _) =
+            integrate_harman_deficit(&buchstab, theta, lo, hi, 28, deadline)?;
         if nl > 0.0 {
             min_hw = Some(hw);
             break;
@@ -611,5 +629,14 @@ mod tests {
         let val = gl16_integrate(0.0, 1.0, 2, |x| x.exp());
         let expected = std::f64::consts::E - 1.0;
         assert!((val - expected).abs() < 1e-13);
+    }
+
+    #[test]
+    fn sieve_deficit_honors_expired_deadline() {
+        let expired = Deadline::from_secs(0);
+        assert!(matches!(
+            evaluate_harman_parity_deficit_with_deadline(0.5, 0.25, 0.75, &expired),
+            Err(CoreError::Timeout(_))
+        ));
     }
 }

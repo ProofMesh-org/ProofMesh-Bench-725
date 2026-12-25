@@ -289,12 +289,24 @@ fn read_reference_signature(options: &CliOptions) -> LabResult<String> {
                 }
             }
         }
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        for ancestor in manifest.ancestors() {
-            let candidate = ancestor.join(relative);
-            if candidate.is_file() {
-                candidates.push(candidate);
-                break;
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().skip(1) {
+                let candidate = ancestor.join(relative);
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                    break;
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            for ancestor in manifest.ancestors() {
+                let candidate = ancestor.join(relative);
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                    break;
+                }
             }
         }
         candidates.into_iter().next().ok_or_else(|| {

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Zero-dependency Lab Runner Contract v1 thin adapter for ProofMesh-Bench-725.
+"""Zero-dependency Lab Runner Contract v1 canonical adapter for ProofMesh-Bench-725.
 
-Bridges runner-v1 job.json to `pm-parity-lab run` (candidate JSON v02) and emits
-canonical, atomically written result.json aligned with ProofMesh LAB_RUNNER_CONTRACT.md.
+Bridges runner-v1 job.json to `pm-parity-lab`, `pm-math-core` (including all
+Math Engine v2/v3/v4 runner kinds and `verify_farkas`), `research/swarm`, and
+`research/front2`, emitting canonical, atomically written 12-field result.json
+aligned with ProofMesh LAB_RUNNER_CONTRACT.md.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -24,14 +28,14 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-RUNNER_KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+RUNNER_KIND_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{1,63}\Z")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ARTIFACT_NAME_RE = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-])*(?:/[A-Za-z0-9](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-])*)*$"
+    r"\A[A-Za-z0-9](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-])*(?:/[A-Za-z0-9](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-])*)*\Z"
 )
 MEDIA_TYPE_RE = re.compile(
-    r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$"
+    r"\A[a-z0-9][a-z0-9!#$&^_.+-]{0,62}/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}\Z"
 )
 
 ALLOWED_JOB_KEYS = {
@@ -112,33 +116,63 @@ COMPUTE_TIER_MAX_N = {
     "heavy": 100_000_000,
 }
 
-MAX_DIAGNOSTICS_LEN = 16_384
-MAX_MAJOR_ARC_Q = 10_000
-
-SENSITIVE_ENV_EXACT = frozenset({
-    "PM_BRIDGE_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "PROOFMESH_TOKEN",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
+MATH_V2_RUNNER_KINDS = frozenset({
+    "math_v2_sieve_deficit",
+    "math_v2_identity_synth",
+    "math_v2_expander_dispersion",
+    "math_v2_inequality_audit",
+    "math_v3_operator_discovery",
+    "math_v3_large_sieve",
+    "math_v4_exceptional_set",
+    "math_v4_harman_optimize",
 })
-SENSITIVE_ENV_PREFIXES = (
-    "DATABASE_URL",
-    "PROOFMESH_DATABASE_URL",
-    "PG",
+
+MATH_CORE_MODES = (
+    "vaughan_check",
+    "parity_spectrum",
+    "minor_arc_energy",
+    "verify_farkas",
+    "harman_eval",
+    "cegis_eval",
+    "dual_rep_eval",
+    "tensor_sandbox",
 )
 
+MAX_DIAGNOSTICS_LEN = 16_384
+MAX_MAJOR_ARC_Q = 10_000
+MAX_SPEC_BYTES = 256 * 1024
 
-def build_clean_env() -> dict[str, str]:
-    """Return environment dict with DB, bridge, GitHub, and LLM API secrets stripped."""
-    return {
-        k: v
-        for k, v in os.environ.items()
-        if k not in SENSITIVE_ENV_EXACT and not k.startswith(SENSITIVE_ENV_PREFIXES)
-    }
+SAFE_SUBPROCESS_ENV_KEYS = frozenset({
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "COMSPEC",
+})
+
+
+def build_clean_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    python_child: bool = False,
+) -> dict[str, str]:
+    """Return a strict env_clear()-style allowlist subprocess environment."""
+    src = os.environ if base_env is None else base_env
+    clean = {k: v for k, v in src.items() if k in SAFE_SUBPROCESS_ENV_KEYS}
+    if python_child:
+        clean["PYTHONNOUSERSITE"] = "1"
+        clean["PYTHONDONTWRITEBYTECODE"] = "1"
+    return clean
+
+
+def is_valid_protocol_identifier(value: Any) -> bool:
+    """Canonical protocol identifier rule (C-038): 1..=128 ASCII, alnum start, no '..'."""
+    return isinstance(value, str) and bool(IDENTIFIER_RE.match(value)) and ".." not in value
 
 
 def read_bounded_report(report_path: Path, max_out: int) -> tuple[bytes | None, str | None]:
@@ -213,6 +247,15 @@ def is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (OverflowError, ValueError):
+        return False
+
+
 def is_safe_relative_path(rel: str) -> bool:
     if not rel or "\\" in rel or rel.startswith("/") or ":" in rel:
         return False
@@ -259,6 +302,196 @@ def load_strict_json(path: Path) -> tuple[bytes, Any]:
     return raw, data
 
 
+def _validate_math_v2_params(rk: str, params: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    tier = params.get("compute_tier", "lite")
+    if not isinstance(tier, str) or tier not in COMPUTE_TIER_MAX_N:
+        errs.append(f"params.compute_tier must be one of {sorted(COMPUTE_TIER_MAX_N)}")
+        max_n = COMPUTE_TIER_MAX_N["lite"]
+    else:
+        max_n = COMPUTE_TIER_MAX_N[tier]
+
+    common_opt = {"track", "tokens_used", "tokens_estimated"}
+
+    if rk == "math_v2_sieve_deficit":
+        allowed_p = {"compute_tier", "theta", "type2_lo", "type2_hi"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        theta = params.get("theta")
+        lo = params.get("type2_lo")
+        hi = params.get("type2_hi")
+        if not is_finite_number(theta) or not (0.0 < float(theta) < 1.0):
+            errs.append("params.theta must be a finite number in (0, 1)")
+        if not is_finite_number(lo) or not is_finite_number(hi):
+            errs.append("params.type2_lo and type2_hi must be finite numbers")
+        elif not (0.0 <= float(lo) <= float(hi) <= 1.0):
+            errs.append("require 0 <= type2_lo <= type2_hi <= 1")
+
+    elif rk == "math_v2_identity_synth":
+        allowed_p = {"compute_tier", "n", "z", "k"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        n = params.get("n")
+        z = params.get("z")
+        k = params.get("k")
+        if not is_strict_int(n) or not (20 <= n <= max_n):
+            errs.append(f"params.n must be int in 20..={max_n}")
+        if not is_strict_int(z) or not (2 <= z <= max_n):
+            errs.append(f"params.z must be int in 2..={max_n}")
+        if not is_strict_int(k) or k not in (2, 3, 4):
+            errs.append("params.k must be int in {2, 3, 4}")
+        if (
+            is_strict_int(n)
+            and is_strict_int(z)
+            and is_strict_int(k)
+            and k in (2, 3, 4)
+            and 2 <= z <= max_n
+            and n >= z**k
+        ):
+            errs.append(f"heath-brown domain violated: require n < z^k ({n} >= {z}^{k})")
+
+    elif rk == "math_v2_expander_dispersion":
+        allowed_p = {"compute_tier", "n", "p_min", "p_max", "q_max", "u", "v"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        n = params.get("n")
+        p_min = params.get("p_min")
+        p_max = params.get("p_max")
+        q_max = params.get("q_max")
+        u = params.get("u")
+        v = params.get("v")
+        for label, val in (
+            ("n", n),
+            ("p_min", p_min),
+            ("p_max", p_max),
+            ("q_max", q_max),
+            ("u", u),
+            ("v", v),
+        ):
+            if not is_strict_int(val):
+                errs.append(f"params.{label} must be an int")
+        if all(is_strict_int(x) for x in (n, p_min, p_max, q_max, u, v)):
+            if not (64 <= n <= max_n):
+                errs.append(f"params.n must be in 64..={max_n}")
+            if not (2 <= p_min <= p_max < n):
+                errs.append("require 2 <= p_min <= p_max < n")
+            if not (1 <= q_max <= n // 2):
+                errs.append("require 1 <= q_max <= n // 2")
+            if u < 1 or v < 1 or u >= n or v >= n:
+                errs.append("require 1 <= u, v < n")
+
+    elif rk == "math_v2_inequality_audit":
+        allowed_p = {"compute_tier", "n", "q_max"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        n = params.get("n")
+        q_max = params.get("q_max")
+        if not is_strict_int(n) or not (100 <= n <= max_n):
+            errs.append(f"params.n must be int in 100..={max_n}")
+        if not is_strict_int(q_max) or q_max < 1:
+            errs.append("params.q_max must be int >= 1")
+        elif is_strict_int(n) and q_max > n:
+            errs.append("params.q_max must be <= params.n")
+
+    elif rk == "math_v3_operator_discovery":
+        allowed_p = {"compute_tier", "n", "z", "u", "v"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        n = params.get("n")
+        z = params.get("z")
+        u = params.get("u")
+        v = params.get("v")
+        for label, val in (("n", n), ("z", z), ("u", u), ("v", v)):
+            if not is_strict_int(val):
+                errs.append(f"params.{label} must be an int")
+        if all(is_strict_int(x) for x in (n, z, u, v)):
+            if not (200 <= n <= max_n):
+                errs.append(f"params.n must be in 200..={max_n}")
+            if not (2 <= z <= max_n) or u < 1 or v < 1 or u >= n or v >= n:
+                errs.append(f"require 2 <= z <= {max_n} and 1 <= u, v < n")
+            elif n >= z**3:
+                errs.append(f"operator-discovery domain violated: require n < z^3 ({n} >= {z}^3)")
+
+    elif rk == "math_v3_large_sieve":
+        allowed_p = {"compute_tier", "n", "q_max", "q_split", "q_char", "rough_z", "u", "v"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        n = params.get("n")
+        q_max = params.get("q_max")
+        q_split = params.get("q_split")
+        q_char = params.get("q_char")
+        rough_z = params.get("rough_z")
+        u = params.get("u")
+        v = params.get("v")
+        for label, val in (
+            ("n", n),
+            ("q_max", q_max),
+            ("q_split", q_split),
+            ("q_char", q_char),
+            ("rough_z", rough_z),
+            ("u", u),
+            ("v", v),
+        ):
+            if not is_strict_int(val):
+                errs.append(f"params.{label} must be an int")
+        if all(is_strict_int(x) for x in (n, q_max, q_split, q_char, rough_z, u, v)):
+            if not (50 <= n <= max_n):
+                errs.append(f"params.n must be in 50..={max_n}")
+            if not (2 <= q_max <= min(256, n)):
+                errs.append("params.q_max must be in 2..=min(256, n)")
+            if not (1 <= q_split < q_max):
+                errs.append("require 1 <= q_split < q_max")
+            if not (3 <= q_char <= min(256, n)):
+                errs.append("params.q_char must be in 3..=min(256, n)")
+            if not (2 <= rough_z <= max_n) or u < 1 or v < 1 or u >= n or v >= n:
+                errs.append(f"require 2 <= rough_z <= {max_n} and 1 <= u, v < n")
+
+    elif rk == "math_v4_exceptional_set":
+        allowed_p = {"compute_tier", "n", "rough_z", "linnik_k"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        n = params.get("n")
+        rough_z = params.get("rough_z")
+        linnik_k = params.get("linnik_k")
+        for label, val in (("n", n), ("rough_z", rough_z), ("linnik_k", linnik_k)):
+            if not is_strict_int(val):
+                errs.append(f"params.{label} must be an int")
+        if all(is_strict_int(x) for x in (n, rough_z, linnik_k)):
+            if not (64 <= n <= min(50_000, max_n)):
+                errs.append(f"params.n must be in 64..={min(50_000, max_n)}")
+            if not (5 <= rough_z <= min(64, n)):
+                errs.append("params.rough_z must be in 5..=min(64, n)")
+            if not (2 <= linnik_k <= 16):
+                errs.append("params.linnik_k must be in 2..=16")
+
+    elif rk == "math_v4_harman_optimize":
+        allowed_p = {"compute_tier", "theta_base", "grid_steps", "bisection_iters", "fixed_width"} | common_opt
+        bad_p = sorted(set(params.keys()) - allowed_p)
+        if bad_p:
+            errs.append(f"unknown params for {rk}: {bad_p}")
+        theta = params.get("theta_base")
+        gs = params.get("grid_steps")
+        bi = params.get("bisection_iters")
+        fw = params.get("fixed_width")
+        if not is_finite_number(theta) or not (0.35 <= float(theta) <= 0.65):
+            errs.append("params.theta_base must be a finite number in [0.35, 0.65]")
+        if not is_strict_int(gs) or not (6 <= gs <= 40):
+            errs.append("params.grid_steps must be an int in 6..=40")
+        if not is_strict_int(bi) or not (8 <= bi <= 40):
+            errs.append("params.bisection_iters must be an int in 8..=40")
+        if not is_finite_number(fw) or not (0.10 <= float(fw) <= 0.80):
+            errs.append("params.fixed_width must be a finite number in [0.10, 0.80]")
+
+    return errs
+
+
 def validate_job(job: Any) -> list[str]:
     errs: list[str] = []
     if not isinstance(job, dict):
@@ -275,7 +508,7 @@ def validate_job(job: Any) -> list[str]:
         errs.append("schema_version must be integer 1")
 
     job_id = job.get("job_id")
-    if not isinstance(job_id, str) or not IDENTIFIER_RE.match(job_id):
+    if not is_valid_protocol_identifier(job_id):
         errs.append("invalid job_id")
 
     runner_kind = job.get("runner_kind")
@@ -302,20 +535,37 @@ def validate_job(job: Any) -> list[str]:
         if not is_strict_int(mm) or not (16 <= mm <= 1_048_576):
             errs.append("resource_limits.max_memory_mb must be int in [16, 1048576]")
         mc = limits.get("max_cpus")
-        if isinstance(mc, bool) or not isinstance(mc, (int, float)) or not (0 < mc <= 1024):
-            errs.append("resource_limits.max_cpus must be number in (0, 1024]")
+        if not is_finite_number(mc) or not (0.0 < float(mc) <= 1024.0):
+            errs.append("resource_limits.max_cpus must be finite number in (0, 1024]")
         mo = limits.get("max_output_bytes")
         if not is_strict_int(mo) or not (1024 <= mo <= 1_073_741_824):
             errs.append("resource_limits.max_output_bytes must be int in [1024, 1073741824]")
-        if "network" in limits and limits["network"] not in ("none", "restricted"):
-            errs.append("resource_limits.network must be 'none' or 'restricted'")
+        if "network" in limits:
+            net = limits["network"]
+            if net == "restricted":
+                errs.append(
+                    "resource_limits.network='restricted' is rejected for offline Bench-725 runs; use 'none'"
+                )
+            elif net != "none":
+                errs.append("resource_limits.network must be 'none' for offline Bench-725 runs")
 
     params = job.get("params")
     if not isinstance(params, dict):
         errs.append("params must be an object")
     else:
-        if "track" in params and params["track"] not in ALLOWED_TRACKS:
+        if "track" in params and (
+            not isinstance(params["track"], str) or params["track"] not in ALLOWED_TRACKS
+        ):
             errs.append(f"params.track must be one of {sorted(ALLOWED_TRACKS)}")
+        if "tokens_used" in params:
+            tu = params["tokens_used"]
+            if not is_finite_number(tu) or float(tu) < 0.0:
+                errs.append("params.tokens_used must be finite non-negative number")
+        if "tokens_estimated" in params:
+            te = params["tokens_estimated"]
+            if not is_finite_number(te) or float(te) < 0.0:
+                errs.append("params.tokens_estimated must be finite non-negative number")
+
         if runner_kind == "parity_725":
             has_path = "candidate_path" in params
             has_inline = "candidate" in params
@@ -328,57 +578,41 @@ def validate_job(job: Any) -> list[str]:
             if has_inline and not isinstance(params["candidate"], dict):
                 errs.append("params.candidate must be an object")
             tier = params.get("compute_tier", "lite")
-            if tier not in COMPUTE_TIER_MAX_N:
+            if not isinstance(tier, str) or tier not in COMPUTE_TIER_MAX_N:
                 errs.append(f"params.compute_tier must be one of {sorted(COMPUTE_TIER_MAX_N)}")
             max_n = params.get("max_n")
             if not is_strict_int(max_n) or max_n < 100:
                 errs.append("params.max_n must be integer >= 100")
-            elif tier in COMPUTE_TIER_MAX_N and max_n > COMPUTE_TIER_MAX_N[tier]:
+            elif isinstance(tier, str) and tier in COMPUTE_TIER_MAX_N and max_n > COMPUTE_TIER_MAX_N[tier]:
                 errs.append(
                     f"params.max_n={max_n} exceeds compute_tier={tier!r} cap ({COMPUTE_TIER_MAX_N[tier]})"
                 )
             split = params.get("split", "explore")
             if split not in ("explore", "holdout"):
                 errs.append("params.split must be 'explore' or 'holdout'")
-            if "tokens_used" in params:
-                tu = params["tokens_used"]
-                if isinstance(tu, bool) or not isinstance(tu, (int, float)) or tu < 0:
-                    errs.append("params.tokens_used must be non-negative number")
-            if "tokens_estimated" in params:
-                te = params["tokens_estimated"]
-                if isinstance(te, bool) or not isinstance(te, (int, float)) or te < 0:
-                    errs.append("params.tokens_estimated must be non-negative number")
         elif runner_kind == "math_core":
             mode = params.get("mode")
-            if mode not in (
-                "vaughan_check",
-                "parity_spectrum",
-                "minor_arc_energy",
-                "harman_eval",
-                "cegis_eval",
-                "dual_rep_eval",
-                "tensor_sandbox",
-            ):
-                errs.append(
-                    "params.mode must be 'vaughan_check', 'parity_spectrum', 'minor_arc_energy', 'harman_eval', 'cegis_eval', 'dual_rep_eval', or 'tensor_sandbox'"
-                )
+            if mode not in MATH_CORE_MODES:
+                errs.append(f"params.mode must be one of {list(MATH_CORE_MODES)}")
             tier = params.get("compute_tier", "lite")
-            if tier not in COMPUTE_TIER_MAX_N:
+            if not isinstance(tier, str) or tier not in COMPUTE_TIER_MAX_N:
                 errs.append(f"params.compute_tier must be one of {sorted(COMPUTE_TIER_MAX_N)}")
             n = params.get("n")
-            if mode != "harman_eval":
+            if mode not in ("harman_eval", "verify_farkas"):
                 if not is_strict_int(n) or n < 100:
                     errs.append("params.n must be integer >= 100")
-                elif tier in COMPUTE_TIER_MAX_N and n > COMPUTE_TIER_MAX_N[tier]:
+                elif isinstance(tier, str) and tier in COMPUTE_TIER_MAX_N and n > COMPUTE_TIER_MAX_N[tier]:
                     errs.append(
                         f"params.n={n} exceeds compute_tier={tier!r} cap ({COMPUTE_TIER_MAX_N[tier]})"
                     )
+            if mode == "verify_farkas":
+                sp = params.get("spec_path")
+                if not isinstance(sp, str) or not is_safe_relative_path(sp):
+                    errs.append("params.spec_path must be a safe relative path")
             if mode == "vaughan_check":
                 for k in ("u", "v"):
                     if not is_strict_int(params.get(k)) or params[k] < 1:
                         errs.append(f"params.{k} must be integer >= 1")
-            if mode == "harman_eval":
-                pass
             if mode == "minor_arc_energy":
                 qm = params.get("q_max")
                 if not is_strict_int(qm) or not (1 <= qm <= MAX_MAJOR_ARC_Q):
@@ -388,8 +622,8 @@ def validate_job(job: Any) -> list[str]:
             if mode == "harman_eval":
                 for k in ("alpha", "beta"):
                     val = params.get(k)
-                    if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 < float(val) < 1.0):
-                        errs.append(f"params.{k} must be number in (0, 1)")
+                    if not is_finite_number(val) or not (0.0 < float(val) < 1.0):
+                        errs.append(f"params.{k} must be finite number in (0, 1)")
             if mode == "tensor_sandbox":
                 dim = params.get("dim", 32)
                 if not is_strict_int(dim) or not (8 <= dim <= 128):
@@ -409,6 +643,8 @@ def validate_job(job: Any) -> list[str]:
                     errs.append("params.model_path must be a safe relative path")
         elif runner_kind in FRONT2_RUNNER_KINDS:
             errs.extend(_FRONT2_DISPATCH.validate_front2_params(runner_kind, params, is_safe_relative_path))
+        elif runner_kind in MATH_V2_RUNNER_KINDS:
+            errs.extend(_validate_math_v2_params(runner_kind, params))
 
     for key in (
         "project_id",
@@ -422,7 +658,7 @@ def validate_job(job: Any) -> list[str]:
     ):
         if key in job:
             v = job[key]
-            if not isinstance(v, str) or not IDENTIFIER_RE.match(v):
+            if not is_valid_protocol_identifier(v):
                 errs.append(f"invalid {key}")
 
     for key in ("work_version", "source_version"):
@@ -469,6 +705,30 @@ def validate_result(result: Any, skip_digest: bool = False) -> list[str]:
 
     if result.get("schema_version") != 1 or not is_strict_int(result.get("schema_version")):
         errs.append("schema_version must be integer 1")
+    if not is_valid_protocol_identifier(result.get("job_id")):
+        errs.append("invalid job_id")
+    rk = result.get("runner_kind")
+    if not isinstance(rk, str) or not RUNNER_KIND_RE.match(rk):
+        errs.append("invalid runner_kind")
+
+    for key in (
+        "project_id",
+        "work_id",
+        "bench_id",
+        "manifest_version",
+        "request_id",
+        "capability",
+        "environment_id",
+        "source_delivery_id",
+    ):
+        if key in result and not is_valid_protocol_identifier(result[key]):
+            errs.append(f"invalid {key}")
+    for key in ("work_version", "source_version"):
+        if key in result and (not is_strict_int(result[key]) or result[key] < 1):
+            errs.append(f"{key} must be integer >= 1")
+    if ("source_delivery_id" in result) != ("source_version" in result):
+        errs.append("source_delivery_id and source_version must appear together")
+
     verdict = result.get("verdict")
     ok = result.get("ok")
     fc = result.get("failure_class")
@@ -496,6 +756,10 @@ def validate_result(result: Any, skip_digest: bool = False) -> list[str]:
     metrics = result.get("metrics")
     if not isinstance(metrics, dict) or not is_strict_int(metrics.get("duration_ms")) or metrics["duration_ms"] < 0:
         errs.append("metrics must be an object with non-negative integer duration_ms")
+    else:
+        for mk, mv in metrics.items():
+            if not is_finite_number(mv):
+                errs.append(f"metrics.{mk} must be a finite number")
 
     artifacts = result.get("artifacts")
     if not isinstance(artifacts, list) or len(artifacts) > 128:
@@ -573,16 +837,23 @@ def build_result(
     summary: dict[str, Any] | None = None,
     extra_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    config_sha = (
-        compute_config_sha256(job)
-        if job and "schema_version" in job and "params" in job and "runner_kind" in job
-        else raw_input_sha
+    config_sha = raw_input_sha
+    if job and "schema_version" in job and "params" in job and "runner_kind" in job:
+        try:
+            config_sha = compute_config_sha256(job)
+        except (TypeError, ValueError):
+            config_sha = raw_input_sha
+    job_id = str(job["job_id"]) if job and is_valid_protocol_identifier(job.get("job_id")) else "invalid-job"
+    runner_kind = (
+        str(job["runner_kind"])
+        if job and isinstance(job.get("runner_kind"), str) and RUNNER_KIND_RE.match(job["runner_kind"])
+        else "parity_725"
     )
-    job_id = str(job["job_id"]) if job and isinstance(job.get("job_id"), str) and IDENTIFIER_RE.match(job["job_id"]) else "invalid-job"
-    runner_kind = str(job["runner_kind"]) if job and isinstance(job.get("runner_kind"), str) and RUNNER_KIND_RE.match(job["runner_kind"]) else "parity_725"
     metrics: dict[str, Any] = {"duration_ms": max(0, int(duration_ms))}
     if extra_metrics:
-        metrics.update(extra_metrics)
+        for mk, mv in extra_metrics.items():
+            if is_finite_number(mv):
+                metrics[mk] = mv
     sorted_artifacts = sorted(artifacts or [], key=lambda a: a["name"])
     result: dict[str, Any] = {
         "schema_version": 1,
@@ -602,10 +873,35 @@ def build_result(
         result["summary"] = summary
     if job:
         for key in OPTIONAL_ECHO_KEYS:
+            if key in ("source_delivery_id", "source_version"):
+                continue
             if key in job:
-                result[key] = job[key]
+                if key == "work_version":
+                    if is_strict_int(job[key]) and job[key] >= 1:
+                        result[key] = job[key]
+                elif is_valid_protocol_identifier(job[key]):
+                    result[key] = job[key]
+        src_del_id = job.get("source_delivery_id")
+        src_ver = job.get("source_version")
+        if is_valid_protocol_identifier(src_del_id) and is_strict_int(src_ver) and src_ver >= 1:
+            result["source_delivery_id"] = src_del_id
+            result["source_version"] = src_ver
     result["result_sha256"] = compute_result_sha256(result)
     return result
+
+
+def result_exit_code(result: dict[str, Any]) -> int:
+    verdict = result.get("verdict")
+    fc = result.get("failure_class")
+    if verdict in ("passed", "not_run"):
+        return 0
+    if verdict == "failed":
+        return 1
+    if fc == "invalid_input":
+        return 2
+    if fc == "timeout":
+        return 124
+    return 3
 
 
 def find_lab_binary(explicit: str | None) -> list[str] | None:
@@ -628,13 +924,13 @@ def find_lab_binary(explicit: str | None) -> list[str] | None:
 
 def extract_extra_metrics(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    if "tokens_used" in params:
+    if "tokens_used" in params and is_finite_number(params["tokens_used"]):
         out["tokens_used"] = params["tokens_used"]
     return out
 
 
-def find_math_core_binary(explicit: str | None) -> list[str] | None:
-    if explicit:
+def find_math_core_binary(explicit: str | Path | None) -> list[str] | None:
+    if explicit is not None:
         p = Path(explicit)
         if p.is_file():
             return [str(p.resolve())]
@@ -645,10 +941,599 @@ def find_math_core_binary(explicit: str | None) -> list[str] | None:
         if p.is_file():
             return [str(p.resolve())]
         return None
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or REPO_ROOT / "rust" / "target")
+    candidate = target / "release" / ("pm-math-core.exe" if os.name == "nt" else "pm-math-core")
+    if candidate.is_file():
+        return [str(candidate.resolve())]
     found = shutil.which("pm-math-core")
     if found:
         return [found]
     return None
+
+
+def build_math_v2_cli_args(job: dict[str, Any], out_path: Path) -> list[str]:
+    rk = job["runner_kind"]
+    p = job["params"]
+    timeout = str(job["timeout_secs"])
+    if rk == "math_v2_sieve_deficit":
+        return [
+            "sieve-deficit",
+            "--theta",
+            str(p["theta"]),
+            "--type2-lo",
+            str(p["type2_lo"]),
+            "--type2-hi",
+            str(p["type2_hi"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v2_identity_synth":
+        return [
+            "identity-synth",
+            "--n",
+            str(p["n"]),
+            "--z",
+            str(p["z"]),
+            "--k",
+            str(p["k"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v2_expander_dispersion":
+        return [
+            "expander-dispersion",
+            "--n",
+            str(p["n"]),
+            "--p-min",
+            str(p["p_min"]),
+            "--p-max",
+            str(p["p_max"]),
+            "--q-max",
+            str(p["q_max"]),
+            "--u",
+            str(p["u"]),
+            "--v",
+            str(p["v"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v2_inequality_audit":
+        return [
+            "inequality-audit",
+            "--n",
+            str(p["n"]),
+            "--q-max",
+            str(p["q_max"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v3_operator_discovery":
+        return [
+            "operator-discovery",
+            "--n",
+            str(p["n"]),
+            "--z",
+            str(p["z"]),
+            "--u",
+            str(p["u"]),
+            "--v",
+            str(p["v"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v3_large_sieve":
+        return [
+            "large-sieve",
+            "--n",
+            str(p["n"]),
+            "--q-max",
+            str(p["q_max"]),
+            "--q-split",
+            str(p["q_split"]),
+            "--q-char",
+            str(p["q_char"]),
+            "--rough-z",
+            str(p["rough_z"]),
+            "--u",
+            str(p["u"]),
+            "--v",
+            str(p["v"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v4_exceptional_set":
+        return [
+            "exceptional-set",
+            "--n",
+            str(p["n"]),
+            "--rough-z",
+            str(p["rough_z"]),
+            "--linnik-k",
+            str(p["linnik_k"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    if rk == "math_v4_harman_optimize":
+        return [
+            "harman-optimize",
+            "--theta-base",
+            str(p["theta_base"]),
+            "--grid-steps",
+            str(p["grid_steps"]),
+            "--bisection-iters",
+            str(p["bisection_iters"]),
+            "--fixed-width",
+            str(p["fixed_width"]),
+            "--timeout-secs",
+            timeout,
+            "--out",
+            str(out_path),
+        ]
+    raise ValueError(f"unsupported runner_kind: {rk}")
+
+
+def _numeric_only(items: dict[str, Any]) -> dict[str, int | float]:
+    return {k: v for k, v in items.items() if is_finite_number(v)}
+
+
+def extract_math_v2_metrics(
+    rk: str,
+    payload: dict[str, Any],
+) -> tuple[str, str, dict[str, int | float], dict[str, Any]]:
+    """Map pm-math-core v2/v3/v4 output into canonical runner-v1 fields.
+
+    Returns `(canonical_verdict, engine_verdict, numeric_metrics, summary_fields)`.
+    """
+    raw_summary = payload.get("summary")
+    summary: dict[str, Any] = dict(raw_summary) if isinstance(raw_summary, dict) else {}
+    if rk in {"math_v2_sieve_deficit", "math_v4_harman_optimize"}:
+        # Even an older binary must not promote this exploratory proxy.
+        if "breaks_parity_wall" in summary:
+            summary["proxy_positive"] = summary.pop("breaks_parity_wall")
+        summary["v3_eligible"] = False
+
+    summary["evidence_level"] = "numerical"
+    summary["content_sha256"] = payload.get("content_sha256")
+
+    if rk == "math_v2_sieve_deficit":
+        engine_verdict = "legacy_proxy_only"
+        numeric = _numeric_only(
+            {
+                "chen_lower_constant": (summary.get("chen_1_2") or {}).get("chen_lower_constant"),
+                "net_prime_lower_bound": summary.get("net_prime_lower_bound"),
+            }
+        )
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "certificate_sha256": summary.get("certificate_sha256"),
+                "pure_linear_sieve_hits_parity_wall": summary.get("pure_linear_sieve_hits_parity_wall"),
+            }
+        )
+    elif rk == "math_v2_identity_synth":
+        hb = summary.get("heath_brown") or {}
+        fc = summary.get("farkas_certificate") or {}
+        engine_verdict = (
+            "certificate_valid"
+            if hb.get("identity_domain_valid") and fc.get("valid")
+            else "certificate_failed"
+        )
+        numeric = _numeric_only({"heath_brown_max_abs_err": hb.get("max_abs_err")})
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+                "farkas_valid": fc.get("valid"),
+                "auto_separator": summary.get("auto_separator"),
+            }
+        )
+    elif rk == "math_v2_expander_dispersion":
+        exp = summary.get("expander") or {}
+        dy = summary.get("dyadic_type2") or {}
+        bv = summary.get("bv_dispersion") or {}
+        engine_verdict = (
+            "diagnostics_verified"
+            if is_finite_number(dy.get("conservation_err"))
+            and float(dy.get("conservation_err", 1.0)) < 1e-8
+            else "conservation_failed"
+        )
+        numeric = _numeric_only(
+            {
+                "gap_retention_ratio": exp.get("gap_retention_ratio"),
+                "max_ap_diff_lambda_vs_rough_even": bv.get("max_ap_diff_lambda_vs_rough_even"),
+                "dyadic_conservation_err": dy.get("conservation_err"),
+            }
+        )
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+            }
+        )
+    elif rk == "math_v2_inequality_audit":
+        chains = summary.get("chains") or []
+        trap_ok = any(
+            isinstance(c, dict)
+            and c.get("chain_name") == "circular_parity_reduction_trap"
+            and c.get("reachability_status") == "REJECTED_CIRCULAR_PARITY"
+            for c in chains
+        )
+        engine_verdict = "audit_verified" if trap_ok else "audit_failed"
+        opt = summary.get("lichtman_dual_opt") or {}
+        numeric = _numeric_only(
+            {
+                "lichtman_optimal_s": opt.get("optimal_weight_s"),
+                "lichtman_joint_exponent": opt.get("joint_exponent"),
+            }
+        )
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+                "trap_rejected": trap_ok,
+            }
+        )
+    elif rk == "math_v3_operator_discovery":
+        ids = summary.get("identities_rediscovered") or []
+        all_exact = len(ids) == 2 and all(isinstance(item, dict) and item.get("exact_verified") for item in ids)
+        dim_red = bool(summary.get("obstruction_dim_reduced"))
+        engine_verdict = (
+            "discovery_loop_verified"
+            if all_exact and dim_red
+            else ("identities_verified_no_admission" if all_exact else "discovery_failed")
+        )
+        numeric = _numeric_only({"deduplicated_count": summary.get("deduplicated_count")})
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+                "round1_admitted_operator": summary.get("round1_admitted_operator"),
+                "obstruction_dim_reduced": dim_red,
+            }
+        )
+    elif rk == "math_v3_large_sieve":
+        add_rows = summary.get("additive_rows") or []
+        mul_rows = summary.get("multiplicative_rows") or []
+        add_ok = bool(add_rows) and all(isinstance(r, dict) and r.get("bound_holds") for r in add_rows)
+        mul_ok = bool(mul_rows) and all(
+            isinstance(r, dict)
+            and r.get("bound_holds")
+            and is_finite_number(r.get("max_parseval_rel_err"))
+            and float(r.get("max_parseval_rel_err", 1.0)) < 1e-8
+            for r in mul_rows
+        )
+        engine_verdict = "large_sieve_verified" if add_ok and mul_ok else "large_sieve_failed"
+        numeric = _numeric_only(
+            {
+                "farey_point_count": summary.get("farey_point_count"),
+                "odd_prime_moduli_count": summary.get("odd_prime_moduli_count"),
+                "lambda_vs_rough_even_char_energy_ratio": summary.get(
+                    "lambda_vs_rough_even_char_energy_ratio"
+                ),
+            }
+        )
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+            }
+        )
+    elif rk == "math_v4_exceptional_set":
+        p_ok = bool(summary.get("parseval_fourth_holds"))
+        lin = summary.get("linnik_short_shift") or {}
+        l_ok = bool(lin.get("variance_identity_holds"))
+        hit_rate = lin.get("nonzero_hit_rate")
+        hit_ok = is_finite_number(hit_rate) and float(hit_rate) > 0.01
+        th_rows = summary.get("thresholds") or []
+        c_ok = len(th_rows) == 3 and all(
+            isinstance(r, dict)
+            and r.get("chebyshev_bound_holds")
+            and r.get("rough_chebyshev_bound_holds")
+            for r in th_rows
+        )
+        engine_verdict = (
+            "exceptional_set_verified"
+            if p_ok and l_ok and hit_ok and c_ok
+            else "exceptional_set_failed"
+        )
+        numeric = _numeric_only(
+            {
+                "fourth_moment_rel_err": summary.get("fourth_moment_rel_err"),
+                "mean_rel_error_lambda": summary.get("mean_rel_error_lambda"),
+                "rough_to_lambda_l2_ratio": summary.get("rough_to_lambda_l2_ratio"),
+                "linnik_nonzero_hit_rate": hit_rate,
+                "linnik_effective_power_count": lin.get("effective_power_count"),
+            }
+        )
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+                "linnik_variance_identity_holds": l_ok,
+            }
+        )
+    elif rk == "math_v4_harman_optimize":
+        mono = bool(summary.get("frontier_monotone_nonincreasing"))
+        asym = summary.get("asymmetric_window") or {}
+        best = summary.get("chen_best")
+        if best is None:
+            engine_verdict = "harman_opt_infeasible_domain" if mono else "harman_opt_failed"
+            chen_const = None
+            tier = None
+        else:
+            c_val = best.get("chen_lower_constant")
+            v_val = best.get("v")
+            valid_best = (
+                is_finite_number(c_val)
+                and is_finite_number(v_val)
+                and float(v_val) <= 3.0 + 1e-12
+            )
+            engine_verdict = "harman_opt_proxy_only" if mono and valid_best else "harman_opt_failed"
+            chen_const = c_val
+            tier = best.get("reachability_tier")
+        numeric = _numeric_only(
+            {
+                "chen_best_constant": chen_const,
+                "chen_gain_over_1973": summary.get("chen_gain_over_1973"),
+                "asymmetric_gain_over_symmetric": asym.get("gain_over_symmetric"),
+            }
+        )
+        summary.update(
+            {
+                "engine_verdict": engine_verdict,
+                "report_sha256": summary.get("report_sha256"),
+                "chen_1973_feasible": summary.get("chen_1973_feasible"),
+                "reachability_tier": tier,
+                "frontier_monotone_nonincreasing": mono,
+                "saturates_proxy_ceiling": asym.get("saturates_proxy_ceiling"),
+            }
+        )
+    else:
+        raise ValueError(f"unsupported runner_kind: {rk}")
+
+    canonical_verdict = "failed" if engine_verdict.endswith("_failed") else "passed"
+    return canonical_verdict, engine_verdict, numeric, summary
+
+
+def execute_math_v2_job(
+    job: dict[str, Any],
+    *,
+    raw_sha: str | None = None,
+    artifacts_dir: Path | None = None,
+    dry_run: bool = False,
+    math_core_bin: str | Path | None = None,
+    repo_root: Path = REPO_ROOT,
+    start: float | None = None,
+) -> dict[str, Any]:
+    """Execute a `MATH_V2_RUNNER_KINDS` job and return a schema-valid 12-field result dict."""
+    t0 = time.monotonic() if start is None else start
+    if raw_sha is not None:
+        fallback_sha = raw_sha
+    else:
+        try:
+            fallback_sha = sha256_bytes(
+                json.dumps(job, sort_keys=True, default=str, allow_nan=True).encode("utf-8")
+            )
+        except (TypeError, ValueError):
+            fallback_sha = sha256_bytes(repr(job).encode("utf-8", errors="replace"))
+    errs = validate_job(job)
+    if errs or not isinstance(job, dict) or job.get("runner_kind") not in MATH_V2_RUNNER_KINDS:
+        if not errs:
+            errs = [f"unsupported runner_kind: {job.get('runner_kind')!r}"]
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return build_result(
+            job=job if isinstance(job, dict) else None,
+            raw_input_sha=fallback_sha,
+            verdict="infra_fault",
+            failure_class="invalid_input",
+            trusted_execution=False,
+            duration_ms=elapsed,
+            diagnostics="invalid job: " + "; ".join(errs),
+        )
+
+    rk = job["runner_kind"]
+    params = job["params"]
+    extra_metrics = extract_extra_metrics(params)
+
+    if dry_run:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        summary: dict[str, Any] = {
+            "evidence_level": "numerical",
+            "engine_verdict": "dry_run_unexecuted",
+            "compute_tier": params.get("compute_tier", "lite"),
+            "note": "dry-run validation only; never marks passed",
+        }
+        if "tokens_estimated" in params:
+            summary["tokens_estimated"] = params["tokens_estimated"]
+        return build_result(
+            job=job,
+            raw_input_sha=fallback_sha,
+            verdict="not_run",
+            failure_class=None,
+            trusted_execution=False,
+            duration_ms=elapsed,
+            diagnostics=f"dry-run validated {rk} job contract without executing pm-math-core",
+            artifacts=[],
+            summary=summary,
+            extra_metrics=extra_metrics,
+        )
+
+    cmd_prefix = find_math_core_binary(math_core_bin)
+    if cmd_prefix is None:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return build_result(
+            job=job,
+            raw_input_sha=fallback_sha,
+            verdict="infra_fault",
+            failure_class="environment",
+            trusted_execution=False,
+            duration_ms=elapsed,
+            diagnostics="pm-math-core binary not found; pass --math-core-bin or set PM_MATH_CORE_BIN",
+        )
+
+    clean_env = build_clean_env()
+    with tempfile.TemporaryDirectory(prefix="pm_math_v2_") as tmp_dir:
+        out_json = Path(tmp_dir) / "engine_out.json"
+        cmd = [*cmd_prefix, *build_math_v2_cli_args(job, out_json)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=int(job["timeout_secs"]) + 5,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = int((time.monotonic() - t0) * 1000)
+            return build_result(
+                job=job,
+                raw_input_sha=fallback_sha,
+                verdict="infra_fault",
+                failure_class="timeout",
+                trusted_execution=True,
+                duration_ms=elapsed,
+                diagnostics=f"pm-math-core subprocess exceeded timeout_secs={job['timeout_secs']}",
+            )
+
+        elapsed = int((time.monotonic() - t0) * 1000)
+        if proc.returncode != 0 or not out_json.is_file():
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+            return build_result(
+                job=job,
+                raw_input_sha=fallback_sha,
+                verdict="infra_fault",
+                failure_class="environment",
+                trusted_execution=True,
+                duration_ms=elapsed,
+                diagnostics=f"pm-math-core exited with {proc.returncode}: {err_tail}",
+                extra_metrics={"returncode": proc.returncode},
+            )
+
+        max_out = int(job["resource_limits"]["max_output_bytes"])
+        report_bytes, read_err = read_bounded_report(out_json, max_out)
+        if report_bytes is None:
+            return build_result(
+                job=job,
+                raw_input_sha=fallback_sha,
+                verdict="infra_fault",
+                failure_class="resource_limit",
+                trusted_execution=True,
+                duration_ms=elapsed,
+                diagnostics=read_err or f"engine output exceeds max_output_bytes={max_out}",
+            )
+
+        try:
+            payload = json.loads(
+                report_bytes.decode("utf-8"),
+                object_pairs_hook=validate_no_duplicate_keys,
+                parse_constant=lambda c: (_ for _ in ()).throw(
+                    ValueError(f"Non-standard JSON constant forbidden: {c}")
+                ),
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return build_result(
+                job=job,
+                raw_input_sha=fallback_sha,
+                verdict="infra_fault",
+                failure_class="environment",
+                trusted_execution=True,
+                duration_ms=elapsed,
+                diagnostics=f"pm-math-core emitted invalid JSON: {exc}",
+            )
+
+        if not isinstance(payload, dict):
+            return build_result(
+                job=job,
+                raw_input_sha=fallback_sha,
+                verdict="infra_fault",
+                failure_class="environment",
+                trusted_execution=True,
+                duration_ms=elapsed,
+                diagnostics="pm-math-core output root must be a JSON object",
+            )
+
+        artifacts: list[dict[str, Any]] = []
+        if artifacts_dir is not None:
+            art_name = "math-core-report.json"
+            atomic_write_bytes(artifacts_dir / art_name, report_bytes)
+            artifacts.append(
+                {
+                    "name": art_name,
+                    "sha256": sha256_bytes(report_bytes),
+                    "bytes": len(report_bytes),
+                    "media_type": "application/json",
+                }
+            )
+
+        canonical_verdict, engine_verdict, numeric_metrics, summary_fields = (
+            extract_math_v2_metrics(rk, payload)
+        )
+        merged_metrics: dict[str, Any] = {**numeric_metrics, **extra_metrics}
+        if "tokens_estimated" in params:
+            summary_fields["tokens_estimated"] = params["tokens_estimated"]
+
+        is_failed = canonical_verdict == "failed"
+        return build_result(
+            job=job,
+            raw_input_sha=fallback_sha,
+            verdict=canonical_verdict,
+            failure_class="proof_rejected" if is_failed else None,
+            trusted_execution=True,
+            duration_ms=elapsed,
+            diagnostics=(
+                f"pm-math-core {rk} completed with engine_verdict={engine_verdict} "
+                "(execution-only; does not set PM verification_status=verified)"
+            ),
+            artifacts=artifacts,
+            summary=summary_fields,
+            extra_metrics=merged_metrics,
+        )
+
+
+def verify_math_v2_receipt(
+    job: dict[str, Any],
+    recorded_result: dict[str, Any],
+    *,
+    binary: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Independently re-run `job` and verify bit-identical hashes and verdicts."""
+    errs: list[str] = []
+    fresh = execute_math_v2_job(job, math_core_bin=binary, dry_run=False)
+    if not fresh.get("ok"):
+        return False, [f"fresh rerun failed: {fresh.get('verdict')} ({fresh.get('failure_class')})"]
+    for key in ("config_sha256", "result_sha256", "verdict"):
+        if fresh.get(key) != recorded_result.get(key):
+            errs.append(
+                f"{key} mismatch: recorded={recorded_result.get(key)!r} vs fresh={fresh.get(key)!r}"
+            )
+    rec_summary = recorded_result.get("summary")
+    fr_summary = fresh.get("summary") or {}
+    if not isinstance(rec_summary, dict):
+        errs.append("recorded_result.summary must be an object")
+        return False, errs
+    for skey in ("engine_verdict", "content_sha256"):
+        if rec_summary.get(skey) != fr_summary.get(skey):
+            errs.append(
+                f"summary.{skey} mismatch: recorded={rec_summary.get(skey)!r} vs fresh={fr_summary.get(skey)!r}"
+            )
+    return len(errs) == 0, errs
 
 
 def run_math_core_job(
@@ -669,8 +1554,10 @@ def run_math_core_job(
     extra_metrics = extract_extra_metrics(params)
 
     cli_args: list[str]
+    repro_cli_args: list[str]
     if mode == "vaughan_check":
         cli_args = ["vaughan-check", "--n", str(n), "--u", str(params["u"]), "--v", str(params["v"])]
+        repro_cli_args = list(cli_args)
     elif mode == "parity_spectrum":
         cli_args = [
             "parity-spectrum",
@@ -681,6 +1568,31 @@ def run_math_core_job(
             "--small-cutoff",
             str(params.get("small_cutoff", 7)),
         ]
+        repro_cli_args = list(cli_args)
+    elif mode == "verify_farkas":
+        spec_rel = params["spec_path"]
+        try:
+            spec_path = resolve_repo_relative(spec_rel, repo_root)
+            if not spec_path.is_file():
+                raise ValueError(f"spec_path not found: {spec_rel}")
+            st = spec_path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SPEC_BYTES:
+                raise ValueError(f"spec_path must be regular file <= {MAX_SPEC_BYTES} bytes: {spec_rel}")
+        except ValueError as exc:
+            elapsed = int((time.monotonic() - start) * 1000)
+            res = build_result(
+                job=job,
+                raw_input_sha=raw_sha,
+                verdict="infra_fault",
+                failure_class="invalid_input",
+                trusted_execution=False,
+                duration_ms=elapsed,
+                diagnostics=str(exc),
+            )
+            atomic_write_json(out_path, res)
+            return 2
+        cli_args = ["verify-farkas", "--spec", str(spec_path)]
+        repro_cli_args = ["verify-farkas", "--spec", spec_rel]
     elif mode == "harman_eval":
         cli_args = [
             "harman-eval",
@@ -691,6 +1603,7 @@ def run_math_core_job(
             "--grid",
             str(params.get("grid", 256)),
         ]
+        repro_cli_args = list(cli_args)
     elif mode == "cegis_eval":
         cli_args = [
             "cegis-eval",
@@ -703,6 +1616,7 @@ def run_math_core_job(
             "--v",
             str(params.get("v", 25)),
         ]
+        repro_cli_args = list(cli_args)
     elif mode == "dual_rep_eval":
         cli_args = [
             "dual-rep-eval",
@@ -717,6 +1631,7 @@ def run_math_core_job(
             "--rough-z",
             str(params.get("rough_z", 10)),
         ]
+        repro_cli_args = list(cli_args)
     elif mode == "tensor_sandbox":
         cli_args = [
             "tensor-sandbox",
@@ -727,6 +1642,7 @@ def run_math_core_job(
             "--rough-z",
             str(params.get("rough_z", 10)),
         ]
+        repro_cli_args = list(cli_args)
     else:
         cli_args = [
             "minor-arc-energy",
@@ -739,11 +1655,25 @@ def run_math_core_job(
         ]
         if "rough_z" in params:
             cli_args.extend(["--rough-z", str(params["rough_z"])])
+        repro_cli_args = list(cli_args)
     cli_args.extend(["--timeout-secs", str(job["timeout_secs"])])
-    repro_cmd = "pm-math-core " + " ".join(cli_args)
+    repro_cli_args.extend(["--timeout-secs", str(job["timeout_secs"])])
+    repro_cmd = "pm-math-core " + " ".join(repro_cli_args)
 
     if dry_run:
         elapsed = int((time.monotonic() - start) * 1000)
+        summary: dict[str, Any] = {
+            "evidence_level": "numerical",
+            "compute_tier": compute_tier,
+            "track": track,
+            "mode": mode,
+            "n": n,
+            "repro_command": repro_cmd,
+        }
+        if mode == "verify_farkas":
+            summary["spec_path"] = params["spec_path"]
+        if "tokens_estimated" in params:
+            summary["tokens_estimated"] = params["tokens_estimated"]
         res = build_result(
             job=job,
             raw_input_sha=raw_sha,
@@ -752,14 +1682,7 @@ def run_math_core_job(
             trusted_execution=False,
             duration_ms=elapsed,
             diagnostics="dry-run validated math_core job contract without executing pm-math-core",
-            summary={
-                "evidence_level": "numerical",
-                "compute_tier": compute_tier,
-                "track": track,
-                "mode": mode,
-                "n": n,
-                "repro_command": repro_cmd,
-            },
+            summary=summary,
             extra_metrics=extra_metrics,
         )
         atomic_write_json(out_path, res)
@@ -838,7 +1761,13 @@ def run_math_core_job(
             atomic_write_json(out_path, res)
             return 3
 
-        report_obj = json.loads(report_bytes.decode("utf-8"))
+        report_obj = json.loads(
+            report_bytes.decode("utf-8"),
+            object_pairs_hook=validate_no_duplicate_keys,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                ValueError(f"Non-standard JSON constant forbidden: {c}")
+            ),
+        )
         report_sha = sha256_bytes(report_bytes)
         artifacts: list[dict[str, Any]] = []
         if artifacts_dir is not None:
@@ -861,16 +1790,33 @@ def run_math_core_job(
             "report_content_sha256": report_obj.get("content_sha256"),
             "repro_command": repro_cmd,
         }
+        if "tokens_estimated" in params:
+            summary["tokens_estimated"] = params["tokens_estimated"]
+
+        verdict = "passed"
+        failure_class: str | None = None
+        exit_code = 0
+        if mode == "verify_farkas":
+            cert = (report_obj.get("summary") or {}).get("certificate") or {}
+            cert_valid = cert.get("valid") is True
+            summary["spec_path"] = params["spec_path"]
+            summary["certificate_valid"] = cert_valid
+            summary["certificate"] = cert
+            if not cert_valid:
+                verdict = "failed"
+                failure_class = "proof_rejected"
+                exit_code = 1
+
         elapsed = int((time.monotonic() - start) * 1000)
         res = build_result(
             job=job,
             raw_input_sha=raw_sha,
-            verdict="passed",
-            failure_class=None,
+            verdict=verdict,
+            failure_class=failure_class,
             trusted_execution=True,
             duration_ms=elapsed,
             diagnostics=(
-                f"pm-math-core executed mode={mode} n={n} "
+                f"pm-math-core executed mode={mode} n={n} verdict={verdict} "
                 "(execution-only; does not set PM verification_status=verified)"
             ),
             artifacts=artifacts,
@@ -878,7 +1824,7 @@ def run_math_core_job(
             extra_metrics=extra_metrics,
         )
         atomic_write_json(out_path, res)
-        return 0
+        return exit_code
 
 
 def run_swarm_check_job(
@@ -893,6 +1839,7 @@ def run_swarm_check_job(
     params = job["params"]
     cand_rel = params["candidate_path"]
     wit_rel = params["witness_path"]
+    extra_metrics = extract_extra_metrics(params)
     try:
         cand_path = resolve_repo_relative(cand_rel, repo_root)
         wit_path = resolve_repo_relative(wit_rel, repo_root)
@@ -913,6 +1860,15 @@ def run_swarm_check_job(
     repro_cmd = f"python3 research/swarm/swarm_cli.py check-witness --candidate {cand_rel} --witness {wit_rel}"
     if dry_run:
         elapsed = int((time.monotonic() - start) * 1000)
+        summary: dict[str, Any] = {
+            "evidence_level": "numerical",
+            "track": params.get("track", "F"),
+            "candidate_path": cand_rel,
+            "witness_path": wit_rel,
+            "repro_command": repro_cmd,
+        }
+        if "tokens_estimated" in params:
+            summary["tokens_estimated"] = params["tokens_estimated"]
         res = build_result(
             job=job,
             raw_input_sha=raw_sha,
@@ -921,13 +1877,8 @@ def run_swarm_check_job(
             trusted_execution=False,
             duration_ms=elapsed,
             diagnostics="dry-run validated swarm_check contract without running witness checker",
-            summary={
-                "evidence_level": "numerical",
-                "track": params.get("track", "F"),
-                "candidate_path": cand_rel,
-                "witness_path": wit_rel,
-                "repro_command": repro_cmd,
-            },
+            summary=summary,
+            extra_metrics=extra_metrics,
         )
         atomic_write_json(out_path, res)
         return 0
@@ -980,7 +1931,7 @@ def run_swarm_check_job(
                 atomic_write_json(out_path, res)
                 return 2
             cmd.extend(["--model", str(model_path)])
-        clean_env = build_clean_env()
+        clean_env = build_clean_env(python_child=True)
         try:
             proc = subprocess.run(
                 cmd,
@@ -1044,6 +1995,15 @@ def run_swarm_check_job(
                     "media_type": "application/json",
                 }
             )
+        summary = {
+            "evidence_level": "numerical",
+            "track": params.get("track", "F"),
+            "swarm_verdict": rep_obj.get("verdict"),
+            "candidate_digest": rep_obj.get("candidate_digest"),
+            "repro_command": repro_cmd,
+        }
+        if "tokens_estimated" in params:
+            summary["tokens_estimated"] = params["tokens_estimated"]
         elapsed = int((time.monotonic() - start) * 1000)
         res = build_result(
             job=job,
@@ -1054,13 +2014,8 @@ def run_swarm_check_job(
             duration_ms=elapsed,
             diagnostics=f"swarm_check completed (verdict={rep_obj.get('verdict')}; pure-data checker; not PM verified)",
             artifacts=artifacts,
-            summary={
-                "evidence_level": "numerical",
-                "track": params.get("track", "F"),
-                "swarm_verdict": rep_obj.get("verdict"),
-                "candidate_digest": rep_obj.get("candidate_digest"),
-                "repro_command": repro_cmd,
-            },
+            summary=summary,
+            extra_metrics=extra_metrics,
         )
         atomic_write_json(out_path, res)
         return 0
@@ -1134,6 +2089,18 @@ def run_job(
             repo_root=repo_root,
             start=start,
         )
+    if job["runner_kind"] in MATH_V2_RUNNER_KINDS:
+        res = execute_math_v2_job(
+            job,
+            raw_sha=raw_sha,
+            artifacts_dir=artifacts_dir,
+            dry_run=dry_run,
+            math_core_bin=math_core_bin,
+            repo_root=repo_root,
+            start=start,
+        )
+        atomic_write_json(out_path, res)
+        return result_exit_code(res)
     if job["runner_kind"] in FRONT2_RUNNER_KINDS:
         return _FRONT2_DISPATCH.run_front2_job(
             job=job,
@@ -1157,7 +2124,7 @@ def run_job(
             diagnostics=(
                 f"unsupported runner_kind={job['runner_kind']!r} "
                 "(expected 'parity_725', 'math_core', 'swarm_check', "
-                "'front2_cegis', 'front2_dual_rep', or 'front2_tensor_sandbox')"
+                "front2_* or math_v2/v3/v4_*)"
             ),
         )
         atomic_write_json(out_path, res)
@@ -1266,7 +2233,6 @@ def run_job(
                 "--out",
                 str(report_tmp),
             ]
-            # Strip DB / host / bridge / LLM credentials from runner environment.
             clean_env = build_clean_env()
             try:
                 proc = subprocess.run(
@@ -1326,7 +2292,6 @@ def run_job(
             report_obj = json.loads(report_bytes.decode("utf-8"))
             report_sha = sha256_bytes(report_bytes)
 
-            # Canonical deterministic excerpt so result_sha256 is invariant across runs.
             artifacts: list[dict[str, Any]] = []
             if artifacts_dir is not None:
                 art_name = "parity-report.json"

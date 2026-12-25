@@ -23,8 +23,8 @@ from typing import Any
 MAX_DELIVERY_CONTENT_BYTES = 65_536
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_ERROR_BYTES = 4_096  # 4 KiB
-SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
-ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _SECRET_TOKEN_RE = re.compile(r"(?:pmt_|pm_web_|Bearer\s+)[A-Za-z0-9._+/=-]+")
 
@@ -155,9 +155,18 @@ def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
         raise
 
 
+def is_valid_protocol_identifier(value: Any) -> bool:
+    """Canonical protocol identifier rule (C-038): 1..=128 ASCII, alnum start, allows ':', forbids '..'."""
+    return isinstance(value, str) and bool(ID_RE.match(value)) and ".." not in value
+
+
 def _validate_id(name: str, value: Any) -> None:
-    if not isinstance(value, str) or not ID_RE.match(value) or ".." in value:
+    if not is_valid_protocol_identifier(value):
         raise BridgeError(f"invalid {name}: {value!r}")
+
+
+def _quote_segment(value: str) -> str:
+    return urllib.parse.quote(value, safe="")
 
 
 @dataclass
@@ -251,7 +260,7 @@ class PMBridgeClient:
 
     def get_project(self, project_id: str) -> dict[str, Any]:
         _validate_id("project_id", project_id)
-        return self._request("GET", f"/{project_id}")
+        return self._request("GET", f"/{_quote_segment(project_id)}")
 
     def list_work(
         self,
@@ -266,12 +275,12 @@ class PMBridgeClient:
             q["claimable"] = "true"
         if after is not None:
             q["after"] = after
-        return self._request("GET", f"/{project_id}/work", query=q)
+        return self._request("GET", f"/{_quote_segment(project_id)}/work", query=q)
 
     def get_work(self, project_id: str, work_id: str) -> dict[str, Any]:
         _validate_id("project_id", project_id)
         _validate_id("work_id", work_id)
-        return self._request("GET", f"/{project_id}/work/{work_id}")
+        return self._request("GET", f"/{_quote_segment(project_id)}/work/{_quote_segment(work_id)}")
 
     def claim_work(
         self,
@@ -284,24 +293,47 @@ class PMBridgeClient:
         _validate_id("work_id", work_id)
         return self._request(
             "POST",
-            f"/{project_id}/work/{work_id}/claim",
+            f"/{_quote_segment(project_id)}/work/{_quote_segment(work_id)}/claim",
             body={"work_version": work_version, "expected_epoch": expected_epoch},
         )
 
-    def _outbox_path(self, project_id: str, work_id: str, request_id: str) -> Path:
+    def _validated_outbox_base(self) -> Path:
         if self.outbox_dir is None:
             raise BridgeError("outbox_dir must be configured for durable delivery")
+        if self.outbox_dir.is_symlink():
+            raise BridgeError(f"outbox_dir must not be a symlink: {self.outbox_dir}")
+        return self.outbox_dir.resolve()
+
+    def _outbox_path(self, project_id: str, work_id: str, request_id: str) -> Path:
+        base = self._validated_outbox_base()
+        assert self.outbox_dir is not None
         _validate_id("project_id", project_id)
         _validate_id("work_id", work_id)
         _validate_id("request_id", request_id)
-        safe_key = f"{project_id}__{work_id}__{request_id}.json"
-        base = self.outbox_dir.resolve()
-        candidate = self.outbox_dir / safe_key
+        raw_key = f"{project_id}\x00{work_id}\x00{request_id}".encode("utf-8")
+        hashed_key = f"{_sha256_hex(raw_key)}.json"
+        candidate = self.outbox_dir / hashed_key
         if candidate.is_symlink():
-            raise BridgeError(f"outbox path must not be a symlink: {safe_key}")
+            raise BridgeError(f"outbox path must not be a symlink: {hashed_key}")
         resolved = candidate.resolve()
         if resolved.parent != base:
-            raise BridgeError(f"outbox path escapes outbox_dir: {safe_key}")
+            raise BridgeError(f"outbox path escapes outbox_dir: {hashed_key}")
+        return candidate
+
+    def _legacy_outbox_path(self, project_id: str, work_id: str, request_id: str) -> Path | None:
+        if self.outbox_dir is None:
+            return None
+        if any(":" in s for s in (project_id, work_id, request_id)):
+            return None
+        base = self._validated_outbox_base()
+        legacy_key = f"{project_id}__{work_id}__{request_id}.json"
+        if len(legacy_key.encode("utf-8")) > 255:
+            return None
+        candidate = self.outbox_dir / legacy_key
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        if candidate.resolve().parent != base:
+            return None
         return candidate
 
     def prepare_delivery(
@@ -358,8 +390,13 @@ class PMBridgeClient:
 
         if self.outbox_dir is not None:
             path = self._outbox_path(project_id, work_id, request_id)
+            existing_path: Path | None = None
             if path.is_file():
-                existing = json.loads(path.read_text(encoding="utf-8"))
+                existing_path = path
+            else:
+                existing_path = self._legacy_outbox_path(project_id, work_id, request_id)
+            if existing_path is not None:
+                existing = json.loads(existing_path.read_text(encoding="utf-8"))
                 if existing.get("payload") != record["payload"]:
                     raise BridgeError(
                         f"local outbox conflict for request_id={request_id!r}; refuse to rotate key",
@@ -388,7 +425,11 @@ class PMBridgeClient:
                 "delivery record missing valid expected_content_sha256",
                 error_code="invalid_record",
             )
-        resp = self._request("POST", f"/{project_id}/work/{work_id}/deliveries", body=payload)
+        resp = self._request(
+            "POST",
+            f"/{_quote_segment(project_id)}/work/{_quote_segment(work_id)}/deliveries",
+            body=payload,
+        )
         if not self.dry_run:
             got_sha = resp.get("content_sha256")
             if not isinstance(got_sha, str) or not got_sha or got_sha != expected_sha:
@@ -416,12 +457,15 @@ class PMBridgeClient:
             q["pending"] = "true"
         if after is not None:
             q["after"] = after
-        return self._request("GET", f"/{project_id}/deliveries", query=q)
+        return self._request("GET", f"/{_quote_segment(project_id)}/deliveries", query=q)
 
     def get_delivery(self, project_id: str, delivery_id: str) -> dict[str, Any]:
         _validate_id("project_id", project_id)
         _validate_id("delivery_id", delivery_id)
-        return self._request("GET", f"/{project_id}/deliveries/{delivery_id}")
+        return self._request(
+            "GET",
+            f"/{_quote_segment(project_id)}/deliveries/{_quote_segment(delivery_id)}",
+        )
 
     def review_delivery(
         self,
@@ -442,6 +486,6 @@ class PMBridgeClient:
             raise BridgeError(f"invalid decision: {decision!r}")
         return self._request(
             "POST",
-            f"/{project_id}/deliveries/{delivery_id}/review",
+            f"/{_quote_segment(project_id)}/deliveries/{_quote_segment(delivery_id)}/review",
             body={"version": version, "decision": decision, "note": note},
         )

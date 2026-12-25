@@ -9,10 +9,9 @@
 | 路径 | 职责 | 跨仓固定面 / 变更级别 |
 | --- | --- | --- |
 | `rust/crates/pm-parity-lab` | 数值探针、校准、实验循环与 6 个存量研究原型 | `run` 命令与 `reflection_small.v02.json` 节选报告 |
-| `rust/crates/pm-parity-daemon` | 实验编排、检查点恢复与本地 `DeliveryOutbox` | 主仓联调运行 `delivery_recovery` 测试 |
+| `rust/crates/pm-parity-daemon` | 实验编排与检查点恢复（原孤立 Rust outbox 已按 DEC-24 退役，统一走 `contracts/pm-bridge/`） | `run-campaign` / `resume-campaign` / `run-gap-campaign` |
 | `rust/crates/pm-barrier-ledger` | 障碍记录快照与晋级规则库 | 被 `pm-parity-lab` 与 `daemon` 依赖 |
-| `rust/crates/pm-success-miner` | 成功案例索引与检索 | 独立研究工具 |
-| `rust/crates/pm-math-core` | **新 725 数学引擎核心算核**：分段算术基、Vaughan 分解、门 1 对抗族、FFT 反射卷积/次弧能量谱、精确 Farkas 验证器 | 零新增外部依赖，供上层模块复用 |
+| `rust/crates/pm-math-core` | **唯一生产数值引擎核心算核**：分段算术基、Vaughan 分解、门 1 对抗族、FFT 反射卷积/次弧能量谱、精确 Farkas 验证器 | 零新增外部依赖，供上层模块复用 |
 | `contracts/runner-v1/` | 零外部依赖 Python `runner-v1` 双模式薄适配层（`parity_725` / `math_core`） | 对齐 ProofMesh `LAB_RUNNER_CONTRACT.md` |
 | `contracts/pm-bridge/` | 零外部依赖 `/api/v4/projects` 薄 HTTP 客户端（预写 outbox、幂等重放、禁自审） | 对齐 ProofMesh `PROJECT_WORKBENCHES.md` |
 | `kb/` | 零冲突分片知识协作台（Phase 1a 仓内先行，后续可 `subtree` 拆出） | `auto_data.d/` 纯数据与 `reviewed.d/` 人工审隔离 |
@@ -60,7 +59,7 @@ cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnin
 cargo test --locked --manifest-path rust/Cargo.toml --workspace
 ```
 
-每个二进制的 `--help` 给出完整参数。`pm-parity-lab` 还提供 `run-loop`、`run-experiment-b`、`run-experiment-c`、`run-v11-benchmarks`、`run-anti-cheat`；`pm-parity-daemon` 提供 `run-campaign`、`resume-campaign`、`run-gap-campaign`；`pm-success-miner` 提供 `index`、`mine`。
+每个二进制的 `--help` 给出完整参数。`pm-parity-lab` 还提供 `run-loop`、`run-experiment-b`、`run-experiment-c`、`run-v11-benchmarks`、`run-anti-cheat`；`pm-parity-daemon` 提供 `run-campaign`、`resume-campaign`、`run-gap-campaign`。
 
 ## 如何做实验与提交分片
 
@@ -68,7 +67,7 @@ cargo test --locked --manifest-path rust/Cargo.toml --workspace
 - **实验输出边界**：先检查报告中的 `proof_status`、`rough_control_verdict`、`missing_inputs`。数值输出不是已证明结论，绝不直接写入正式证明图。
 - **KB 分片与 AI 提交规范**：请阅读 [AGENTS.md](AGENTS.md)。
 
-研究台只写自己的运行状态，不访问 PM 数据库或网络。`pm-parity-daemon::delivery` 先原子落盘本地 outbox，再通过注入的 `ProjectDeliveryTransport` 边界提交交付。真实 PM 租约、交付、复核接口接入（按 `dry-run → sandbox host → real project`）由 [#9](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/9) 与 [docs/CONTRACT_BOUNDARY.md](docs/CONTRACT_BOUNDARY.md) 跟踪。
+研究台只写自己的运行状态，不访问 PM 数据库或网络。`contracts/pm-bridge/` 先原子落盘本地哈希化 outbox，再通过 HTTPS 薄桥提交交付（原 `pm-parity-daemon/src/{delivery,usage}.rs` 已按 DEC-24 退役）。真实 PM 租约、交付、复核接口接入（按 `dry-run → sandbox host → real project`）由 [#9](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/9) 与 [docs/CONTRACT_BOUNDARY.md](docs/CONTRACT_BOUNDARY.md) 跟踪。
 
 ## 协作
 
