@@ -29,6 +29,7 @@
   {"group": "wider_pm_math_core", "gate": "PM_MATH_CORE_BIN", "id": "test_m3_cluster_and_flywheel.TestToolDiscoveryChannelsDE.test_channel_e_real_math_core_receipts"},
   {"group": "wider_pm_math_core", "gate": "PM_MATH_CORE_BIN", "id": "test_math_engine_v2_boundary.MathEngineV2BoundaryTests.test_real_analytic_boundary_suite_when_binary_available"},
   {"group": "wider_pm_parity_lab", "gate": "PM_PARITY_LAB_BIN", "id": "test_runner_adapter.RunnerAdapterTests.test_deterministic_real_execution"},
+  {"group": "wider_pm_parity_lab", "gate": "PM_PARITY_LAB_BIN", "id": "test_inline_candidate_replay.InlineCandidateReplayTests.test_real_lab_matches_static_report"},
   {"group": "wider_symlink", "gate": "symlink", "id": "test_m2_audit_fixes.TestRouterStatePersistence.test_symlink_state_rejected"},
   {"group": "wider_symlink", "gate": "symlink", "id": "test_m2_audit_fixes.TestRouterStatePersistence.test_lock_file_that_is_directory_or_symlink_fails_closed"},
   {"group": "wider_symlink", "gate": "symlink", "id": "test_m2_audit_fixes.TestRouterStatePersistence.test_symlinked_ancestor_directory_rejected"},
