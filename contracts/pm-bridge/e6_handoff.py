@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """E6 three-step handoff driver: dry-run -> sandbox -> real (ProofMesh v4).
 
-Chains runner-v1 output -> 11-key probe_report excerpt (strictly aligned with
-EXCERPT_KEYS in pm-parity-daemon/src/delivery.rs) -> PMBridgeClient durable
+Chains runner-v1 output -> 11-key probe_report excerpt (optionally with a
+verified --candidate attachment) -> PMBridgeClient durable
 pre-send outbox -> optional independent review.
 """
 
@@ -39,8 +39,21 @@ EXCERPT_KEYS = (
 )
 
 
-def build_probe_report_excerpt(full_report: dict[str, Any]) -> tuple[str, str]:
-    """Extract strictly the 11 pinned keys into canonical UTF-8 LF JSON."""
+def _validate_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key forbidden: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def build_probe_report_excerpt(
+    full_report: dict[str, Any],
+    *,
+    candidate_bytes: bytes | None = None,
+) -> tuple[str, str]:
+    """Extract the pinned excerpt and optionally bind a replayable candidate."""
     if "samples" not in full_report and isinstance(full_report.get("rows"), list):
         samples = [row["N"] for row in full_report["rows"]]
     else:
@@ -49,7 +62,28 @@ def build_probe_report_excerpt(full_report: dict[str, Any]) -> tuple[str, str]:
         key: (samples if key == "samples" else full_report[key])
         for key in EXCERPT_KEYS
     }
-    text = json.dumps(excerpt, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+    if candidate_bytes is not None:
+        cand_sha = hashlib.sha256(candidate_bytes.replace(b"\r\n", b"\n")).hexdigest()
+        if (
+            cand_sha != full_report["config_sha256"]
+            or cand_sha != full_report.get("candidate_sha256", cand_sha)
+        ):
+            raise ValueError("candidate SHA-256 mismatch with report")
+        source = candidate_bytes.decode("utf-8")
+        cand_obj = json.loads(
+            source,
+            object_pairs_hook=_validate_no_duplicate_keys,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+        if not isinstance(cand_obj, dict):
+            raise ValueError("candidate JSON must be an object")
+        if "_pm_e6_source" in cand_obj:
+            raise ValueError("candidate key _pm_e6_source is reserved for E6 replay")
+        # Engine forwards only content["candidate"]. Keep the original UTF-8 text
+        # inside that object so sorting/re-encoding the job cannot change it.
+        cand_obj["_pm_e6_source"] = {"utf8": source, "config_sha256": cand_sha}
+        excerpt["candidate"] = cand_obj
+    text = json.dumps(excerpt, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return text, sha
 
@@ -58,19 +92,28 @@ def _reject_nonstandard_json_constant(const: str) -> Any:
     raise ValueError(f"non-standard JSON constant forbidden: {const}")
 
 
-def _load_report_bounded(report_path: Path) -> dict[str, Any]:
-    if report_path.is_symlink():
-        raise ValueError(f"report_path must not be a symlink: {report_path}")
-    st = report_path.lstat()
+def _read_bounded(path: Path, label: str) -> bytes:
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    st = path.lstat()
     if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"report_path must be a regular file: {report_path}")
+        raise ValueError(f"{label} must be a regular file: {path}")
     if st.st_size > MAX_REPORT_BYTES:
-        raise ValueError(f"report_path size {st.st_size} exceeds {MAX_REPORT_BYTES} bytes limit")
-    with report_path.open("rb") as f:
+        raise ValueError(f"{label} size {st.st_size} exceeds {MAX_REPORT_BYTES} bytes limit")
+    with path.open("rb") as f:
         raw = f.read(MAX_REPORT_BYTES + 1)
     if len(raw) > MAX_REPORT_BYTES:
-        raise ValueError(f"report_path size exceeds {MAX_REPORT_BYTES} bytes limit")
-    data = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonstandard_json_constant)
+        raise ValueError(f"{label} size exceeds {MAX_REPORT_BYTES} bytes limit")
+    return raw
+
+
+def _load_report_bounded(report_path: Path) -> dict[str, Any]:
+    raw = _read_bounded(report_path, "report_path")
+    data = json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=_validate_no_duplicate_keys,
+        parse_constant=_reject_nonstandard_json_constant,
+    )
     if not isinstance(data, dict):
         raise ValueError("report JSON must be an object")
     return data
@@ -107,6 +150,7 @@ def run_handoff(
     base_url: str = "http://127.0.0.1:0",
     token: str | None = None,
     outbox_dir: Path | None = None,
+    candidate_path: Path | None = None,
     confirm_real: bool = False,
     allow_loopback_http: bool = False,
 ) -> dict[str, Any]:
@@ -118,7 +162,10 @@ def run_handoff(
         _validate_real_stage_url(base_url, allow_loopback_http=allow_loopback_http)
 
     full_report = _load_report_bounded(report_path)
-    excerpt_text, excerpt_sha = build_probe_report_excerpt(full_report)
+    candidate_bytes = None
+    if candidate_path is not None:
+        candidate_bytes = _read_bounded(candidate_path, "candidate_path")
+    excerpt_text, excerpt_sha = build_probe_report_excerpt(full_report, candidate_bytes=candidate_bytes)
     cfg_sha = full_report["config_sha256"]
 
     client = PMBridgeClient(
@@ -139,10 +186,13 @@ def run_handoff(
         content_text=excerpt_text,
     )
     resp = client.submit_delivery(record)
+    excerpt_keys = list(EXCERPT_KEYS)
+    if candidate_bytes is not None:
+        excerpt_keys.append("candidate")
     return {
         "schema_version": 1,
         "stage": stage,
-        "excerpt_keys": list(EXCERPT_KEYS),
+        "excerpt_keys": excerpt_keys,
         "content_sha256": excerpt_sha,
         "config_sha256": cfg_sha,
         "request_id": request_id,
@@ -155,6 +205,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="E6 three-step PM v4 handoff driver")
     parser.add_argument("--stage", choices=("dry-run", "sandbox", "real"), default="dry-run")
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--candidate", type=Path, default=None,
+        help="Attach the original candidate JSON verified against report config_sha256",
+    )
     parser.add_argument("--project-id", default="demo")
     parser.add_argument("--work-id", default="work-parity-725-smoke")
     parser.add_argument("--request-id", default="req-e6-smoke-1")
@@ -171,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         result = run_handoff(
             stage=args.stage,
             report_path=args.report,
+            candidate_path=args.candidate,
             project_id=args.project_id,
             work_id=args.work_id,
             request_id=args.request_id,
