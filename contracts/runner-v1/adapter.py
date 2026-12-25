@@ -114,6 +114,7 @@ COMPUTE_TIER_MAX_N = {
 
 MAX_DIAGNOSTICS_LEN = 16_384
 MAX_MAJOR_ARC_Q = 10_000
+PARITY_LAB_MAX_TIMEOUT_SECS = 600  # pm-parity-lab::sieve::MAX_TIMEOUT_SECS
 
 SENSITIVE_ENV_EXACT = frozenset({
     "PM_BRIDGE_TOKEN",
@@ -283,8 +284,9 @@ def validate_job(job: Any) -> list[str]:
         errs.append("invalid runner_kind")
 
     timeout = job.get("timeout_secs")
-    if not is_strict_int(timeout) or not (1 <= timeout <= 86_400):
-        errs.append("timeout_secs must be integer in [1, 86400]")
+    max_timeout = PARITY_LAB_MAX_TIMEOUT_SECS if runner_kind == "parity_725" else 86_400
+    if not is_strict_int(timeout) or not (1 <= timeout <= max_timeout):
+        errs.append(f"timeout_secs must be integer in [1, {max_timeout}]")
 
     limits = job.get("resource_limits")
     if not isinstance(limits, dict):
