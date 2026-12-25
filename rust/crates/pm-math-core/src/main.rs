@@ -742,13 +742,7 @@ mod tests {
         let cert = farkas_summary.get("certificate").unwrap();
         assert_eq!(cert.get("valid").and_then(|v| v.as_bool()), Some(true));
 
-        let vf_timeout = s(&[
-            "verify-farkas",
-            "--spec",
-            spec_str,
-            "--timeout-secs",
-            "0",
-        ]);
+        let vf_timeout = s(&["verify-farkas", "--spec", spec_str, "--timeout-secs", "0"]);
         assert!(matches!(run_cli(&vf_timeout), Err(CoreError::Timeout(_))));
 
         let sd_timeout = s(&["sieve-deficit", "--timeout-secs", "0"]);
