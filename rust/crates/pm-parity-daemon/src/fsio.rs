@@ -125,9 +125,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
-            let _ = dir.sync_all();
-        }
+        // In particular, checkpoint compaction must not retire a journal
+        // until the directory entry for its replacement is durable.
+        fs::File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()?;
     }
     Ok(())
 }

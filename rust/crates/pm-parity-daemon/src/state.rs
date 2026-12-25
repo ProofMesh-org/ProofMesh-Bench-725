@@ -7,10 +7,13 @@
 //! ```
 //!
 //! `sha256` is the SHA-256 of the canonical JSON encoding of `payload`
-//! (recursively sorted object keys).  The envelope is written with
-//! [`crate::fsio::atomic_write`] after **every** completed subtask, so an
-//! interrupted run can always be resumed from a complete, integrity-checked
-//! state.  A tampered or truncated checkpoint fails closed on load.
+//! (recursively sorted object keys). The payload is either a complete v1
+//! snapshot or a commit record for a verified prefix of `checkpoint.jsonl`.
+//! Use [`StateLayout::load_checkpoint`] to read either form during a run.
+//! A normal stop always publishes a self-contained v1 snapshot.
+
+mod journal;
+pub(crate) use journal::{CheckpointWriter, Transition};
 
 use crate::fsio::{atomic_write, atomic_write_json, canonical_sha256, now_unix_ms, sha256_hex};
 use crate::spec::CampaignSpec;
@@ -299,6 +302,10 @@ impl StateLayout {
         self.root.join("checkpoint.json")
     }
 
+    fn journal(&self) -> PathBuf {
+        self.root.join("checkpoint.jsonl")
+    }
+
     pub fn events(&self) -> PathBuf {
         self.root.join("campaign_events.jsonl")
     }
@@ -343,13 +350,17 @@ impl StateLayout {
         self.root.join(relative)
     }
 
-    /// Write the sealed checkpoint atomically and return the payload digest.
+    /// Publish a complete v1 snapshot. Only after the replacement is durable
+    /// may the journal referenced by the previous commit be reclaimed.
     pub fn persist_checkpoint(&self, payload: &CheckpointPayload) -> Result<String, String> {
         let value = serde_json::to_value(payload)
             .map_err(|error| format!("checkpoint payload serialization failed: {error}"))?;
         let envelope = seal_checkpoint(&value);
         atomic_write_json(&self.checkpoint(), &envelope)
             .map_err(|error| format!("write checkpoint failed: {error}"))?;
+        // A crash or failed cleanup here leaves an unreferenced file. It is
+        // ignored on load and atomically replaced when a new segment starts.
+        let _ = fs::remove_file(self.journal());
         Ok(envelope
             .get("sha256")
             .and_then(Value::as_str)
@@ -364,6 +375,9 @@ impl StateLayout {
         let envelope: Value = serde_json::from_slice(&raw)
             .map_err(|error| format!("checkpoint is not valid JSON: {error}"))?;
         let payload = verify_checkpoint_envelope(&envelope)?;
+        if let Some(head) = payload.get("journal") {
+            return journal::replay(self, head);
+        }
         serde_json::from_value(payload)
             .map_err(|error| format!("checkpoint payload does not match schema: {error}"))
     }

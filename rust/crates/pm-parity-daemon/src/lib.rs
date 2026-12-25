@@ -9,10 +9,9 @@
 //! * every subtask maps one-to-one onto a public `pm-parity-lab` entry point
 //!   (probe, frozen holdout, v1.1 inequality chain, dual-representation audit)
 //!   and its raw output is stored verbatim;
-//! * `checkpoint.json` is written atomically after every completed subtask
-//!   (temporary sibling + fsync + rename) and is self-verifying (SHA-256 of
-//!   the canonical payload), so `resume-campaign` never recomputes a completed
-//!   item and refuses tampered state;
+//! * `checkpoint.json` atomically publishes every completed subtask, either
+//!   as a full snapshot or as the length and SHA-256 of a synced prefix of
+//!   `checkpoint.jsonl`. Resume verifies the committed state before using it;
 //! * wall-clock, cumulative candidate-count and memory-watermark circuit
 //!   breakers stop the campaign gracefully with a durable checkpoint;
 //! * completed tasks produce sign-off-only request packets compatible with
