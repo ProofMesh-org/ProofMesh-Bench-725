@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "kb" / "scripts"))
@@ -181,6 +183,307 @@ class Phase2KitsAndAbTests(unittest.TestCase):
             blank_path.write_text(json.dumps(blank_ref_meta), encoding="utf-8")
             errs_b = check_lean_kit.check_meta_and_consumer(blank_path)
             self.assertTrue(any("statement_scope_audit_ref" in e for e in errs_b), errs_b)
+
+    def test_lean4_basic_comment_nesting_and_unmatched_close(self) -> None:
+        # BLIND-J5-01: Lean 4 Basic.lean:578-585 consumes 3rd char on depth-0 `/-`.
+        bypass_src = "/-/- -/\ntheorem sneaky : True := by\n  have := EffectiveABC\n  trivial\n-- -/\n"
+        cleaned = check_lean_kit._strip_lean_comments(bypass_src)
+        self.assertIn("EffectiveABC", cleaned)
+
+        # Balanced edge cases matching Lean 4 Basic.lean:578-585.
+        for balanced in (
+            "/-/-/\ntheorem ok : True := trivial\n",
+            "/- /--/ -/\ntheorem ok : True := trivial\n",
+            "/--/- -/ -/\ntheorem ok : True := trivial\n",
+            "/-α/- -/ -/\ntheorem ok : True := trivial\n",
+            "/-\n/- -/\n-/\ntheorem ok : True := trivial\n",
+            'def s1 := "-/"\ndef s2 := r#"-/"#\ndef «-/» : Nat := 1\n-- -/\n',
+        ):
+            stripped = check_lean_kit._strip_lean_comments(balanced)
+            self.assertIsInstance(stripped, str, balanced)
+
+        # Single doc-comment: `/--/ ... -- -/` consumes `-` as 3rd char, `/` inside body, `-/` closes.
+        doc_comment = "/--/ have := EffectiveABC -- -/\ntheorem ok : True := trivial\n"
+        stripped_doc = check_lean_kit._strip_lean_comments(doc_comment)
+        self.assertNotIn("EffectiveABC", stripped_doc)
+        self.assertIn("theorem ok", stripped_doc)
+
+        # UTF-8 3rd char followed immediately by `-/` closes block comment so trailing code is live.
+        utf8_live = "/-α-/\nhave := EffectiveABC\n"
+        self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(utf8_live))
+
+        # Unbalanced / unclosed block comments must fail closed.
+        for unclosed in (
+            "/-",
+            "/-/",
+            "/--/",
+            "/-!/",
+            "/- /-/- -/ -/",
+        ):
+            with self.assertRaises(ValueError, msg=unclosed):
+                check_lean_kit._strip_lean_comments(unclosed)
+
+        # Unmatched `-/` at depth 0 must fail closed.
+        for unmatched in (
+            "theorem ok : True := trivial\n-/\n",
+            "/- ok -/ -/\n",
+        ):
+            with self.assertRaisesRegex(ValueError, "unbalanced Lean block comment", msg=unmatched):
+                check_lean_kit._strip_lean_comments(unmatched)
+
+        # End-to-end check_meta_and_consumer verification.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "slot"
+            d.mkdir(parents=True)
+            base_meta = {
+                "schema_version": 1,
+                "kit_name": "nesting-test",
+                "status": "machine_verified_statement_pending",
+                "upstream_repo": "openai/math",
+                "commit_sha": "a" * 40,
+                "slot_id": "v4.36.0_mathlib-fc4f59e5",
+                "dependency_tier": "unconditional",
+            }
+
+            (d / "Depth0Bypass.lean").write_text(bypass_src, encoding="utf-8")
+            p1 = d / "depth0-meta.json"
+            p1.write_text(json.dumps(dict(base_meta, consumer_file="Depth0Bypass.lean")), encoding="utf-8")
+            errs1 = check_lean_kit.check_meta_and_consumer(p1)
+            self.assertTrue(any("EffectiveABC" in e for e in errs1), errs1)
+
+            for fname, content, expected_substr in (
+                ("DocUnclosed.lean", "/--/\n", "unterminated Lean comment"),
+                ("UnmatchedClose.lean", "theorem ok : True := trivial\n-/\n", "unbalanced Lean block comment"),
+            ):
+                (d / fname).write_text(content, encoding="utf-8")
+                mp = d / f"{fname}.meta.json"
+                mp.write_text(json.dumps(dict(base_meta, consumer_file=fname)), encoding="utf-8")
+                errs = check_lean_kit.check_meta_and_consumer(mp)
+                self.assertTrue(any(expected_substr in e for e in errs), (fname, errs))
+
+    def test_lean4_raw_strings_interpolated_strings_and_char_literals(self) -> None:
+        # Lean 4 raw strings `r#*"..."#*` (hashes >= 0, Basic.lean `isRawStrLitStart` / `rawStrLitFnAux`)
+        # must not let `\"` desync into a comment.
+        raw0 = 'def s := r"\\"\n-- " /-\ntheorem sneaky : True := by\n  have := EffectiveABC\n  trivial\n-- -/\n'
+        self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(raw0))
+
+        raw1 = 'def s := r#"\\"#\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(raw1))
+
+        raw2 = 'def s := r##"a"#\\"##\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(raw2))
+
+        # Empty zero-hash and hashed raw strings work cleanly.
+        self.assertIn('r""', check_lean_kit._strip_lean_comments('def s := r""\n'))
+        self.assertIn('r#""#', check_lean_kit._strip_lean_comments('def s := r#""#\n'))
+
+        # Unterminated zero-hash and hashed raw strings fail closed.
+        for unterm_raw in ('def s := r"unclosed', 'def s := r#"unclosed'):
+            with self.assertRaisesRegex(
+                ValueError, "unterminated Lean comment or string literal", msg=unterm_raw
+            ):
+                check_lean_kit._strip_lean_comments(unterm_raw)
+
+        # Standalone `!`, `?`, `.`, closing `»`, and numeric literals start fresh raw-string / char tokens.
+        bang_raw_hash = 'def s := !r#"\\"#\n-- " /-\ntheorem sneaky : True := by\n  have := EffectiveABC\n  trivial\n-- -/\n'
+        bang_raw_zero = 'def s := !r"\\"\n-- " /-\ntheorem sneaky : True := by\n  have := EffectiveABC\n  trivial\n-- -/\n'
+        qmark_raw = 'def s := ?r#"\\"#\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        dot_raw = 'def s := .r#"\\"#\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        guillemet_raw = 'def s := «foo»r#"\\"#\n-- " /-\ntheorem sneaky : True := by\n  have := EffectiveABC\n  trivial\n-- -/\n'
+        bang_char = 'def c := !\'"\'\n-- " /-\ntheorem sneaky : True := by\n  have := EffectiveABC\n  trivial\n-- -/\n'
+        qmark_char = 'def c := ?\'"\'\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        guillemet_char = 'def c := «foo»\'"\'\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        hex_raw = 'def s := 0x1r"\\"\n-- " /-\nhave := EffectiveABC\n-- -/\n'
+        for bypass_src in (
+            bang_raw_hash,
+            bang_raw_zero,
+            qmark_raw,
+            dot_raw,
+            guillemet_raw,
+            bang_char,
+            qmark_char,
+            guillemet_char,
+            hex_raw,
+        ):
+            self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(bypass_src), bypass_src)
+
+        # Identifier-embedded / hierarchical / backtick-name `r` is NOT a raw string.
+        prev_ident = 'def s := identr#"\\"# /-"\nhave := EffectiveABC\n'
+        prev_dot = 'def s := Foo.r#"\\"# /-"\nhave := EffectiveABC\n'
+        guillemet_dot = 'def s := «foo».r#"\\"# /-"\nhave := EffectiveABC\n'
+        ident_bang_r = 'def s := foo!r#"\\"# /-"\nhave := EffectiveABC\n'
+        backtick_r = 'def s := `r#"\\"# /-"\nhave := EffectiveABC\n'
+        backtick_r0 = 'def s := `r"\\" /-"\nhave := EffectiveABC\n'
+        hex_underscore_ident = 'def s := 0x1_r"\\" /-"\nhave := EffectiveABC\n'
+        for non_raw_src in (
+            prev_ident,
+            prev_dot,
+            guillemet_dot,
+            ident_bang_r,
+            backtick_r,
+            backtick_r0,
+            hex_underscore_ident,
+        ):
+            self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(non_raw_src), non_raw_src)
+
+        # Interpolated strings (`s!"..."`, `m!"..."`, `r!"..."`, `Foo.s!"..."`) must fail closed.
+        for interp in (
+            'def s := s!"{ \\" /- \\" }"\nhave := EffectiveABC\n',
+            'def s := m!"hello"\n',
+            'def s := r!"hello"\n',
+            'def s := Foo.s!"hello"\n',
+        ):
+            with self.assertRaisesRegex(ValueError, "interpolated string literals forbidden", msg=interp):
+                check_lean_kit._strip_lean_comments(interp)
+
+        # `!"` inside regular or raw string literals is allowed.
+        self.assertIn(
+            "theorem ok",
+            check_lean_kit._strip_lean_comments(
+                'def a := "literal !\\" ok"\ndef b := r#"!""#\ndef c := r"!"\ntheorem ok : True := trivial\n'
+            ),
+        )
+
+        # BLIND-J5-08(4): Mathlib postfix primes `(f)'` must not mask intermediate code,
+        # and valid Lean 4 char literals must not desync strings or hex escapes.
+        postfix_bypass = "def x := (f)'\n  have := EffectiveABC\n  let y := (g)'\n"
+        self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(postfix_bypass))
+        self.assertIn("(f)' + (g)'", check_lean_kit._strip_lean_comments("def x := (f)' + (g)'\n"))
+        self.assertIn("foo!'", check_lean_kit._strip_lean_comments("def x := foo!' + bar'\n"))
+
+        valid_chars = (
+            "def c1 : Char := '\"'\n"
+            "def c2 : Char := '\\\"'\n"
+            "def c3 : Char := '\\''\n"
+            "def c4 : Char := '\\\\'\n"
+            "def c5 : Char := '\\x22'\n"
+            "def c6 : Char := '\\u0022'\n"
+            "def c7 : Char := 'α'\n"
+            "have := EffectiveABC\n"
+        )
+        self.assertIn("EffectiveABC", check_lean_kit._strip_lean_comments(valid_chars))
+
+        # Malformed hex escapes must not consume `/-` as a char literal.
+        with self.assertRaises(ValueError):
+            check_lean_kit._strip_lean_comments("def bad := '\\x/-'\n")
+        with self.assertRaises(ValueError):
+            check_lean_kit._strip_lean_comments("def bad := '\\u/-  '\n")
+
+        # End-to-end check_meta_and_consumer verification for raw, char, and interpolated strings.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "slot"
+            d.mkdir(parents=True)
+            base_meta = {
+                "schema_version": 1,
+                "kit_name": "raw-string-test",
+                "status": "machine_verified_statement_pending",
+                "upstream_repo": "openai/math",
+                "commit_sha": "a" * 40,
+                "slot_id": "v4.36.0_mathlib-fc4f59e5",
+                "dependency_tier": "unconditional",
+            }
+            for fname, content, expected_substr in (
+                ("RawZeroHash.lean", raw0, "EffectiveABC"),
+                ("RawBypass1.lean", raw1, "EffectiveABC"),
+                ("RawBypass2.lean", raw2, "EffectiveABC"),
+                ("BangRawHash.lean", bang_raw_hash, "EffectiveABC"),
+                ("BangRawZero.lean", bang_raw_zero, "EffectiveABC"),
+                ("BangChar.lean", bang_char, "EffectiveABC"),
+                ("GuillemetRaw.lean", guillemet_raw, "EffectiveABC"),
+                ("GuillemetChar.lean", guillemet_char, "EffectiveABC"),
+                ("HexRaw.lean", hex_raw, "EffectiveABC"),
+                ("PrevIdent.lean", prev_ident, "EffectiveABC"),
+                ("PrevDot.lean", prev_dot, "EffectiveABC"),
+                ("GuillemetDot.lean", guillemet_dot, "EffectiveABC"),
+                ("IdentBangR.lean", ident_bang_r, "EffectiveABC"),
+                ("BacktickR.lean", backtick_r, "EffectiveABC"),
+                ("Interp.lean", 'def s := s!"hello"\n', "interpolated string literals forbidden"),
+                ("InterpR.lean", 'def s := r!"hello"\n', "interpolated string literals forbidden"),
+            ):
+                (d / fname).write_text(content, encoding="utf-8")
+                mp = d / f"{fname}.meta.json"
+                mp.write_text(json.dumps(dict(base_meta, consumer_file=fname)), encoding="utf-8")
+                errs = check_lean_kit.check_meta_and_consumer(mp)
+                self.assertTrue(any(expected_substr in e for e in errs), (fname, errs))
+
+    def test_extract_transitive_deps_coverage_and_audit_olean_guards(self) -> None:
+        lean_src = (REPO_ROOT / "kb" / "scripts" / "extract_transitive_deps.lean").read_text(
+            encoding="utf-8"
+        )
+        # Verify exhaustive ConstantInfo traversal & unsafe-constant rejection.
+        for token in (
+            "ci.isUnsafe",
+            ".axiomInfo",
+            ".defnInfo",
+            ".thmInfo",
+            ".opaqueInfo",
+            ".quotInfo",
+            ".inductInfo",
+            ".ctorInfo",
+            ".recInfo",
+            "v.all",
+            "v.ctors",
+            "v.induct",
+            "v.rules",
+            "rule.ctor",
+            "rule.rhs.getUsedConstantsAsSet",
+        ):
+            self.assertIn(token, lean_src)
+
+        # Clean mocked closure passes with no unexpected axioms or conditional hits.
+        clean_payload = json.dumps({
+            "module": "DemoMod",
+            "root": "DemoMod.ok",
+            "dependencies": ["DemoMod.ok", "propext"],
+            "axioms": ["propext"],
+        })
+        with mock.patch.object(
+            check_lean_kit.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                args=["lean"], returncode=0, stdout=clean_payload, stderr=""
+            ),
+        ):
+            rep = check_lean_kit.audit_olean("lean", "DemoMod", "DemoMod.ok", set())
+            self.assertEqual(rep["unexpected_axioms"], [])
+            self.assertEqual(rep["conditional_hits"], [])
+
+        # Inductive-hidden axiom and conditional constant are flagged and fail CLI exit code.
+        sneaky_payload = json.dumps({
+            "module": "DemoMod",
+            "root": "DemoMod.sneaky",
+            "dependencies": ["DemoMod.sneaky", "DemoMod.EvilInd", "DemoMod.EvilInd.mk", "DemoMod.EffectiveABC", "DemoMod.customAx"],
+            "axioms": ["DemoMod.customAx"],
+        })
+        with mock.patch.object(
+            check_lean_kit.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                args=["lean"], returncode=0, stdout=sneaky_payload, stderr=""
+            ),
+        ):
+            rep = check_lean_kit.audit_olean("lean", "DemoMod", "DemoMod.sneaky", set())
+            self.assertEqual(rep["unexpected_axioms"], ["DemoMod.customAx"])
+            self.assertEqual(rep["conditional_hits"], ["DemoMod.EffectiveABC"])
+            rc = check_lean_kit.main(
+                ["--kb-root", str(REPO_ROOT / "kb"), "--audit-olean", "DemoMod", "DemoMod.sneaky"]
+            )
+            self.assertEqual(rc, 1)
+
+        # Unsafe dependency error from extract_transitive_deps.lean fails closed.
+        with mock.patch.object(
+            check_lean_kit.subprocess,
+            "run",
+            side_effect=subprocess.CalledProcessError(
+                1, ["lean"], stderr="unsafe dependency: DemoMod.unsafeHelper"
+            ),
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                check_lean_kit.audit_olean("lean", "DemoMod", "DemoMod.usesUnsafe", set())
+            rc = check_lean_kit.main(
+                ["--kb-root", str(REPO_ROOT / "kb"), "--audit-olean", "DemoMod", "DemoMod.usesUnsafe"]
+            )
+            self.assertEqual(rc, 1)
 
     def test_e6_handoff_real_stage_rejects_cleartext_http_and_oversized_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:

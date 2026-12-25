@@ -109,13 +109,100 @@ def _resolve_safe_consumer_path(meta_dir: Path, consumer_rel: Any) -> Path:
     return cur
 
 
+_ASCII_DIGITS = frozenset("0123456789")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCT_DIGITS = frozenset("01234567")
+_BIN_DIGITS = frozenset("01")
+_NON_ID_GREEK = frozenset(("λ", "Π", "Σ"))
+
+
+def _is_subscript_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x2080 <= code <= 0x2089
+        or 0x2090 <= code <= 0x209C
+        or 0x1D62 <= code <= 0x1D6A
+        or code == 0x2C7C
+    )
+
+
+def _is_id_first(ch: str) -> bool:
+    if ch == "_":
+        return True
+    if ch in _NON_ID_GREEK or _is_subscript_alnum(ch):
+        return False
+    return ch.isalpha()
+
+
+def _is_id_rest(ch: str) -> bool:
+    return (
+        _is_id_first(ch)
+        or ch in _ASCII_DIGITS
+        or ch in ("'", "!", "?")
+        or _is_subscript_alnum(ch)
+    )
+
+
+def _consume_ident(source: str, i: int, n: int) -> int:
+    """Consume a Lean 4 hierarchical identifier (mirroring `identFnAux` + `isIdCont`)."""
+    while True:
+        if source[i] == "«":
+            end = source.find("»", i + 1)
+            if end == -1 or "\n" in source[i + 1 : end] or "«" in source[i + 1 : end]:
+                raise ValueError("unterminated Lean comment or string literal")
+            i = end + 1
+        else:
+            i += 1
+            while i < n and _is_id_rest(source[i]):
+                i += 1
+        if i + 1 < n and source[i] == "." and (_is_id_first(source[i + 1]) or source[i + 1] == "«"):
+            i += 1
+            continue
+        return i
+
+
+def _consume_digits(source: str, i: int, n: int, digits: frozenset[str]) -> int:
+    while i < n:
+        if source[i] in digits:
+            i += 1
+        elif source[i] == "_" and i + 1 < n and source[i + 1] in digits:
+            i += 2
+        else:
+            break
+    return i
+
+
+def _consume_number(source: str, i: int, n: int) -> int:
+    """Consume a Lean 4 numeric literal (decimal, hex, octal, binary, or scientific)."""
+    if source[i] == "0" and i + 1 < n and source[i + 1] in ("x", "X", "b", "B", "o", "O"):
+        prefix = source[i + 1].lower()
+        digits = _HEX_DIGITS if prefix == "x" else (_BIN_DIGITS if prefix == "b" else _OCT_DIGITS)
+        return _consume_digits(source, i + 2, n, digits)
+    i = _consume_digits(source, i, n, _ASCII_DIGITS)
+    if i + 1 < n and source[i] == "." and source[i + 1] in _ASCII_DIGITS:
+        i = _consume_digits(source, i + 2, n, _ASCII_DIGITS)
+    if i < n and source[i] in ("e", "E"):
+        j = i + 1
+        if j < n and source[j] in ("+", "-"):
+            j += 1
+        if j < n and source[j] in _ASCII_DIGITS:
+            i = _consume_digits(source, j + 1, n, _ASCII_DIGITS)
+    return i
+
+
 def _strip_lean_comments(source: str) -> str:
     """Strip Lean 4 line (`-- ...`) and nested block (`/- ... -/`) comments safely.
 
-    Single-pass scanner that respects string literals, char literals (`'"'`, `'\\'`),
-    French-quoted identifiers (`«...»`), and Lean 4 comment nesting rules so `-- /-`,
-    char literals, or `«/-»` cannot desync string/comment state, and fails closed
-    on unterminated comments, strings, or quoted identifiers.
+    Single-pass scanner mirroring Lean 4 `Basic.lean` (`tokenFnAux`, `identFnAux`,
+    `nameLitAux`, `isRawStrLitStart`/`rawStrLitFnAux`, and `Basic.lean:578-585`
+    comment nesting where depth-0 `/-` always consumes the 3rd character before
+    entering nested block comment scanning and depth>0 `/-`/`-/` consume 2
+    characters). Respects regular string literals, Lean 4 raw string literals
+    (`r#*"..."#*` with `hashes >= 0`), numeric literals, single-character literals
+    (`'"'`, `'\\'`, `'\\xHH'`, `'\\uHHHH'`), backtick name literals, and
+    hierarchical / French-quoted identifiers (`«...»`). Fails closed on unmatched
+    `-/`, interpolated strings (`!"..."`), and unterminated comments, strings, or
+    quoted identifiers.
     """
     out: list[str] = []
     i = 0
@@ -154,43 +241,90 @@ def _strip_lean_comments(source: str) -> str:
                 while i < n and source[i] != "\n":
                     i += 1
             elif source[i : i + 2] == "/-":
+                # Lean 4 Basic.lean:578-585: depth-0 `/-` always consumes the
+                # 3rd character before entering `finishCommentBlock 1`.
                 block_depth = 1
                 i += 2
-            elif source[i] == "«":
-                end = source.find("»", i + 1)
-                if end == -1 or "\n" in source[i + 1 : end]:
+                if i >= n:
                     raise ValueError("unterminated Lean comment or string literal")
-                out.append(source[i : end + 1])
-                i = end + 1
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            elif source[i : i + 2] == "-/":
+                raise ValueError("unbalanced Lean block comment")
+            elif source[i] == "r":
+                # Lean 4 `isRawStrLitStart` / `rawStrLitFnAux`: `r#*"..."#*` (`hashes >= 0`).
+                j = i + 1
+                while j < n and source[j] == "#":
+                    j += 1
+                if j < n and source[j] == '"':
+                    hashes = j - (i + 1)
+                    close = '"' + ("#" * hashes)
+                    end = source.find(close, j + 1)
+                    if end == -1:
+                        raise ValueError("unterminated Lean comment or string literal")
+                    out.append(source[i : end + len(close)])
+                    i = end + len(close)
+                else:
+                    end = _consume_ident(source, i, n)
+                    out.append(source[i:end])
+                    i = end
+            elif source[i] == "`":
+                # Lean 4 `nameLitAux`: backtick followed by `isIdFirst` or `«`.
+                if i + 1 < n and (_is_id_first(source[i + 1]) or source[i + 1] == "«"):
+                    end = _consume_ident(source, i + 1, n)
+                    out.append(source[i:end])
+                    i = end
+                else:
+                    out.append("`")
+                    i += 1
+            elif source[i] == "«" or _is_id_first(source[i]):
+                end = _consume_ident(source, i, n)
+                out.append(source[i:end])
+                i = end
+            elif source[i] in _ASCII_DIGITS:
+                end = _consume_number(source, i, n)
+                out.append(source[i:end])
+                i = end
             elif source[i] == "'":
-                prev_is_ident = i > 0 and (
-                    source[i - 1].isalnum() or source[i - 1] in ("_", "'", "»")
-                )
-                if not prev_is_ident:
-                    if i + 3 < n and source[i + 1] == "\\" and source[i + 2] != "\n":
-                        if source[i + 2] == "x" and i + 5 < n and source[i + 5] == "'":
+                # Identifier-embedded primes (`a'`, `foo!'`) were already consumed
+                # atomically by `_consume_ident`, so match single-char literals directly.
+                if i + 3 < n and source[i + 1] == "\\" and source[i + 2] != "\n":
+                    if source[i + 2] == "x":
+                        if (
+                            i + 5 < n
+                            and all(ch in _HEX_DIGITS for ch in source[i + 3 : i + 5])
+                            and source[i + 5] == "'"
+                        ):
                             out.append(source[i : i + 6])
                             i += 6
                             continue
-                        if source[i + 2] == "u" and i + 7 < n and source[i + 7] == "'":
+                    elif source[i + 2] == "u":
+                        if (
+                            i + 7 < n
+                            and all(ch in _HEX_DIGITS for ch in source[i + 3 : i + 7])
+                            and source[i + 7] == "'"
+                        ):
                             out.append(source[i : i + 8])
                             i += 8
                             continue
-                        if source[i + 3] == "'":
-                            out.append(source[i : i + 4])
-                            i += 4
-                            continue
-                    elif (
-                        i + 2 < n
-                        and source[i + 1] not in ("'", "\\", "\n")
-                        and source[i + 2] == "'"
-                    ):
-                        out.append(source[i : i + 3])
-                        i += 3
+                    elif source[i + 3] == "'":
+                        out.append(source[i : i + 4])
+                        i += 4
                         continue
+                elif (
+                    i + 2 < n
+                    and source[i + 1] not in ("'", "\\", "\n", "\r")
+                    and source[i + 2] == "'"
+                ):
+                    out.append(source[i : i + 3])
+                    i += 3
+                    continue
                 out.append("'")
                 i += 1
             elif source[i] == '"':
+                if i > 0 and source[i - 1] == "!":
+                    raise ValueError("interpolated string literals forbidden in kit consumer")
                 in_string = True
                 out.append('"')
                 i += 1
