@@ -13,6 +13,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from collections import defaultdict, deque
@@ -20,6 +21,28 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_read_strict_lf_json():
+    try:
+        from kb.scripts.validate_kb import read_strict_lf_json  # type: ignore[import-not-found]
+        return read_strict_lf_json
+    except ImportError:
+        pass
+    try:
+        from validate_kb import read_strict_lf_json  # type: ignore[import-not-found]
+        return read_strict_lf_json
+    except ImportError:
+        val_path = Path(__file__).resolve().with_name("validate_kb.py")
+        spec = importlib.util.spec_from_file_location("_validate_kb_strict", val_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"unable to load validate_kb from {val_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.read_strict_lf_json
+
+
+_read_strict_lf_json = _load_read_strict_lf_json()
 TRUST_ORDER = {
     "expert_reviewed": 0,
     "machine_checked": 1,
@@ -32,15 +55,26 @@ TRUST_ORDER = {
 
 
 def load_entries(kb_root: Path) -> dict[str, dict[str, Any]]:
+    if kb_root.is_symlink():
+        raise ValueError(f"KB root must not be a symlink: {kb_root}")
+    entries_dir = kb_root / "entries"
+    if entries_dir.is_symlink():
+        raise ValueError("kb/entries/ must not be a symlink")
     entries: dict[str, dict[str, Any]] = {}
     for bucket in ("auto_data.d", "reviewed.d"):
-        bdir = kb_root / "entries" / bucket
+        bdir = entries_dir / bucket
+        if bdir.is_symlink():
+            raise ValueError(f"kb/entries/{bucket}/ must not be a symlink")
         if not bdir.is_dir():
             continue
         for p in sorted(bdir.iterdir()):
+            if p.is_symlink():
+                raise ValueError(f"symlink forbidden in kb/entries/{bucket}/: {p.name}")
             if not p.is_file() or p.suffix != ".json" or p.name.startswith("."):
                 continue
-            data = json.loads(p.read_text(encoding="utf-8"))
+            _, data = _read_strict_lf_json(p)
+            if not isinstance(data, dict):
+                raise ValueError(f"KB shard root must be an object: kb/entries/{bucket}/{p.name}")
             cid = data.get("canonical_id")
             if isinstance(cid, str):
                 entries[cid] = {
@@ -57,6 +91,8 @@ def audit_kb(kb_root: Path, max_per_author_day: int = 20) -> dict[str, Any]:
     # Reverse graph: target_id -> list of dependent canonical_ids.
     rev_deps: dict[str, list[str]] = defaultdict(list)
     seeds: dict[str, str] = {}
+    archived_refuted_seeds: list[dict[str, Any]] = []
+    refutes_pairs: list[tuple[str, str]] = []
     for cid, meta in entries.items():
         d = meta["data"]
         for dep in d.get("depends_on", []):
@@ -68,7 +104,32 @@ def audit_kb(kb_root: Path, max_per_author_day: int = 20) -> dict[str, Any]:
                 seeds.setdefault(sup, f"superseded_by_tombstone:{cid}")
         refutes = d.get("refutes")
         if isinstance(refutes, str) and refutes in entries:
-            seeds.setdefault(refutes, f"refuted_by:{cid}")
+            refutes_pairs.append((cid, refutes))
+
+    # Align direct `refutes` exemption with `audit_snapshot_drift.py`:
+    # archived counterexample regression_seed entries with 0 active downstream
+    # dependents are recorded under `archived_refuted_seeds`, not active
+    # `needs_review_targets`.
+    for refuter_cid, target_cid in sorted(refutes_pairs):
+        target_data = entries[target_cid]["data"]
+        has_active_dependents = any(
+            entries.get(dep_cid, {}).get("data", {}).get("status") not in ("retracted", "refuted")
+            for dep_cid in rev_deps.get(target_cid, [])
+        )
+        if (
+            target_data.get("kind") == "counterexample"
+            and target_data.get("dataset_split") == "regression_seed"
+            and not has_active_dependents
+        ):
+            archived_refuted_seeds.append(
+                {
+                    "canonical_id": target_cid,
+                    "path": entries[target_cid]["path"],
+                    "reason": f"refuted_by:{refuter_cid}",
+                }
+            )
+        else:
+            seeds.setdefault(target_cid, f"refuted_by:{refuter_cid}")
 
     # BFS over reverse dependency graph to collect downstream needs-review targets.
     affected: dict[str, str] = {}
@@ -150,6 +211,7 @@ def audit_kb(kb_root: Path, max_per_author_day: int = 20) -> dict[str, Any]:
         "schema_version": 1,
         "entry_count": len(entries),
         "needs_review_targets": needs_review_targets,
+        "archived_refuted_seeds": archived_refuted_seeds,
         "flood_warnings": flood_warnings,
         "derived_index": derived_index,
     }

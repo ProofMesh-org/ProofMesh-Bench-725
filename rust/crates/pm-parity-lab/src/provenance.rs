@@ -62,13 +62,7 @@ pub fn contains_local_path(value: &str) -> bool {
 }
 
 pub fn validate_candidate_id(id: &str) -> LabResult<()> {
-    let bytes = id.as_bytes();
-    let valid = (1..=128).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
-    if valid {
+    if pm_barrier_ledger::is_valid_identifier(id) {
         Ok(())
     } else {
         Err(LabError::Invalid("invalid catalog id".into()))

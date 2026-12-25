@@ -62,16 +62,60 @@ pub fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Streaming SHA-256 hasher backed by workspace `sha2`.
+#[derive(Clone, Debug, Default)]
+pub struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        let digest = self.0.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+}
+
+/// Raw 32-byte SHA-256 digest of `data` (without CRLF normalisation).
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize()
+}
+
+/// Encode `bytes` as lowercase hexadecimal.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Lowercase hex SHA-256 of raw `bytes` (without CRLF normalisation).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&sha256_bytes(bytes))
+}
+
 /// Lowercase hex SHA-256 of `bytes` after CRLF normalisation.
 pub fn normalized_sha256_hex(bytes: &[u8]) -> String {
     let normalized = normalize_crlf(bytes);
-    let digest = Sha256::digest(&normalized);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from_digit(u32::from(byte >> 4), 16).expect("hex digit"));
-        out.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("hex digit"));
-    }
-    out
+    sha256_hex(&normalized)
+}
+
+/// CRLF-normalised SHA-256 of `pm-barrier-ledger/src/lib.rs` (enables
+/// cross-crate provenance composition without relative parent `include_str!`).
+pub fn crate_source_sha256() -> String {
+    normalized_sha256_hex(include_str!("lib.rs").as_bytes())
 }
 
 /// Normalised digest of the embedded ledger snapshot.
@@ -110,6 +154,9 @@ pub fn is_lowercase_sha256(value: &str) -> bool {
 }
 
 /// Reachability tier for promotion decisions.
+///
+/// Ordered in ascending evidence strength:
+/// `InsufficientEvidence < R2OpenOrUnprovedConjecture < R1KnownLocalReduction < R0ClassicalEstablished`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReachabilityTier {
     InsufficientEvidence,
@@ -887,12 +934,25 @@ impl PromotionDecision {
     }
 }
 
-/// Route / family identifier rule shared with the toolkit catalog:
-/// 1..=128 bytes, first byte alphanumeric, rest alphanumeric or `_ . -`.
+/// Canonical protocol identifier rule (`C-038`):
+/// 1..=128 ASCII bytes, first byte `[A-Za-z0-9]`, rest `[A-Za-z0-9_.:-]`,
+/// forbidding `".."`.
+pub fn is_valid_protocol_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let ok_byte = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-');
+    (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && !value.contains("..")
+        && bytes.iter().all(ok_byte)
+}
+
+/// Route / family / filesystem-safe identifier rule shared with the toolkit catalog:
+/// 1..=128 bytes, first byte alphanumeric, rest alphanumeric or `_ . -`, forbidding `".."`.
 pub fn is_valid_identifier(value: &str) -> bool {
     let bytes = value.as_bytes();
     (1..=128).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
+        && !value.contains("..")
         && bytes[1..]
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
@@ -1465,5 +1525,54 @@ mod tests {
         assert!(reasons
             .iter()
             .any(|reason| reason.contains("contradictory_missing_inputs[0].isolation")));
+    }
+
+    #[test]
+    fn reachability_tier_orders_by_ascending_evidence_strength() {
+        use ReachabilityTier::*;
+        assert!(InsufficientEvidence < R2OpenOrUnprovedConjecture);
+        assert!(R2OpenOrUnprovedConjecture < R1KnownLocalReduction);
+        assert!(R1KnownLocalReduction < R0ClassicalEstablished);
+    }
+
+    #[test]
+    fn protocol_identifier_and_sha256_exports_match_contract() {
+        for valid in [
+            "alpha",
+            "lab725:holdout-check",
+            "lean4:l1-glue",
+            "v0.1.0",
+            "proj:2026",
+        ] {
+            assert!(is_valid_protocol_identifier(valid), "accept {valid}");
+        }
+        let too_long = "a".repeat(129);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".dot",
+            "-dash",
+            "_under",
+            "abc\n",
+            "a/b",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_protocol_identifier(invalid), "reject {invalid:?}");
+        }
+        assert!(!is_valid_identifier("a..b"));
+        assert!(!is_valid_identifier(".."));
+        assert!(is_valid_identifier("alpha_0.1-test"));
+
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h = Sha256Hasher::new();
+        h.update(b"ab");
+        h.update(b"c");
+        assert_eq!(hex_encode(&h.finalize()), sha256_hex(b"abc"));
+        assert!(is_lowercase_sha256(&crate_source_sha256()));
     }
 }

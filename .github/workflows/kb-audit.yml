@@ -11,6 +11,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Validate KB shards (offline, zero-execution, append-only)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          GIT_BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            GIT_BASE="$PR_BASE_SHA"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+            GIT_BASE="origin/main"
+          fi
+          if [ -n "$GIT_BASE" ]; then
+            echo "Running validate_kb.py with --git-base ${GIT_BASE}"
+            python3 kb/scripts/validate_kb.py --git-base "$GIT_BASE"
+          else
+            python3 kb/scripts/validate_kb.py
+          fi
       - name: Run read-only #830 KB audit and emit derived index
         run: python3 kb/scripts/audit_kb.py --kb-root kb --emit-index /tmp/kb-index.json --strict
+      - name: Run read-only #830 upstream snapshot drift & git tree audit
+        run: python3 kb/scripts/audit_snapshot_drift.py --kb-root kb --fail-on-findings

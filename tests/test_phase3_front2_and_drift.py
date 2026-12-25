@@ -309,6 +309,27 @@ class SnapshotDriftAuditTests(unittest.TestCase):
         self.assertFalse(r1["has_findings"], r1["findings"])
         self.assertIn("goldbach-proofs", r1["snapshots_checked"])
         self.assertIn("openai-math", r1["snapshots_checked"])
+        self.assertIn("proofmesh-bench-725", r1["snapshots_checked"])
+
+    def test_detects_pre_addition_commit_on_self_hosted_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kb = Path(td) / "kb"
+            shutil.copytree(REPO_ROOT / "kb", kb)
+            self_snap_path = kb / "snapshots" / "proofmesh-bench-725.json"
+            snap = json.loads(self_snap_path.read_text(encoding="utf-8"))
+            # Pin pre-addition commit f6e5c15f where the Lean kits did not yet exist.
+            snap["commit"] = "f6e5c15f5346f7752667002b376e76f48df41314"
+            self_snap_path.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+            rep = drift_mod.audit_kb(kb, repo_root=REPO_ROOT)
+            self.assertTrue(rep["has_findings"])
+            self.assertTrue(
+                any(
+                    f["category"] == "missing_upstream_path"
+                    and "did not exist at pinned commit" in f["reason"]
+                    for f in rep["findings"]
+                ),
+                rep["findings"],
+            )
 
     def test_detects_commit_blob_slot_drift_and_transitive_tombstone_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -410,6 +431,59 @@ class SnapshotDriftAuditTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(proc.returncode, 1)
+
+            # --fail-on-findings canonical flag behaves identically and clean KB exits 0.
+            proc_findings = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "kb" / "scripts" / "audit_snapshot_drift.py"), "--kb-root", str(kb), "--fail-on-findings"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc_findings.returncode, 1)
+
+            proc_clean = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "kb" / "scripts" / "audit_snapshot_drift.py"), "--kb-root", str(REPO_ROOT / "kb"), "--fail-on-findings"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(proc_clean.returncode, 0, proc_clean.stderr)
+
+    def test_template_prefix_cannot_bypass_drift_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kb = Path(td) / "kb"
+            shutil.copytree(REPO_ROOT / "kb", kb)
+            sneaky_path = (
+                kb
+                / "entries"
+                / "lean_kits.d"
+                / "v4.36.0_mathlib-fc4f59e5"
+                / "sneaky-meta.json"
+            )
+            sneaky_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "kit_name": "TEMPLATE-sneaky-bypass",
+                        "status": "machine_verified_statement_pending",
+                        "upstream_repo": "openai/math",
+                        "commit_sha": "0" * 40,
+                        "slot_id": "v4.36.0_mathlib-fc4f59e5",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = drift_mod.audit_kb(kb, repo_root=REPO_ROOT)
+            self.assertTrue(rep["has_findings"])
+            self.assertTrue(
+                any(
+                    f["target_id"] == "lean_kit:TEMPLATE-sneaky-bypass"
+                    and f["category"] == "upstream_commit_drift"
+                    for f in rep["findings"]
+                ),
+                rep["findings"],
+            )
 
     def test_auditor_handles_malformed_files_non_dict_nan_and_missing_source_id(self) -> None:
         with tempfile.TemporaryDirectory() as td:

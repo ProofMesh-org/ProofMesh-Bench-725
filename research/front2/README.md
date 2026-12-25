@@ -1,6 +1,8 @@
-# `research/front2/` — 战线 II 数学工具与 `#830` 快照复查治理（Phase 3）
+# `research/front2/` — 战线 II 精确有理数差分校验 Oracle（Phase 3 / DEC-25 Option B）
 
-本目录承接 `ProofMesh-Bench-725#9`（v4.2）**Phase 3** 战线 II 三个零外部依赖 Python 引擎，以及配套的只读 `#830` 上游快照漂移审计规范。所有模块均遵守：
+> **生产引擎边界声明（DEC-25 Option B）**：本目录下全部 Python 模块（`cegis_barrier.py`、`dual_rep_tracker.py`、`tensor_sandbox.py`）**严格定位为纯 Python `fractions.Fraction` 精确有理数差分校验参照 Oracle**（用于独立交叉核验 Rust `i128` 算术、`kb/benchmarks/SCOREBOARD.md` 基线与 `tests/test_phase3_front2_and_drift.py` 回归）。**`rust/crates/pm-math-core` 是 ProofMesh-Bench-725 唯一的生产数值引擎**。
+
+本目录承接 `ProofMesh-Bench-725#9`（v4.2）**Phase 3** 战线 II 三个零外部依赖 Python 参照 Oracle，以及配套的只读 `#830` 上游快照漂移审计规范。所有模块均遵守：
 
 - **零外部依赖、零网络、零隐式浮点漂移**（模块 C/D 全程使用 `fractions.Fraction` 精确有理数）；
 - **统一 `runner-v1` 出口**（`front2_cegis`、`front2_dual_rep`、`front2_tensor_sandbox`），输出规范 `config_sha256`、`result_sha256` 与单调 `dependency_tier`；

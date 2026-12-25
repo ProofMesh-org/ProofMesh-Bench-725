@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,9 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_FILE_BYTES = 256 * 1024
 
-UPSTREAM_REF_RE = re.compile(r"^upstream:([A-Za-z0-9_.-]+)@([0-9a-f]{7,40})(?:/(.+))?$")
+UPSTREAM_REF_RE = re.compile(r"\Aupstream:([A-Za-z0-9_.-]+)@([0-9a-f]{7,40})(?:/(.+))?\Z")
+SHA1_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+SELF_HOSTED_REPO = "ProofMesh-org/ProofMesh-Bench-725"
 TOMBSTONE_STATUSES = {"retracted", "refuted"}
 
 
@@ -198,10 +201,154 @@ def _is_tombstone_status(data: dict[str, Any]) -> bool:
     return isinstance(st, str) and st in TOMBSTONE_STATUSES
 
 
-def audit_kb(kb_root: Path) -> dict[str, Any]:
+def _find_git_repo_root(kb_root: Path) -> Path | None:
+    resolved = kb_root.resolve()
+    for candidate in (resolved, *resolved.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _verify_self_hosted_snapshot_git_tree(
+    snap: dict[str, Any],
+    git_root: Path,
+    findings: list[dict[str, Any]],
+) -> None:
+    """Verify every listed file existed AT `commit` with its exact `blob_sha`."""
+    filename = str(snap.get("_filename", "snapshot.json"))
+    rel_snap = f"snapshots/{filename}"
+    commit = str(snap.get("commit", ""))
+    if not SHA1_RE.match(commit):
+        findings.append(
+            _make_finding(
+                category="upstream_commit_drift",
+                severity="high",
+                target_id=f"snapshot:{snap.get('source_id', filename)}",
+                target_path=rel_snap,
+                source_ref=f"git:{commit}",
+                reason=f"self-hosted snapshot commit {commit!r} is not a valid 40-char lowercase SHA",
+                labels=["snapshot-drift", "git-tree-mismatch"],
+                issue_title=f"[#830 Drift] Invalid self-hosted commit SHA in {rel_snap}",
+            )
+        )
+        return
+
+    try:
+        commit_check = subprocess.run(
+            ["git", "-C", str(git_root), "cat-file", "-t", commit],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return
+
+    if commit_check.returncode != 0 or commit_check.stdout.strip() != "commit":
+        # Skip gracefully only when running in a shallow clone without full history.
+        shallow = subprocess.run(
+            ["git", "-C", str(git_root), "rev-parse", "--is-shallow-repository"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+        if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+            return
+        findings.append(
+            _make_finding(
+                category="upstream_commit_drift",
+                severity="high",
+                target_id=f"snapshot:{snap.get('source_id', filename)}",
+                target_path=rel_snap,
+                source_ref=f"git:{commit}",
+                reason=f"self-hosted snapshot commit {commit} not found in local git history",
+                labels=["snapshot-drift", "git-tree-mismatch"],
+                issue_title=f"[#830 Drift] Missing self-hosted commit {commit[:12]} in {rel_snap}",
+            )
+        )
+        return
+
+    for fpath, expected_blob in sorted(snap.get("_files_by_path", {}).items()):
+        if not SHA1_RE.match(expected_blob):
+            findings.append(
+                _make_finding(
+                    category="upstream_blob_sha_drift",
+                    severity="high",
+                    target_id=f"snapshot:{snap.get('source_id', filename)}",
+                    target_path=rel_snap,
+                    source_ref=f"git:{commit}:{fpath}",
+                    reason=f"invalid blob_sha {expected_blob!r} for {fpath}",
+                    labels=["snapshot-drift", "blob-sha-drift"],
+                    issue_title=f"[#830 Drift] Invalid blob SHA for {fpath} in {rel_snap}",
+                )
+            )
+            continue
+        blob_exists = subprocess.run(
+            ["git", "-C", str(git_root), "cat-file", "-e", expected_blob],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+        ls_proc = subprocess.run(
+            ["git", "-C", str(git_root), "ls-tree", commit, "--", fpath],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+            check=False,
+        )
+        lines = [ln for ln in ls_proc.stdout.splitlines() if ln.strip()]
+        if ls_proc.returncode != 0 or not lines:
+            findings.append(
+                _make_finding(
+                    category="missing_upstream_path",
+                    severity="high",
+                    target_id=f"snapshot:{snap.get('source_id', filename)}",
+                    target_path=rel_snap,
+                    source_ref=f"git:{commit}:{fpath}",
+                    reason=(
+                        f"self-hosted file {fpath!r} did not exist at pinned commit {commit[:12]}"
+                    ),
+                    labels=["snapshot-drift", "git-tree-mismatch"],
+                    issue_title=f"[#830 Drift] File {fpath} absent at pinned commit {commit[:12]}",
+                )
+            )
+            continue
+        meta_part = lines[0].split("\t", 1)[0].split()
+        actual_blob = meta_part[2] if len(meta_part) >= 3 else ""
+        if blob_exists.returncode != 0 or actual_blob != expected_blob:
+            findings.append(
+                _make_finding(
+                    category="upstream_blob_sha_drift",
+                    severity="high",
+                    target_id=f"snapshot:{snap.get('source_id', filename)}",
+                    target_path=rel_snap,
+                    source_ref=f"git:{commit}:{fpath}",
+                    reason=(
+                        f"git ls-tree at {commit[:12]} gives blob {actual_blob[:12]} != "
+                        f"snapshot blob_sha {expected_blob[:12]} for {fpath}"
+                    ),
+                    labels=["snapshot-drift", "blob-sha-drift", "git-tree-mismatch"],
+                    issue_title=f"[#830 Drift] Blob SHA mismatch at {commit[:12]} for {fpath}",
+                )
+            )
+
+
+def audit_kb(kb_root: Path, *, repo_root: Path | None = None) -> dict[str, Any]:
     """Run read-only snapshot drift and tombstone invalidation audit on `kb_root`."""
     findings: list[dict[str, Any]] = []
     by_source_id, by_repo = load_snapshots(kb_root, malformed_findings=findings)
+
+    git_root = repo_root if repo_root is not None else _find_git_repo_root(kb_root)
+    if git_root is not None and (git_root / ".git").exists():
+        self_snap = by_repo.get(SELF_HOSTED_REPO)
+        if self_snap is not None:
+            _verify_self_hosted_snapshot_git_tree(self_snap, git_root, findings)
 
     entries_by_id: dict[str, dict[str, Any]] = {}
     entry_paths: dict[str, str] = {}
@@ -425,7 +572,7 @@ def audit_kb(kb_root: Path) -> dict[str, Any]:
                 )
                 continue
             kit_name = str(meta.get("kit_name", rel))
-            if kit_name.startswith("TEMPLATE-"):
+            if meta_path.name == "template-meta.json" and meta.get("status") == "template":
                 continue
             lean_kits_checked += 1
             kit_id = f"lean_kit:{kit_name}"
@@ -745,9 +892,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-json", type=Path, default=None, help="Optional path to write JSON report")
     parser.add_argument("--out-md", type=Path, default=None, help="Optional path to write Markdown report")
     parser.add_argument(
+        "--fail-on-findings",
         "--fail-on-drift",
+        dest="fail_on_findings",
         action="store_true",
-        help="Exit with code 1 if any drift or tombstone invalidation finding is detected",
+        help="Exit with code 1 if any drift, malformed file, or tombstone invalidation finding is detected",
     )
     args = parser.parse_args(argv)
 
@@ -765,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.out_json and not args.out_md:
         sys.stdout.write(md_text if args.format == "markdown" else json_text)
 
-    if args.fail_on_drift and report["has_findings"]:
+    if args.fail_on_findings and report["has_findings"]:
         return 1
     return 0
 

@@ -66,6 +66,9 @@ class Phase3EnginesAndAuditTests(unittest.TestCase):
     def test_repo_kb_audit_has_no_flood_warnings(self) -> None:
         rep = audit_kb.audit_kb(REPO_ROOT / "kb")
         self.assertEqual(rep["flood_warnings"], [], rep["flood_warnings"])
+        self.assertEqual(rep["needs_review_targets"], [], rep["needs_review_targets"])
+        archived_ids = {item["canonical_id"] for item in rep["archived_refuted_seeds"]}
+        self.assertIn("seed:2026-12-19/b1-w15-c5-muz-negative", archived_ids)
         self.assertGreaterEqual(rep["entry_count"], 5)
 
     def test_audit_propagates_tombstone_and_detects_flood(self) -> None:
@@ -111,6 +114,30 @@ class Phase3EnginesAndAuditTests(unittest.TestCase):
             kinds = {w["kind"] for w in rep["flood_warnings"]}
             self.assertIn("author_daily_quota_exceeded", kinds)
             self.assertIn("duplicate_runner_result_sha256", kinds)
+
+    def test_audit_kb_uses_strict_lf_json_and_rejects_nan_duplicates_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kb = Path(td) / "kb"
+            (kb / "entries" / "auto_data.d").mkdir(parents=True)
+            (kb / "entries" / "reviewed.d").mkdir(parents=True)
+            bad_nan = kb / "entries" / "auto_data.d" / "nan.json"
+            bad_nan.write_text('{"canonical_id": "a", "x": NaN}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit_kb.audit_kb(kb)
+            bad_nan.unlink()
+
+            bad_dup = kb / "entries" / "auto_data.d" / "dup.json"
+            bad_dup.write_text('{"canonical_id": "a", "canonical_id": "b"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit_kb.audit_kb(kb)
+            bad_dup.unlink()
+
+            outside = Path(td) / "outside.json"
+            outside.write_text('{"canonical_id": "x"}\n', encoding="utf-8")
+            sym = kb / "entries" / "auto_data.d" / "sym.json"
+            sym.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                audit_kb.audit_kb(kb)
 
 
 if __name__ == "__main__":

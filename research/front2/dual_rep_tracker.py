@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Dual Representation & Exponent Loss Tracker (Front II · Module D, v4.2 Phase 3).
 
+NOTICE (DEC-25 Option B): Retained strictly as a pure-Python exact-`Fraction`
+differential verification oracle against Rust `i128` arithmetic.
+`rust/crates/pm-math-core` is the sole production numerical engine.
+
 Upgrades `pm-parity-lab/src/{dual_rep,ineq_tracker}.rs` into an exact-rational
 (`fractions.Fraction`) Python research tracker that:
 1. Models multi-representation decompositions of an error term (aligned with the

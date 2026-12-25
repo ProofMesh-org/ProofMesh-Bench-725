@@ -9,6 +9,7 @@
   "mathlib_rev": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
   "reference_pattern": "ProofMesh#828",
   "consumer_file": "VaughanConsumer.lean",
+  "source_sha256": "883b4d7d94970ff435ef59d282ac7a02f34b789a45b0ee8f9bc94b6ad8241770",
   "declaration": "Parity725.ConsumerSample.vaughan_identity_shape",
   "dependency_tier": "unconditional",
   "declared_constants": [

@@ -7,7 +7,7 @@
     "max_memory_mb": 512,
     "max_cpus": 1,
     "max_output_bytes": 262144,
-    "network": false
+    "network": "none"
   },
   "params": {
     "compute_tier": "lite",

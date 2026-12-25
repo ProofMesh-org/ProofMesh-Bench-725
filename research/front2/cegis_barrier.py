@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """CEGIS Dual Barrier Certificate Engine (Front II · Module C, v4.2 Phase 3).
 
+NOTICE (DEC-25 Option B): Retained strictly as a pure-Python exact-`Fraction`
+differential verification oracle against Rust `i128` arithmetic.
+`rust/crates/pm-math-core` is the sole production numerical engine.
+
 Upgrades the bookkeeping-only prototype in `pm-parity-lab/src/cegis_v12.rs` with:
 1. Exact rational arithmetic (`fractions.Fraction`, zero float drift) for both:
    - Hyperplane annihilator separation (`<y, a_i> = 0`, `<y, b> = 1`) via exact

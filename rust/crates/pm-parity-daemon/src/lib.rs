@@ -22,7 +22,6 @@
 //! This crate deliberately does not depend on `pm-service`, the network, a
 //! database or Python.  It is a scheduling layer, not a research engine.
 
-pub mod delivery;
 pub mod engine;
 pub mod fsio;
 pub mod gap_campaign;
@@ -30,7 +29,6 @@ pub mod memory;
 pub mod report;
 pub mod spec;
 pub mod state;
-pub mod usage;
 
 use std::fmt;
 

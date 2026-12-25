@@ -13,11 +13,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - run: rustup default stable
       - run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
+      - name: Enforce Rust LOC ratchet
+        run: python3 scripts/check_loc_ratchet.py
       - name: Check workbench example
         run: |
           python3 - <<'PY'
@@ -33,10 +36,89 @@ jobs:
           assert 1 <= len(bench['delivery_kinds']) <= 64
           assert all(d.get('auto_accept_on_verify_pass') in (False, None) for d in bench['delivery_kinds'].values())
           PY
-      - name: Validate KB shards (offline, zero-execution)
-        run: python3 kb/scripts/validate_kb.py
-      - name: Static Lean kit preflight (no compiled dependency audit)
+      - name: Validate KB shards (offline, zero-execution, append-only)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          GIT_BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            GIT_BASE="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              GIT_BASE="$PUSH_BEFORE_SHA"
+            elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+              GIT_BASE="origin/main"
+            fi
+          elif git rev-parse --verify origin/main >/dev/null 2>&1; then
+            GIT_BASE="origin/main"
+          fi
+          if [ -n "$GIT_BASE" ]; then
+            echo "Running validate_kb.py with --git-base ${GIT_BASE}"
+            python3 kb/scripts/validate_kb.py --git-base "$GIT_BASE"
+          else
+            python3 kb/scripts/validate_kb.py
+          fi
+      - name: Run read-only #830 KB audit and upstream snapshot drift check
+        run: |
+          python3 kb/scripts/audit_kb.py --kb-root kb --emit-index /tmp/kb-index.json --strict
+          python3 kb/scripts/audit_snapshot_drift.py --kb-root kb --fail-on-findings
+      - name: Static Lean kit preflight (compiled closure verified in lean-kit-olean-audit)
         run: python3 kb/scripts/check_lean_kit.py
+      - name: Validate all 14 runner-v1 example jobs and dry-run results
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          examples = sorted(Path("contracts/runner-v1/examples").glob("*.json"))
+          assert len(examples) == 14, f"expected 14 runner-v1 examples, got {len(examples)}"
+          math_v2_kinds = {
+              "math_v2_sieve_deficit",
+              "math_v2_identity_synth",
+              "math_v2_expander_dispersion",
+              "math_v2_inequality_audit",
+              "math_v3_operator_discovery",
+              "math_v3_large_sieve",
+              "math_v4_exceptional_set",
+              "math_v4_harman_optimize",
+          }
+          with tempfile.TemporaryDirectory() as td:
+              for ex in examples:
+                  subprocess.run(
+                      [sys.executable, "contracts/runner-v1/adapter.py", "--validate-job", str(ex)],
+                      check=True,
+                  )
+                  job = json.loads(ex.read_text(encoding="utf-8"))
+                  if job.get("runner_kind") in math_v2_kinds:
+                      subprocess.run(
+                          [sys.executable, "contracts/runner-v1/math_engine_v2_dispatch.py", "validate", str(ex)],
+                          check=True,
+                      )
+                  out = Path(td) / f"{ex.stem}.result.json"
+                  subprocess.run(
+                      [
+                          sys.executable,
+                          "contracts/runner-v1/adapter.py",
+                          "--job",
+                          str(ex),
+                          "--out",
+                          str(out),
+                          "--dry-run",
+                      ],
+                      check=True,
+                  )
+                  subprocess.run(
+                      [sys.executable, "contracts/runner-v1/adapter.py", "--validate-result", str(out)],
+                      check=True,
+                  )
+          print(f"OK validated {len(examples)}/14 runner-v1 examples and dry-run results")
+          PY
       - name: Build the numerical engine for the runner boundary suite
         run: cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-math-core -p pm-parity-lab
       - name: Run runner-v1 adapter and KB validator tests
@@ -44,3 +126,65 @@ jobs:
           PM_PARITY_LAB_BIN: ${{ github.workspace }}/rust/target/release/pm-parity-lab
           PM_MATH_CORE_BIN: ${{ github.workspace }}/rust/target/release/pm-math-core
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  lean-kit-olean-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-lean4-v4.36.0-${{ runner.os }}
+      - name: Install pinned Lean 4.36.0 toolchain via elan
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+            sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain leanprover/lean4:v4.36.0
+          fi
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
+          "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Compile Lean 4.36.0 kits and run --audit-olean transitive closure checks
+        run: |
+          set -euo pipefail
+          lean --version
+          KIT_DIR="kb/entries/lean_kits.d/v4.36.0_mathlib-fc4f59e5"
+          OLEAN_DIR="$(mktemp -d)"
+          trap 'rm -rf "$OLEAN_DIR"' EXIT
+          for mod in HeathBrownAlgebraicKit CircleMethodSieveKit VaughanConsumer; do
+            lean -R "$KIT_DIR" -o "${OLEAN_DIR}/${mod}.olean" "${KIT_DIR}/${mod}.lean"
+          done
+          export LEAN_PATH="$OLEAN_DIR"
+          for decl in \
+            Parity725.HeathBrownKit.vaughan_four_term_identity \
+            Parity725.HeathBrownKit.heath_brown_k2_identity \
+            Parity725.HeathBrownKit.heath_brown_k3_identity \
+            Parity725.HeathBrownKit.heath_brown_k4_identity \
+            Parity725.HeathBrownKit.selberg_farkas_obstruction \
+            Parity725.HeathBrownKit.bilinear_breaks_obstruction; do
+            python3 kb/scripts/check_lean_kit.py \
+              --audit-olean HeathBrownAlgebraicKit "$decl" \
+              --meta "${KIT_DIR}/heath-brown-k3-meta.json"
+          done
+          python3 kb/scripts/check_lean_kit.py \
+            --audit-olean HeathBrownAlgebraicKit Parity725.HeathBrownKit.intDirichletRing \
+            --allow-def \
+            --meta "${KIT_DIR}/heath-brown-k3-meta.json"
+          for decl in \
+            Parity725.CircleMethodSieveKit.variance_identity_int \
+            Parity725.CircleMethodSieveKit.short2_finite_variance_transfer_int \
+            Parity725.CircleMethodSieveKit.chebyshev_exceptional_set_bound \
+            Parity725.CircleMethodSieveKit.harman_decomposition_lower_bound \
+            Parity725.CircleMethodSieveKit.parity_symmetric_functional_vanishes; do
+            python3 kb/scripts/check_lean_kit.py \
+              --audit-olean CircleMethodSieveKit "$decl" \
+              --meta "${KIT_DIR}/circle-method-sieve-meta.json"
+          done
+          python3 kb/scripts/check_lean_kit.py \
+            --audit-olean VaughanConsumer Parity725.ConsumerSample.vaughan_identity_shape \
+            --meta "${KIT_DIR}/vaughan-consumer-meta.json"

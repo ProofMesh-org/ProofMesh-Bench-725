@@ -202,7 +202,7 @@ def run_front2_job(
         adapter_mod.atomic_write_json(out_path, res)
         return 3
 
-    clean_env = adapter_mod.build_clean_env()
+    clean_env = adapter_mod.build_clean_env(python_child=True)
 
     with tempfile.TemporaryDirectory(prefix="pm725-front2-") as work_dir:
         rep_tmp = Path(work_dir) / artifact_name

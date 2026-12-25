@@ -40,8 +40,9 @@ def build_receipt(binary: Path | None = None) -> dict:
                 "runner_kind": job["runner_kind"],
                 "config_sha256": run1["config_sha256"],
                 "result_sha256": run1["result_sha256"],
-                "content_sha256": run1["metrics"]["content_sha256"],
-                "verdict": run1["verdict"],
+                "content_sha256": run1["summary"]["content_sha256"],
+                "verdict": run1["summary"]["engine_verdict"],
+                "canonical_verdict": run1["verdict"],
                 "cold_rerun_bit_identical": True,
                 "metrics": {
                     k: v

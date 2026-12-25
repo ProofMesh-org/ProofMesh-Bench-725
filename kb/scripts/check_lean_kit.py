@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import subprocess
 import json
+import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_FILE_BYTES = 256 * 1024
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 DEFAULT_CONDITIONAL_CONSTANTS = (
     "EffectiveABC",
@@ -27,6 +29,34 @@ DEFAULT_CONDITIONAL_CONSTANTS = (
     "ERH",
     "GRH",
 )
+FORBIDDEN_SOUNDNESS_TOKEN_RE = re.compile(
+    r"\b(?:sorry|admit|sorryAx|native_decide|unsafe|partial|axiom)\b"
+)
+FORBIDDEN_IMPLEMENTED_BY_RE = re.compile(
+    r"@\[[^\]]*\bimplemented_by\b[^\]]*\]"
+)
+SAFE_LEAN_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "ELAN_HOME",
+    "LEAN_PATH",
+    "LEAN_SYSROOT",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+})
+
+
+def _matches_conditional_constant(text: str, const: str) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(const)}(?![A-Za-z0-9_])", text))
+
+
+def _build_clean_lean_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    return {k: v for k, v in src.items() if k in SAFE_LEAN_ENV_KEYS}
 
 
 def _reject_nonstandard_json_constant(const: str) -> Any:
@@ -109,13 +139,100 @@ def _resolve_safe_consumer_path(meta_dir: Path, consumer_rel: Any) -> Path:
     return cur
 
 
+_ASCII_DIGITS = frozenset("0123456789")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCT_DIGITS = frozenset("01234567")
+_BIN_DIGITS = frozenset("01")
+_NON_ID_GREEK = frozenset(("λ", "Π", "Σ"))
+
+
+def _is_subscript_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x2080 <= code <= 0x2089
+        or 0x2090 <= code <= 0x209C
+        or 0x1D62 <= code <= 0x1D6A
+        or code == 0x2C7C
+    )
+
+
+def _is_id_first(ch: str) -> bool:
+    if ch == "_":
+        return True
+    if ch in _NON_ID_GREEK or _is_subscript_alnum(ch):
+        return False
+    return ch.isalpha()
+
+
+def _is_id_rest(ch: str) -> bool:
+    return (
+        _is_id_first(ch)
+        or ch in _ASCII_DIGITS
+        or ch in ("'", "!", "?")
+        or _is_subscript_alnum(ch)
+    )
+
+
+def _consume_ident(source: str, i: int, n: int) -> int:
+    """Consume a Lean 4 hierarchical identifier (mirroring `identFnAux` + `isIdCont`)."""
+    while True:
+        if source[i] == "«":
+            end = source.find("»", i + 1)
+            if end == -1 or "\n" in source[i + 1 : end] or "«" in source[i + 1 : end]:
+                raise ValueError("unterminated Lean comment or string literal")
+            i = end + 1
+        else:
+            i += 1
+            while i < n and _is_id_rest(source[i]):
+                i += 1
+        if i + 1 < n and source[i] == "." and (_is_id_first(source[i + 1]) or source[i + 1] == "«"):
+            i += 1
+            continue
+        return i
+
+
+def _consume_digits(source: str, i: int, n: int, digits: frozenset[str]) -> int:
+    while i < n:
+        if source[i] in digits:
+            i += 1
+        elif source[i] == "_" and i + 1 < n and source[i + 1] in digits:
+            i += 2
+        else:
+            break
+    return i
+
+
+def _consume_number(source: str, i: int, n: int) -> int:
+    """Consume a Lean 4 numeric literal (decimal, hex, octal, binary, or scientific)."""
+    if source[i] == "0" and i + 1 < n and source[i + 1] in ("x", "X", "b", "B", "o", "O"):
+        prefix = source[i + 1].lower()
+        digits = _HEX_DIGITS if prefix == "x" else (_BIN_DIGITS if prefix == "b" else _OCT_DIGITS)
+        return _consume_digits(source, i + 2, n, digits)
+    i = _consume_digits(source, i, n, _ASCII_DIGITS)
+    if i + 1 < n and source[i] == "." and source[i + 1] in _ASCII_DIGITS:
+        i = _consume_digits(source, i + 2, n, _ASCII_DIGITS)
+    if i < n and source[i] in ("e", "E"):
+        j = i + 1
+        if j < n and source[j] in ("+", "-"):
+            j += 1
+        if j < n and source[j] in _ASCII_DIGITS:
+            i = _consume_digits(source, j + 1, n, _ASCII_DIGITS)
+    return i
+
+
 def _strip_lean_comments(source: str) -> str:
     """Strip Lean 4 line (`-- ...`) and nested block (`/- ... -/`) comments safely.
 
-    Single-pass scanner that respects string literals, char literals (`'"'`, `'\\'`),
-    French-quoted identifiers (`«...»`), and Lean 4 comment nesting rules so `-- /-`,
-    char literals, or `«/-»` cannot desync string/comment state, and fails closed
-    on unterminated comments, strings, or quoted identifiers.
+    Single-pass scanner mirroring Lean 4 `Basic.lean` (`tokenFnAux`, `identFnAux`,
+    `nameLitAux`, `isRawStrLitStart`/`rawStrLitFnAux`, and `Basic.lean:578-585`
+    comment nesting where depth-0 `/-` always consumes the 3rd character before
+    entering nested block comment scanning and depth>0 `/-`/`-/` consume 2
+    characters). Respects regular string literals, Lean 4 raw string literals
+    (`r#*"..."#*` with `hashes >= 0`), numeric literals, single-character literals
+    (`'"'`, `'\\'`, `'\\xHH'`, `'\\uHHHH'`), backtick name literals, and
+    hierarchical / French-quoted identifiers (`«...»`). Fails closed on unmatched
+    `-/`, interpolated strings (`!"..."`), and unterminated comments, strings, or
+    quoted identifiers.
     """
     out: list[str] = []
     i = 0
@@ -139,14 +256,16 @@ def _strip_lean_comments(source: str) -> str:
                 i += 1
         elif in_string:
             ch = source[i]
-            out.append(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(source[i + 1])
+                out.append(" ")
+                out.append("\n" if source[i + 1] == "\n" else " ")
                 i += 2
             elif ch == '"':
+                out.append('"')
                 in_string = False
                 i += 1
             else:
+                out.append("\n" if ch == "\n" else " ")
                 i += 1
         else:
             if source[i : i + 2] == "--":
@@ -154,43 +273,93 @@ def _strip_lean_comments(source: str) -> str:
                 while i < n and source[i] != "\n":
                     i += 1
             elif source[i : i + 2] == "/-":
+                # Lean 4 Basic.lean:578-585: depth-0 `/-` always consumes the
+                # 3rd character before entering `finishCommentBlock 1`.
                 block_depth = 1
                 i += 2
-            elif source[i] == "«":
-                end = source.find("»", i + 1)
-                if end == -1 or "\n" in source[i + 1 : end]:
+                if i >= n:
                     raise ValueError("unterminated Lean comment or string literal")
-                out.append(source[i : end + 1])
-                i = end + 1
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            elif source[i : i + 2] == "-/":
+                raise ValueError("unbalanced Lean block comment")
+            elif source[i] == "r":
+                # Lean 4 `isRawStrLitStart` / `rawStrLitFnAux`: `r#*"..."#*` (`hashes >= 0`).
+                j = i + 1
+                while j < n and source[j] == "#":
+                    j += 1
+                if j < n and source[j] == '"':
+                    hashes = j - (i + 1)
+                    close = '"' + ("#" * hashes)
+                    end = source.find(close, j + 1)
+                    if end == -1:
+                        raise ValueError("unterminated Lean comment or string literal")
+                    open_delim = source[i : j + 1]
+                    body = source[j + 1 : end]
+                    masked_body = "".join("\n" if c == "\n" else " " for c in body)
+                    out.append(open_delim + masked_body + close)
+                    i = end + len(close)
+                else:
+                    end = _consume_ident(source, i, n)
+                    out.append(source[i:end])
+                    i = end
+            elif source[i] == "`":
+                # Lean 4 `nameLitAux`: backtick followed by `isIdFirst` or `«`.
+                if i + 1 < n and (_is_id_first(source[i + 1]) or source[i + 1] == "«"):
+                    end = _consume_ident(source, i + 1, n)
+                    out.append(source[i:end])
+                    i = end
+                else:
+                    out.append("`")
+                    i += 1
+            elif source[i] == "«" or _is_id_first(source[i]):
+                end = _consume_ident(source, i, n)
+                out.append(source[i:end])
+                i = end
+            elif source[i] in _ASCII_DIGITS:
+                end = _consume_number(source, i, n)
+                out.append(source[i:end])
+                i = end
             elif source[i] == "'":
-                prev_is_ident = i > 0 and (
-                    source[i - 1].isalnum() or source[i - 1] in ("_", "'", "»")
-                )
-                if not prev_is_ident:
-                    if i + 3 < n and source[i + 1] == "\\" and source[i + 2] != "\n":
-                        if source[i + 2] == "x" and i + 5 < n and source[i + 5] == "'":
+                # Identifier-embedded primes (`a'`, `foo!'`) were already consumed
+                # atomically by `_consume_ident`, so match single-char literals directly.
+                if i + 3 < n and source[i + 1] == "\\" and source[i + 2] != "\n":
+                    if source[i + 2] == "x":
+                        if (
+                            i + 5 < n
+                            and all(ch in _HEX_DIGITS for ch in source[i + 3 : i + 5])
+                            and source[i + 5] == "'"
+                        ):
                             out.append(source[i : i + 6])
                             i += 6
                             continue
-                        if source[i + 2] == "u" and i + 7 < n and source[i + 7] == "'":
+                    elif source[i + 2] == "u":
+                        if (
+                            i + 7 < n
+                            and all(ch in _HEX_DIGITS for ch in source[i + 3 : i + 7])
+                            and source[i + 7] == "'"
+                        ):
                             out.append(source[i : i + 8])
                             i += 8
                             continue
-                        if source[i + 3] == "'":
-                            out.append(source[i : i + 4])
-                            i += 4
-                            continue
-                    elif (
-                        i + 2 < n
-                        and source[i + 1] not in ("'", "\\", "\n")
-                        and source[i + 2] == "'"
-                    ):
-                        out.append(source[i : i + 3])
-                        i += 3
+                    elif source[i + 3] == "'":
+                        out.append(source[i : i + 4])
+                        i += 4
                         continue
+                elif (
+                    i + 2 < n
+                    and source[i + 1] not in ("'", "\\", "\n", "\r")
+                    and source[i + 2] == "'"
+                ):
+                    out.append(source[i : i + 3])
+                    i += 3
+                    continue
                 out.append("'")
                 i += 1
             elif source[i] == '"':
+                if i > 0 and source[i - 1] == "!":
+                    raise ValueError("interpolated string literals forbidden in kit consumer")
                 in_string = True
                 out.append('"')
                 i += 1
@@ -229,6 +398,9 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
         if key not in meta:
             errs.append(f"{label}: missing required key {key!r}")
 
+    if type(meta.get("schema_version")) is not int or meta.get("schema_version") != 1:
+        errs.append(f"{label}: schema_version must be integer 1")
+
     # Allow skipping strict consumer checks ONLY for explicit template-meta.json with status='template'.
     if meta_path.name == "template-meta.json" and meta.get("status") == "template":
         return errs
@@ -265,8 +437,9 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
     declared_consts = meta.get("declared_constants", [])
     if isinstance(declared_consts, list):
         for dep in declared_consts:
+            dep_str = str(dep)
             for c in forbidden:
-                if c in str(dep):
+                if _matches_conditional_constant(dep_str, c):
                     hits.add(c)
     else:
         errs.append(f"{label}: declared_constants must be a list")
@@ -278,6 +451,15 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
                 errs.append(f"{label}: consumer_file not found: {consumer_rel}")
             else:
                 consumer_text = _read_bounded_utf8(consumer_path, MAX_FILE_BYTES)
+                actual_sha256 = hashlib.sha256(consumer_text.encode("utf-8")).hexdigest()
+                expected_sha256 = meta.get("source_sha256")
+                if not isinstance(expected_sha256, str) or not SHA256_RE.match(expected_sha256):
+                    errs.append(f"{label}: missing or invalid source_sha256 for consumer_file {consumer_rel!r}")
+                elif actual_sha256 != expected_sha256:
+                    errs.append(
+                        f"{label}: source_sha256 mismatch for {consumer_rel!r} "
+                        f"(meta={expected_sha256[:12]}, actual={actual_sha256[:12]})"
+                    )
                 if consumer_path.suffix.lower() == ".json":
                     json.loads(
                         consumer_text,
@@ -286,8 +468,16 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
                     )
                 cleaned = _strip_lean_comments(consumer_text)
                 for c in forbidden:
-                    if re.search(rf"\b{re.escape(c)}\b", cleaned):
+                    if _matches_conditional_constant(cleaned, c):
                         hits.add(c)
+                if consumer_path.suffix.lower() == ".lean":
+                    bad_tokens = sorted(set(FORBIDDEN_SOUNDNESS_TOKEN_RE.findall(cleaned)))
+                    if FORBIDDEN_IMPLEMENTED_BY_RE.search(cleaned):
+                        bad_tokens.append("implemented_by")
+                    if bad_tokens:
+                        errs.append(
+                            f"{label}: forbidden soundness token(s) in {consumer_rel}: {sorted(set(bad_tokens))}"
+                        )
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             errs.append(f"{label}: invalid consumer_file {consumer_rel!r}: {exc}")
 
@@ -339,23 +529,60 @@ def check_all_kits(kb_root: Path) -> list[str]:
     return errs
 
 
-def audit_olean(lean: str, module: str, theorem: str, forbidden: set[str]) -> dict[str, Any]:
+def audit_olean(
+    lean: str,
+    module: str,
+    theorem: str,
+    forbidden: set[str],
+    *,
+    meta_path: Path | None = None,
+    allow_def: bool = False,
+) -> dict[str, Any]:
     """Run only in a trusted, already-built slot. No source compilation or promotion here."""
+    meta: dict[str, Any] | None = None
+    all_forbidden = set(forbidden) | set(DEFAULT_CONDITIONAL_CONSTANTS)
+    if meta_path is not None:
+        meta = _load_meta_json_bounded(meta_path)
+        extra = meta.get("forbidden_conditional_constants")
+        if isinstance(extra, list):
+            all_forbidden.update(c for c in extra if isinstance(c, str) and c)
+
     tool = Path(__file__).with_name("extract_transitive_deps.lean").resolve()
-    run = subprocess.run([lean, "--run", str(tool), module, theorem], check=True,
-                         capture_output=True, encoding="utf-8", timeout=180)
+    cmd = [lean, "--run", str(tool)]
+    if allow_def:
+        cmd.append("--allow-def")
+    cmd.extend([module, theorem])
+    run = subprocess.run(
+        cmd,
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=180,
+        env=_build_clean_lean_env(),
+    )
     result = json.loads(run.stdout, object_pairs_hook=_validate_no_duplicate_keys)
     deps, axioms = result["dependencies"], result["axioms"]
-    if (result["root"] != theorem or result["module"] != module
-            or not isinstance(deps, list) or not isinstance(axioms, list)
-            or not all(isinstance(n, str) for n in deps + axioms)
-            or theorem not in deps or not set(axioms).issubset(deps)):
+    if (
+        result["root"] != theorem
+        or result["module"] != module
+        or not isinstance(deps, list)
+        or not isinstance(axioms, list)
+        or not all(isinstance(n, str) for n in deps + axioms)
+        or theorem not in deps
+        or not set(axioms).issubset(deps)
+    ):
         raise ValueError("invalid closure report")
     result["unexpected_axioms"] = sorted(set(axioms) - ALLOWED_AXIOMS)
-    result["conditional_hits"] = sorted(n for n in deps if any(
-        f".{c}." in f".{n}." for c in forbidden | set(DEFAULT_CONDITIONAL_CONSTANTS)))
+    result["undeclared_meta_axioms"] = []
+    if meta is not None and isinstance(meta.get("axioms_observed"), list):
+        meta_axioms = {a for a in meta["axioms_observed"] if isinstance(a, str)}
+        result["undeclared_meta_axioms"] = sorted(set(axioms) - meta_axioms)
+    result["conditional_hits"] = sorted(
+        n for n in deps if any(_matches_conditional_constant(n, c) for c in all_forbidden)
+    )
     result["closure_sha256"] = hashlib.sha256(
-        json.dumps(sorted(deps), separators=(",", ":")).encode()).hexdigest()
+        json.dumps(sorted(deps), separators=(",", ":")).encode()
+    ).hexdigest()
     return result
 
 
@@ -364,6 +591,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kb-root", type=Path, default=REPO_ROOT / "kb")
     parser.add_argument("--audit-olean", nargs=2, metavar=("MODULE", "THEOREM"),
                         help="additional unconditional dependency audit in trusted Lean slot")
+    parser.add_argument("--meta", type=Path, default=None,
+                        help="optional kit *meta.json to cross-check axioms_observed during --audit-olean")
+    parser.add_argument("--allow-def", action="store_true",
+                        help="allow auditing a non-theorem def declaration in --audit-olean")
     parser.add_argument("--lean", default="lean")
     parser.add_argument("--forbid", action="append", default=[])
     args = parser.parse_args(argv)
@@ -375,12 +606,24 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.audit_olean:
         try:
-            report = audit_olean(args.lean, *args.audit_olean, set(args.forbid))
+            report = audit_olean(
+                args.lean,
+                *args.audit_olean,
+                set(args.forbid),
+                meta_path=args.meta,
+                allow_def=args.allow_def,
+            )
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             print(f"Lean dependency audit failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(report, sort_keys=True))
-        return int(bool(report["unexpected_axioms"] or report["conditional_hits"]))
+        return int(
+            bool(
+                report["unexpected_axioms"]
+                or report["conditional_hits"]
+                or report.get("undeclared_meta_axioms")
+            )
+        )
     print("OK static Lean kit checks passed (no compiled dependency audit)")
     return 0
 
