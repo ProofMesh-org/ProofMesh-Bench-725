@@ -485,6 +485,135 @@ class Phase2KitsAndAbTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
 
+        # Verify extract_transitive_deps.lean checks DefinitionSafety (.safe) and --allow-def.
+        self.assertIn("v.safety", lean_src)
+        self.assertIn("partial dependency", lean_src)
+        self.assertIn("--allow-def", lean_src)
+
+        # Verify audit_olean scrubs secrets from env and checks --meta axioms_observed.
+        captured_env: dict[str, str] = {}
+        captured_cmd: list[str] = []
+
+        def _fake_run(cmd, **kwargs):
+            captured_cmd.extend(cmd)
+            captured_env.update(kwargs.get("env") or {})
+            payload = json.dumps({
+                "module": "VaughanConsumer",
+                "root": "Parity725.ConsumerSample.vaughan_identity_shape",
+                "dependencies": ["Parity725.ConsumerSample.vaughan_identity_shape", "propext"],
+                "axioms": ["propext"],
+            })
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=payload, stderr="")
+
+        vaughan_meta = (
+            REPO_ROOT
+            / "kb"
+            / "entries"
+            / "lean_kits.d"
+            / "v4.36.0_mathlib-fc4f59e5"
+            / "vaughan-consumer-meta.json"
+        )
+        with mock.patch.dict(
+            check_lean_kit.os.environ,
+            {
+                "PATH": "/usr/bin",
+                "ELAN_HOME": "/tmp/elan",
+                "LEAN_PATH": "/tmp/olean",
+                "GITHUB_TOKEN": "ghp_secret",
+                "PM_BRIDGE_TOKEN": "pmt_secret",
+            },
+            clear=True,
+        ), mock.patch.object(check_lean_kit.subprocess, "run", side_effect=_fake_run):
+            rep = check_lean_kit.audit_olean(
+                "lean",
+                "VaughanConsumer",
+                "Parity725.ConsumerSample.vaughan_identity_shape",
+                set(),
+                meta_path=vaughan_meta,
+                allow_def=True,
+            )
+        self.assertIn("--allow-def", captured_cmd)
+        self.assertNotIn("GITHUB_TOKEN", captured_env)
+        self.assertNotIn("PM_BRIDGE_TOKEN", captured_env)
+        self.assertEqual(captured_env.get("LEAN_PATH"), "/tmp/olean")
+        self.assertEqual(captured_env.get("ELAN_HOME"), "/tmp/elan")
+        # vaughan-consumer-meta.json declares axioms_observed: [], so propext is flagged undeclared!
+        self.assertEqual(rep["undeclared_meta_axioms"], ["propext"])
+
+    def test_soundness_token_ban_and_source_sha256_verification(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "slot"
+            d.mkdir(parents=True)
+
+            # 1. Clean .lean file with "sorry" inside string literals passes when source_sha256 matches.
+            clean_src = (
+                'def note1 : String := "sorry axiom unsafe partial native_decide"\n'
+                'def note2 : String := r#"sorry admit sorryAx"#\n'
+                "theorem ok : True := trivial\n"
+            )
+            clean_p = d / "Clean.lean"
+            clean_p.write_text(clean_src, encoding="utf-8")
+            clean_sha = hashlib.sha256(clean_src.encode("utf-8")).hexdigest()
+            base_meta = {
+                "schema_version": 1,
+                "kit_name": "soundness-test",
+                "status": "machine_verified_statement_pending",
+                "upstream_repo": "ProofMesh-org/ProofMesh-Bench-725",
+                "commit_sha": "a" * 40,
+                "slot_id": "v4.36.0_mathlib-fc4f59e5",
+                "dependency_tier": "unconditional",
+                "consumer_file": "Clean.lean",
+                "source_sha256": clean_sha,
+            }
+            meta_p = d / "clean-meta.json"
+            meta_p.write_text(json.dumps(base_meta), encoding="utf-8")
+            self.assertEqual(check_lean_kit.check_meta_and_consumer(meta_p), [])
+
+            # 2. Tampered or missing source_sha256 fails.
+            bad_sha_meta = dict(base_meta, source_sha256="0" * 64)
+            bad_sha_p = d / "bad-sha-meta.json"
+            bad_sha_p.write_text(json.dumps(bad_sha_meta), encoding="utf-8")
+            errs_sha = check_lean_kit.check_meta_and_consumer(bad_sha_p)
+            self.assertTrue(any("source_sha256 mismatch" in e for e in errs_sha), errs_sha)
+
+            no_sha_meta = {k: v for k, v in base_meta.items() if k != "source_sha256"}
+            no_sha_p = d / "no-sha-meta.json"
+            no_sha_p.write_text(json.dumps(no_sha_meta), encoding="utf-8")
+            errs_no = check_lean_kit.check_meta_and_consumer(no_sha_p)
+            self.assertTrue(any("missing or invalid source_sha256" in e for e in errs_no), errs_no)
+
+            # 3. Every forbidden soundness construct in live code fails.
+            for label, src, token in (
+                ("sorry", "theorem bad : False := by sorry\n", "sorry"),
+                ("admit", "theorem bad : False := by admit\n", "admit"),
+                ("sorryAx", "theorem bad : False := sorryAx False false\n", "sorryAx"),
+                ("native_decide", "theorem bad : 1 = 1 := by native_decide\n", "native_decide"),
+                ("unsafe", "unsafe def f : Nat := 0\n", "unsafe"),
+                ("partial", "partial def loop (n : Nat) : Nat := loop n\n", "partial"),
+                ("axiom", "axiom fake : False\n", "axiom"),
+                ("implemented_by", "@[implemented_by foo] opaque bar : Nat\n", "implemented_by"),
+            ):
+                fp = d / f"Bad_{label}.lean"
+                fp.write_text(src, encoding="utf-8")
+                mp = d / f"bad-{label}-meta.json"
+                mp.write_text(
+                    json.dumps(
+                        dict(
+                            base_meta,
+                            consumer_file=fp.name,
+                            source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                errs_tok = check_lean_kit.check_meta_and_consumer(mp)
+                self.assertTrue(
+                    any("forbidden soundness token" in e and token in e for e in errs_tok),
+                    (label, errs_tok),
+                )
+
     def _make_sealed_report(self, overrides: dict | None = None) -> tuple[bytes, dict]:
         body: dict = {
             "candidate_id": "goldbach-reflection-mobius-small",

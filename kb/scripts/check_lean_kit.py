@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import subprocess
 import json
+import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_FILE_BYTES = 256 * 1024
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 DEFAULT_CONDITIONAL_CONSTANTS = (
     "EffectiveABC",
@@ -27,6 +29,34 @@ DEFAULT_CONDITIONAL_CONSTANTS = (
     "ERH",
     "GRH",
 )
+FORBIDDEN_SOUNDNESS_TOKEN_RE = re.compile(
+    r"\b(?:sorry|admit|sorryAx|native_decide|unsafe|partial|axiom)\b"
+)
+FORBIDDEN_IMPLEMENTED_BY_RE = re.compile(
+    r"@\[[^\]]*\bimplemented_by\b[^\]]*\]"
+)
+SAFE_LEAN_ENV_KEYS = frozenset({
+    "PATH",
+    "HOME",
+    "ELAN_HOME",
+    "LEAN_PATH",
+    "LEAN_SYSROOT",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+})
+
+
+def _matches_conditional_constant(text: str, const: str) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(const)}(?![A-Za-z0-9_])", text))
+
+
+def _build_clean_lean_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    return {k: v for k, v in src.items() if k in SAFE_LEAN_ENV_KEYS}
 
 
 def _reject_nonstandard_json_constant(const: str) -> Any:
@@ -226,14 +256,16 @@ def _strip_lean_comments(source: str) -> str:
                 i += 1
         elif in_string:
             ch = source[i]
-            out.append(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(source[i + 1])
+                out.append(" ")
+                out.append("\n" if source[i + 1] == "\n" else " ")
                 i += 2
             elif ch == '"':
+                out.append('"')
                 in_string = False
                 i += 1
             else:
+                out.append("\n" if ch == "\n" else " ")
                 i += 1
         else:
             if source[i : i + 2] == "--":
@@ -263,7 +295,10 @@ def _strip_lean_comments(source: str) -> str:
                     end = source.find(close, j + 1)
                     if end == -1:
                         raise ValueError("unterminated Lean comment or string literal")
-                    out.append(source[i : end + len(close)])
+                    open_delim = source[i : j + 1]
+                    body = source[j + 1 : end]
+                    masked_body = "".join("\n" if c == "\n" else " " for c in body)
+                    out.append(open_delim + masked_body + close)
                     i = end + len(close)
                 else:
                     end = _consume_ident(source, i, n)
@@ -363,6 +398,9 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
         if key not in meta:
             errs.append(f"{label}: missing required key {key!r}")
 
+    if type(meta.get("schema_version")) is not int or meta.get("schema_version") != 1:
+        errs.append(f"{label}: schema_version must be integer 1")
+
     # Allow skipping strict consumer checks ONLY for explicit template-meta.json with status='template'.
     if meta_path.name == "template-meta.json" and meta.get("status") == "template":
         return errs
@@ -399,8 +437,9 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
     declared_consts = meta.get("declared_constants", [])
     if isinstance(declared_consts, list):
         for dep in declared_consts:
+            dep_str = str(dep)
             for c in forbidden:
-                if c in str(dep):
+                if _matches_conditional_constant(dep_str, c):
                     hits.add(c)
     else:
         errs.append(f"{label}: declared_constants must be a list")
@@ -412,6 +451,15 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
                 errs.append(f"{label}: consumer_file not found: {consumer_rel}")
             else:
                 consumer_text = _read_bounded_utf8(consumer_path, MAX_FILE_BYTES)
+                actual_sha256 = hashlib.sha256(consumer_text.encode("utf-8")).hexdigest()
+                expected_sha256 = meta.get("source_sha256")
+                if not isinstance(expected_sha256, str) or not SHA256_RE.match(expected_sha256):
+                    errs.append(f"{label}: missing or invalid source_sha256 for consumer_file {consumer_rel!r}")
+                elif actual_sha256 != expected_sha256:
+                    errs.append(
+                        f"{label}: source_sha256 mismatch for {consumer_rel!r} "
+                        f"(meta={expected_sha256[:12]}, actual={actual_sha256[:12]})"
+                    )
                 if consumer_path.suffix.lower() == ".json":
                     json.loads(
                         consumer_text,
@@ -420,8 +468,16 @@ def check_meta_and_consumer(meta_path: Path, *, root_dir: Path | None = None) ->
                     )
                 cleaned = _strip_lean_comments(consumer_text)
                 for c in forbidden:
-                    if re.search(rf"\b{re.escape(c)}\b", cleaned):
+                    if _matches_conditional_constant(cleaned, c):
                         hits.add(c)
+                if consumer_path.suffix.lower() == ".lean":
+                    bad_tokens = sorted(set(FORBIDDEN_SOUNDNESS_TOKEN_RE.findall(cleaned)))
+                    if FORBIDDEN_IMPLEMENTED_BY_RE.search(cleaned):
+                        bad_tokens.append("implemented_by")
+                    if bad_tokens:
+                        errs.append(
+                            f"{label}: forbidden soundness token(s) in {consumer_rel}: {sorted(set(bad_tokens))}"
+                        )
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             errs.append(f"{label}: invalid consumer_file {consumer_rel!r}: {exc}")
 
@@ -473,23 +529,60 @@ def check_all_kits(kb_root: Path) -> list[str]:
     return errs
 
 
-def audit_olean(lean: str, module: str, theorem: str, forbidden: set[str]) -> dict[str, Any]:
+def audit_olean(
+    lean: str,
+    module: str,
+    theorem: str,
+    forbidden: set[str],
+    *,
+    meta_path: Path | None = None,
+    allow_def: bool = False,
+) -> dict[str, Any]:
     """Run only in a trusted, already-built slot. No source compilation or promotion here."""
+    meta: dict[str, Any] | None = None
+    all_forbidden = set(forbidden) | set(DEFAULT_CONDITIONAL_CONSTANTS)
+    if meta_path is not None:
+        meta = _load_meta_json_bounded(meta_path)
+        extra = meta.get("forbidden_conditional_constants")
+        if isinstance(extra, list):
+            all_forbidden.update(c for c in extra if isinstance(c, str) and c)
+
     tool = Path(__file__).with_name("extract_transitive_deps.lean").resolve()
-    run = subprocess.run([lean, "--run", str(tool), module, theorem], check=True,
-                         capture_output=True, encoding="utf-8", timeout=180)
+    cmd = [lean, "--run", str(tool)]
+    if allow_def:
+        cmd.append("--allow-def")
+    cmd.extend([module, theorem])
+    run = subprocess.run(
+        cmd,
+        check=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=180,
+        env=_build_clean_lean_env(),
+    )
     result = json.loads(run.stdout, object_pairs_hook=_validate_no_duplicate_keys)
     deps, axioms = result["dependencies"], result["axioms"]
-    if (result["root"] != theorem or result["module"] != module
-            or not isinstance(deps, list) or not isinstance(axioms, list)
-            or not all(isinstance(n, str) for n in deps + axioms)
-            or theorem not in deps or not set(axioms).issubset(deps)):
+    if (
+        result["root"] != theorem
+        or result["module"] != module
+        or not isinstance(deps, list)
+        or not isinstance(axioms, list)
+        or not all(isinstance(n, str) for n in deps + axioms)
+        or theorem not in deps
+        or not set(axioms).issubset(deps)
+    ):
         raise ValueError("invalid closure report")
     result["unexpected_axioms"] = sorted(set(axioms) - ALLOWED_AXIOMS)
-    result["conditional_hits"] = sorted(n for n in deps if any(
-        f".{c}." in f".{n}." for c in forbidden | set(DEFAULT_CONDITIONAL_CONSTANTS)))
+    result["undeclared_meta_axioms"] = []
+    if meta is not None and isinstance(meta.get("axioms_observed"), list):
+        meta_axioms = {a for a in meta["axioms_observed"] if isinstance(a, str)}
+        result["undeclared_meta_axioms"] = sorted(set(axioms) - meta_axioms)
+    result["conditional_hits"] = sorted(
+        n for n in deps if any(_matches_conditional_constant(n, c) for c in all_forbidden)
+    )
     result["closure_sha256"] = hashlib.sha256(
-        json.dumps(sorted(deps), separators=(",", ":")).encode()).hexdigest()
+        json.dumps(sorted(deps), separators=(",", ":")).encode()
+    ).hexdigest()
     return result
 
 
@@ -498,6 +591,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kb-root", type=Path, default=REPO_ROOT / "kb")
     parser.add_argument("--audit-olean", nargs=2, metavar=("MODULE", "THEOREM"),
                         help="additional unconditional dependency audit in trusted Lean slot")
+    parser.add_argument("--meta", type=Path, default=None,
+                        help="optional kit *meta.json to cross-check axioms_observed during --audit-olean")
+    parser.add_argument("--allow-def", action="store_true",
+                        help="allow auditing a non-theorem def declaration in --audit-olean")
     parser.add_argument("--lean", default="lean")
     parser.add_argument("--forbid", action="append", default=[])
     args = parser.parse_args(argv)
@@ -509,12 +606,24 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.audit_olean:
         try:
-            report = audit_olean(args.lean, *args.audit_olean, set(args.forbid))
+            report = audit_olean(
+                args.lean,
+                *args.audit_olean,
+                set(args.forbid),
+                meta_path=args.meta,
+                allow_def=args.allow_def,
+            )
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             print(f"Lean dependency audit failed: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(report, sort_keys=True))
-        return int(bool(report["unexpected_axioms"] or report["conditional_hits"]))
+        return int(
+            bool(
+                report["unexpected_axioms"]
+                or report["conditional_hits"]
+                or report.get("undeclared_meta_axioms")
+            )
+        )
     print("OK static Lean kit checks passed (no compiled dependency audit)")
     return 0
 

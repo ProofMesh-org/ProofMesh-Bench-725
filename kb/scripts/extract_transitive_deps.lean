@@ -4,15 +4,21 @@ open Lean
 
 /-- Inspect an already-built module in a trusted toolchain slot. -/
 def main (args : List String) : IO Unit := do
-  let [modName, decl] := args | throw <| IO.userError "expected module and theorem names"
+  let (allowDef, modName, decl) ← match args with
+    | [modName, decl] => pure (false, modName, decl)
+    | ["--allow-def", modName, decl] => pure (true, modName, decl)
+    | _ => throw <| IO.userError "expected [--allow-def] module and theorem names"
   initSearchPath (← findSysroot)
   let env ← importModules #[{ module := modName.toName }] {}
   let root := decl.toName
   let some idx := env.getModuleIdxFor? root | throw <| IO.userError s!"unknown declaration: {root}"
   unless env.header.moduleNames[idx.toNat]! == modName.toName do
     throw <| IO.userError "declaration does not belong to requested module"
-  unless (env.find? root).any (fun ci => ci matches .thmInfo _) do
-    throw <| IO.userError "expected a theorem"
+  unless (env.find? root).any (fun ci => match ci with
+    | .thmInfo _ => true
+    | .defnInfo _ => allowDef
+    | _ => false) do
+    throw <| IO.userError (if allowDef then "expected a theorem or definition" else "expected a theorem")
   let mut todo := #[root]
   let mut seen : NameSet := {}
   let mut axioms : Array String := #[]
@@ -30,6 +36,9 @@ def main (args : List String) : IO Unit := do
       for dep in v.type.getUsedConstantsAsSet do
         todo := todo.push dep
     | .defnInfo v =>
+      match v.safety with
+      | .safe => pure ()
+      | _ => throw <| IO.userError s!"partial dependency: {n}"
       for dep in v.type.getUsedConstantsAsSet do
         todo := todo.push dep
       for dep in v.value.getUsedConstantsAsSet do

@@ -115,6 +115,30 @@ class Phase3EnginesAndAuditTests(unittest.TestCase):
             self.assertIn("author_daily_quota_exceeded", kinds)
             self.assertIn("duplicate_runner_result_sha256", kinds)
 
+    def test_audit_kb_uses_strict_lf_json_and_rejects_nan_duplicates_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kb = Path(td) / "kb"
+            (kb / "entries" / "auto_data.d").mkdir(parents=True)
+            (kb / "entries" / "reviewed.d").mkdir(parents=True)
+            bad_nan = kb / "entries" / "auto_data.d" / "nan.json"
+            bad_nan.write_text('{"canonical_id": "a", "x": NaN}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit_kb.audit_kb(kb)
+            bad_nan.unlink()
+
+            bad_dup = kb / "entries" / "auto_data.d" / "dup.json"
+            bad_dup.write_text('{"canonical_id": "a", "canonical_id": "b"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit_kb.audit_kb(kb)
+            bad_dup.unlink()
+
+            outside = Path(td) / "outside.json"
+            outside.write_text('{"canonical_id": "x"}\n', encoding="utf-8")
+            sym = kb / "entries" / "auto_data.d" / "sym.json"
+            sym.symlink_to(outside)
+            with self.assertRaises(ValueError):
+                audit_kb.audit_kb(kb)
+
 
 if __name__ == "__main__":
     unittest.main()

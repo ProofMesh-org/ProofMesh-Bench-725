@@ -13,6 +13,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from collections import defaultdict, deque
@@ -20,6 +21,28 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_read_strict_lf_json():
+    try:
+        from kb.scripts.validate_kb import read_strict_lf_json  # type: ignore[import-not-found]
+        return read_strict_lf_json
+    except ImportError:
+        pass
+    try:
+        from validate_kb import read_strict_lf_json  # type: ignore[import-not-found]
+        return read_strict_lf_json
+    except ImportError:
+        val_path = Path(__file__).resolve().with_name("validate_kb.py")
+        spec = importlib.util.spec_from_file_location("_validate_kb_strict", val_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"unable to load validate_kb from {val_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.read_strict_lf_json
+
+
+_read_strict_lf_json = _load_read_strict_lf_json()
 TRUST_ORDER = {
     "expert_reviewed": 0,
     "machine_checked": 1,
@@ -32,15 +55,26 @@ TRUST_ORDER = {
 
 
 def load_entries(kb_root: Path) -> dict[str, dict[str, Any]]:
+    if kb_root.is_symlink():
+        raise ValueError(f"KB root must not be a symlink: {kb_root}")
+    entries_dir = kb_root / "entries"
+    if entries_dir.is_symlink():
+        raise ValueError("kb/entries/ must not be a symlink")
     entries: dict[str, dict[str, Any]] = {}
     for bucket in ("auto_data.d", "reviewed.d"):
-        bdir = kb_root / "entries" / bucket
+        bdir = entries_dir / bucket
+        if bdir.is_symlink():
+            raise ValueError(f"kb/entries/{bucket}/ must not be a symlink")
         if not bdir.is_dir():
             continue
         for p in sorted(bdir.iterdir()):
+            if p.is_symlink():
+                raise ValueError(f"symlink forbidden in kb/entries/{bucket}/: {p.name}")
             if not p.is_file() or p.suffix != ".json" or p.name.startswith("."):
                 continue
-            data = json.loads(p.read_text(encoding="utf-8"))
+            _, data = _read_strict_lf_json(p)
+            if not isinstance(data, dict):
+                raise ValueError(f"KB shard root must be an object: kb/entries/{bucket}/{p.name}")
             cid = data.get("canonical_id")
             if isinstance(cid, str):
                 entries[cid] = {

@@ -572,7 +572,7 @@ def audit_kb(kb_root: Path, *, repo_root: Path | None = None) -> dict[str, Any]:
                 )
                 continue
             kit_name = str(meta.get("kit_name", rel))
-            if kit_name.startswith("TEMPLATE-"):
+            if meta_path.name == "template-meta.json" and meta.get("status") == "template":
                 continue
             lean_kits_checked += 1
             kit_id = f"lean_kit:{kit_name}"
@@ -892,9 +892,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-json", type=Path, default=None, help="Optional path to write JSON report")
     parser.add_argument("--out-md", type=Path, default=None, help="Optional path to write Markdown report")
     parser.add_argument(
+        "--fail-on-findings",
         "--fail-on-drift",
+        dest="fail_on_findings",
         action="store_true",
-        help="Exit with code 1 if any drift or tombstone invalidation finding is detected",
+        help="Exit with code 1 if any drift, malformed file, or tombstone invalidation finding is detected",
     )
     args = parser.parse_args(argv)
 
@@ -912,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.out_json and not args.out_md:
         sys.stdout.write(md_text if args.format == "markdown" else json_text)
 
-    if args.fail_on_drift and report["has_findings"]:
+    if args.fail_on_findings and report["has_findings"]:
         return 1
     return 0
 

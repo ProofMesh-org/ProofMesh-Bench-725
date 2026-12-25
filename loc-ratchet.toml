@@ -1,0 +1,25 @@
+# Freeze-only Rust LOC ratchet for ProofMesh-Bench-725 (C-060 / DEC-36 Option A).
+#
+# Rules:
+# - Every production file (src/**/*.rs) not listed below is capped at <= 1,000 lines.
+# - Every test file (tests/**/*.rs, */tests.rs, *_tests.rs) not listed below is
+#   capped at <= 1,200 lines.
+# - Surviving >cap god files (measured post-Wave-2 cleanup) are frozen at their
+#   exact current line counts and may only shrink.
+
+default_max_lines = 1000
+default_test_max_lines = 1200
+
+[ratchet]
+"rust/crates/pm-parity-daemon/src/gap_campaign.rs" = 5225
+"rust/crates/pm-parity-lab/src/probe_bridge.rs" = 4051
+"rust/crates/pm-parity-lab/src/operator_grammar.rs" = 2774
+"rust/crates/pm-parity-lab/src/dual_rep.rs" = 2088
+"rust/crates/pm-parity-lab/src/ineq_tracker.rs" = 2060
+"rust/crates/pm-parity-lab/src/probes.rs" = 1883
+"rust/crates/pm-parity-lab/src/cegis_v12.rs" = 1613
+"rust/crates/pm-barrier-ledger/src/lib.rs" = 1578
+"rust/crates/pm-parity-daemon/src/engine.rs" = 1461
+"rust/crates/pm-parity-lab/src/loop_runner.rs" = 1335
+"rust/crates/pm-parity-lab/src/main.rs" = 1104
+"rust/crates/pm-parity-daemon/tests/gap_driven_experiment_d.rs" = 1297
