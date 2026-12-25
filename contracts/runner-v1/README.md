@@ -5,7 +5,7 @@
 ## 用法
 
 ```sh
-# 离线干跑（永远输出 verdict="not_run"、ok=false、trusted_execution=false）
+# 离线干跑（成功时输出 verdict="not_run"、ok=false、trusted_execution=false）
 python3 contracts/runner-v1/adapter.py \
   --job contracts/runner-v1/examples/parity725-job.json \
   --out /tmp/parity725-result.json --dry-run
@@ -27,7 +27,8 @@ python3 contracts/runner-v1/adapter.py --validate-result /tmp/parity725-result.j
 1. **规范化哈希**：UTF-8 紧凑 JSON（`sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False`）。
    - `config_sha256`：`{"params": job.params, "runner_kind": job.runner_kind, "schema_version": job.schema_version}`（失败退化为原始输入字节 SHA-256）；
    - `result_sha256`：剔除顶层 `result_sha256` 与 `metrics.duration_ms`、并将 `artifacts` 按 `name` 升序排列后的摘要。
-2. **禁止离线伪造通过**：`--dry-run` 永远输出 `verdict="not_run"`、`ok=false`、`trusted_execution=false`；即使真实执行返回 `verdict="passed"`，也**不代表** PM `verification_status="verified"` 或自动接受交付。
+2. **禁止离线伪造通过**。成功的 `--dry-run` 输出 `verdict="not_run"`、`ok=false`、`trusted_execution=false`。即使真实执行返回 `verdict="passed"`，也**不代表** PM `verification_status="verified"` 或自动接受交付。
 3. **路径与算力约束**：`params.candidate_path` 与 `artifacts[].name` 严禁 `..`、绝对路径、反斜杠与符号链接越界；`compute_tier="lite"` 强制 `max_n <= 1_000_000`。
 4. **退出码**：`0`（`passed` / `not_run`）、`1`（`failed` / `proof_rejected`）、`2`（`infra_fault` / `invalid_input`）、`3`（`infra_fault` / `environment` 或 `resource_limit`）、`124`（`infra_fault` / `timeout`）。
 5. **计量透传**：`metrics.duration_ms` 始终为非负整数；如作业 `params` 提供 `tokens_used` 或 `model_id`，将如实透传（估算值须在 `summary.tokens_estimated` 单独标注）。
+6. **输出预算**。落盘前按 `result.json` 的 UTF-8 字节数（含缩进和末尾 LF）加上全部待写产物的字节数核对 `resource_limits.max_output_bytes`。合计等于上限时允许写入。执行或干跑的成功结果超限时，退出码为 3，只写入 `infra_fault / resource_limit` 结果。已有故障保留原分类。失败结果仍过大时省略可选回显字段和额外指标。未指定 `--artifacts-dir` 时只计结果文件，临时报告仍受单文件读取上限约束。

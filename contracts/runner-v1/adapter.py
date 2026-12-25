@@ -525,22 +525,12 @@ def validate_result(result: Any, skip_digest: bool = False) -> list[str]:
     return errs
 
 
+def result_json_bytes(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(path, result_json_bytes(payload))
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -558,6 +548,49 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def write_job_result(
+    out_path: Path,
+    job: dict[str, Any] | None,
+    result: dict[str, Any],
+    pending: dict[Path, bytes] | None = None,
+) -> int:
+    """Check the actual UTF-8 result and all reports before publishing any file."""
+    pending = pending or {}
+    data = result_json_bytes(result)
+    total = len(data) + sum(map(len, pending.values()))
+
+    # Invalid jobs can reach this path without a usable budget.
+    limits = job.get("resource_limits") if job else None
+    limit = limits.get("max_output_bytes") if isinstance(limits, dict) else None
+    if is_strict_int(limit) and 1024 <= limit < total:
+        pending = {}
+        # Preserve the original classification of an existing infrastructure fault.
+        fault = result["verdict"] == "infra_fault"
+        result = {
+            **result,
+            "ok": False,
+            "verdict": "infra_fault",
+            "failure_class": result["failure_class"] if fault else "resource_limit",
+            "artifacts": [],
+            "diagnostics": f"combined output {total} bytes exceeds max_output_bytes={limit}",
+        }
+        result.pop("summary", None)
+        result["result_sha256"] = compute_result_sha256(result)
+        data = result_json_bytes(result)
+        if len(data) > limit:
+            # Required fields and the bounded diagnostic fit the 1024-byte minimum.
+            result["metrics"] = {"duration_ms": result["metrics"]["duration_ms"]}
+            for key in OPTIONAL_ECHO_KEYS:
+                result.pop(key, None)
+            result["result_sha256"] = compute_result_sha256(result)
+            data = result_json_bytes(result)
+
+    for path, payload in pending.items():
+        atomic_write_bytes(path, payload)
+    atomic_write_bytes(out_path, data)
+    return result_exit_code(result)
 
 
 def build_result(
@@ -606,6 +639,20 @@ def build_result(
                 result[key] = job[key]
     result["result_sha256"] = compute_result_sha256(result)
     return result
+
+
+def result_exit_code(result: dict[str, Any]) -> int:
+    verdict = result.get("verdict")
+    fc = result.get("failure_class")
+    if verdict in ("passed", "not_run"):
+        return 0
+    if verdict == "failed":
+        return 1
+    if fc == "invalid_input":
+        return 2
+    if fc == "timeout":
+        return 124
+    return 3
 
 
 def find_lab_binary(explicit: str | None) -> list[str] | None:
@@ -762,8 +809,7 @@ def run_math_core_job(
             },
             extra_metrics=extra_metrics,
         )
-        atomic_write_json(out_path, res)
-        return 0
+        return write_job_result(out_path, job, res)
 
     cmd_prefix = find_math_core_binary(math_core_bin)
     if cmd_prefix is None:
@@ -777,8 +823,7 @@ def run_math_core_job(
             duration_ms=elapsed,
             diagnostics="pm-math-core binary not found; pass --math-core-bin or set PM_MATH_CORE_BIN",
         )
-        atomic_write_json(out_path, res)
-        return 3
+        return write_job_result(out_path, job, res)
 
     with tempfile.TemporaryDirectory(prefix="pm725-mcore-") as work_dir:
         report_tmp = Path(work_dir) / "math-core-report.json"
@@ -804,8 +849,7 @@ def run_math_core_job(
                 duration_ms=elapsed,
                 diagnostics=f"pm-math-core exceeded timeout_secs={job['timeout_secs']}",
             )
-            atomic_write_json(out_path, res)
-            return 124
+            return write_job_result(out_path, job, res)
 
         if proc.returncode != 0 or not report_tmp.is_file():
             elapsed = int((time.monotonic() - start) * 1000)
@@ -819,8 +863,7 @@ def run_math_core_job(
                 duration_ms=elapsed,
                 diagnostics=f"pm-math-core exited with {proc.returncode}: {err_tail}",
             )
-            atomic_write_json(out_path, res)
-            return 3
+            return write_job_result(out_path, job, res)
 
         max_out = job["resource_limits"]["max_output_bytes"]
         report_bytes, read_err = read_bounded_report(report_tmp, max_out)
@@ -835,15 +878,15 @@ def run_math_core_job(
                 duration_ms=elapsed,
                 diagnostics=read_err or f"report exceeded max_output_bytes={max_out}",
             )
-            atomic_write_json(out_path, res)
-            return 3
+            return write_job_result(out_path, job, res)
 
         report_obj = json.loads(report_bytes.decode("utf-8"))
         report_sha = sha256_bytes(report_bytes)
         artifacts: list[dict[str, Any]] = []
+        pending: dict[Path, bytes] = {}
         if artifacts_dir is not None:
             art_name = "math-core-report.json"
-            atomic_write_bytes(artifacts_dir / art_name, report_bytes)
+            pending[artifacts_dir / art_name] = report_bytes
             artifacts.append(
                 {
                     "name": art_name,
@@ -877,8 +920,7 @@ def run_math_core_job(
             summary=summary,
             extra_metrics=extra_metrics,
         )
-        atomic_write_json(out_path, res)
-        return 0
+        return write_job_result(out_path, job, res, pending)
 
 
 def run_swarm_check_job(
@@ -907,8 +949,7 @@ def run_swarm_check_job(
             duration_ms=elapsed,
             diagnostics=str(exc),
         )
-        atomic_write_json(out_path, res)
-        return 2
+        return write_job_result(out_path, job, res)
 
     repro_cmd = f"python3 research/swarm/swarm_cli.py check-witness --candidate {cand_rel} --witness {wit_rel}"
     if dry_run:
@@ -929,8 +970,7 @@ def run_swarm_check_job(
                 "repro_command": repro_cmd,
             },
         )
-        atomic_write_json(out_path, res)
-        return 0
+        return write_job_result(out_path, job, res)
 
     swarm_cli = repo_root / "research" / "swarm" / "swarm_cli.py"
     if not swarm_cli.is_file():
@@ -944,8 +984,7 @@ def run_swarm_check_job(
             duration_ms=elapsed,
             diagnostics="research/swarm/swarm_cli.py not installed (optional submod disabled)",
         )
-        atomic_write_json(out_path, res)
-        return 3
+        return write_job_result(out_path, job, res)
 
     with tempfile.TemporaryDirectory(prefix="pm725-swarm-") as work_dir:
         rep_tmp = Path(work_dir) / "swarm-verdict.json"
@@ -977,8 +1016,7 @@ def run_swarm_check_job(
                     duration_ms=elapsed,
                     diagnostics=str(exc),
                 )
-                atomic_write_json(out_path, res)
-                return 2
+                return write_job_result(out_path, job, res)
             cmd.extend(["--model", str(model_path)])
         clean_env = build_clean_env()
         try:
@@ -1002,8 +1040,7 @@ def run_swarm_check_job(
                 duration_ms=elapsed,
                 diagnostics=f"swarm_cli exceeded timeout_secs={job['timeout_secs']}",
             )
-            atomic_write_json(out_path, res)
-            return 124
+            return write_job_result(out_path, job, res)
         if proc.returncode != 0 or not rep_tmp.is_file():
             elapsed = int((time.monotonic() - start) * 1000)
             res = build_result(
@@ -1015,8 +1052,7 @@ def run_swarm_check_job(
                 duration_ms=elapsed,
                 diagnostics=f"swarm_cli exited with {proc.returncode}: {(proc.stderr or proc.stdout).strip()[-2000:]}",
             )
-            atomic_write_json(out_path, res)
-            return 3
+            return write_job_result(out_path, job, res)
         max_out = job["resource_limits"]["max_output_bytes"]
         rep_bytes, read_err = read_bounded_report(rep_tmp, max_out)
         if rep_bytes is None:
@@ -1030,12 +1066,12 @@ def run_swarm_check_job(
                 duration_ms=elapsed,
                 diagnostics=read_err or f"report exceeded max_output_bytes={max_out}",
             )
-            atomic_write_json(out_path, res)
-            return 3
+            return write_job_result(out_path, job, res)
         rep_obj = json.loads(rep_bytes.decode("utf-8"))
         artifacts: list[dict[str, Any]] = []
+        pending: dict[Path, bytes] = {}
         if artifacts_dir is not None:
-            atomic_write_bytes(artifacts_dir / "swarm-verdict.json", rep_bytes)
+            pending[artifacts_dir / "swarm-verdict.json"] = rep_bytes
             artifacts.append(
                 {
                     "name": "swarm-verdict.json",
@@ -1062,8 +1098,7 @@ def run_swarm_check_job(
                 "repro_command": repro_cmd,
             },
         )
-        atomic_write_json(out_path, res)
-        return 0
+        return write_job_result(out_path, job, res, pending)
 
 
 def run_job(
@@ -1109,8 +1144,7 @@ def run_job(
             duration_ms=elapsed,
             diagnostics="invalid job: " + "; ".join(errs),
         )
-        atomic_write_json(out_path, res)
-        return 2
+        return write_job_result(out_path, job, res)
 
     assert job is not None
     if job["runner_kind"] == "swarm_check":
@@ -1160,8 +1194,7 @@ def run_job(
                 "'front2_cegis', 'front2_dual_rep', or 'front2_tensor_sandbox')"
             ),
         )
-        atomic_write_json(out_path, res)
-        return 3
+        return write_job_result(out_path, job, res)
 
     params = job["params"]
     max_n = params["max_n"]
@@ -1194,8 +1227,7 @@ def run_job(
             duration_ms=elapsed,
             diagnostics=str(exc),
         )
-        atomic_write_json(out_path, res)
-        return 2
+        return write_job_result(out_path, job, res)
 
     repro_cmd = (
         f"pm-parity-lab run {candidate_rel} "
@@ -1228,10 +1260,10 @@ def run_job(
             summary=summary,
             extra_metrics=extra_metrics,
         )
-        atomic_write_json(out_path, res)
+        exit_code = write_job_result(out_path, job, res)
         if temp_candidate_file:
             shutil.rmtree(temp_candidate_file.parent, ignore_errors=True)
-        return 0
+        return exit_code
 
     cmd_prefix = find_lab_binary(lab_bin)
     if cmd_prefix is None:
@@ -1247,8 +1279,7 @@ def run_job(
             duration_ms=elapsed,
             diagnostics="pm-parity-lab binary not found; pass --lab-bin or set PM_PARITY_LAB_BIN",
         )
-        atomic_write_json(out_path, res)
-        return 3
+        return write_job_result(out_path, job, res)
 
     try:
         with tempfile.TemporaryDirectory(prefix="pm725-run-") as work_dir:
@@ -1289,8 +1320,7 @@ def run_job(
                     duration_ms=elapsed,
                     diagnostics=f"pm-parity-lab exceeded timeout_secs={job['timeout_secs']}",
                 )
-                atomic_write_json(out_path, res)
-                return 124
+                return write_job_result(out_path, job, res)
 
             if proc.returncode != 0 or not report_tmp.is_file():
                 elapsed = int((time.monotonic() - start) * 1000)
@@ -1304,8 +1334,7 @@ def run_job(
                     duration_ms=elapsed,
                     diagnostics=f"pm-parity-lab exited with {proc.returncode}: {err_tail}",
                 )
-                atomic_write_json(out_path, res)
-                return 3
+                return write_job_result(out_path, job, res)
 
             max_out = job["resource_limits"]["max_output_bytes"]
             report_bytes, read_err = read_bounded_report(report_tmp, max_out)
@@ -1320,18 +1349,18 @@ def run_job(
                     duration_ms=elapsed,
                     diagnostics=read_err or f"report exceeded max_output_bytes={max_out}",
                 )
-                atomic_write_json(out_path, res)
-                return 3
+                return write_job_result(out_path, job, res)
 
             report_obj = json.loads(report_bytes.decode("utf-8"))
             report_sha = sha256_bytes(report_bytes)
 
             # Canonical deterministic excerpt so result_sha256 is invariant across runs.
             artifacts: list[dict[str, Any]] = []
+            pending: dict[Path, bytes] = {}
             if artifacts_dir is not None:
                 art_name = "parity-report.json"
                 dest = artifacts_dir / art_name
-                atomic_write_bytes(dest, report_bytes)
+                pending[dest] = report_bytes
                 artifacts.append(
                     {
                         "name": art_name,
@@ -1377,8 +1406,7 @@ def run_job(
                 summary=summary,
                 extra_metrics=extra_metrics,
             )
-            atomic_write_json(out_path, res)
-            return 0
+            return write_job_result(out_path, job, res, pending)
     finally:
         if temp_candidate_file:
             shutil.rmtree(temp_candidate_file.parent, ignore_errors=True)
