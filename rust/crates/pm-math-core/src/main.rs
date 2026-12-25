@@ -649,7 +649,8 @@ mod tests {
         assert!(ArgParser::parse(&s(&["--n"])).is_err());
         assert!(ArgParser::parse(&s(&["--n", "100", "--n", "200"])).is_err());
 
-        let mut p = ArgParser::parse(&s(&["--n", "100", "--bogus", "1"])).unwrap();
+        let args = s(&["--n", "100", "--bogus", "1"]);
+        let mut p = ArgParser::parse(&args).unwrap();
         assert_eq!(p.take_u32("--n", None).unwrap(), 100);
         assert!(matches!(p.finish(), Err(CoreError::Invalid(_))));
     }
