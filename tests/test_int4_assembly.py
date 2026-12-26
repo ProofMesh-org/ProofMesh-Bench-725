@@ -52,7 +52,7 @@ INT1_ROWS = {
     "hb-recheck-missing": ("recheck", "unknown", "fixed_source_recheck_missing"),
     "hb-wrong-slot": ("wrong_slot", "rejected", "policy_slot_mismatch"),
 }
-RECEIPTS = {"semantic_record_sha256": "1" * 64, "candidate_sha256": "2" * 64, "source_recheck_sha256": "3" * 64,
+RECEIPTS = {"semantic_record_sha256": "1" * 64, "candidate_sha256": "2" * 64, "source_recheck_sha256": catalog.INT1_PINNED["receipt_sha256"],
             "evidence_sha256": "4" * 64}
 UNITTEST_OK = "test_a (test_x.T.test_a) ... ok\n\n" + "-" * 70 + "\nRan 5 tests in 1.234s\n\nOK\n"
 REFUSAL = "Traceback (most recent call last):\n  ...\nValueError: changed freeze or custodian key\n"
@@ -75,7 +75,7 @@ INT3_ENV_RECORDS = ("environment/freeze.json", "environment/score.json", "enviro
 
 
 def fake_receipt() -> dict:
-    """与 INT-1 的固定源复核回执同形：必过项全过，另有两个附加项没有执行，所以状态不是 `passed`。"""
+    """保留旧版部分执行回执，测试总装遇到历史结果时不能误判：必过项全过，另有两个附加项没有执行，所以状态不是 `passed`。"""
     required = list(catalog.INT1_REQUIRED_CHECKS)
     return {"receipt_sha256": RECEIPTS["source_recheck_sha256"], "record_sha256": RECEIPTS["semantic_record_sha256"],
             "status": "required_checks_passed", "required_checks": list(required), "executed_checks": list(required),
@@ -297,7 +297,7 @@ class FakeWorld:
             rows.update(self.tweak.get("int1_rows", {}))
             live = True if self.lean else None
             write_json(opt("--out-dir") / "run-status.json", {
-                "evidence_mode": mode, "bundle_sha256": "6" * 64, "report_sha256": "7" * 64, "bundle_matches_committed": live,
+                "evidence_mode": mode, "bundle_sha256": "6" * 64, "report_sha256": catalog.INT1_PINNED["report_sha256"], "bundle_matches_committed": live,
                 "replay_matches_committed": live, "report_matches_committed": True, "calibration_checks_met": True,
                 "candidates_scored": 100, "findings": {"pair_49_closes": False},
                 "fixed_source_recheck": scope("public_sample_receipt"),
@@ -305,7 +305,7 @@ class FakeWorld:
                 "unmet_items": ["pair_49_does_not_close"] + ([] if self.tweak.get("receipt_fully_executed")
                                                              else ["fixed_source_recheck_not_fully_executed"])})
             write_json(opt("--out-dir") / "int1-report.json", {
-                "scores_sha256": "8" * 64, "inputs": {"semantic_record": {"record_sha256": RECEIPTS["semantic_record_sha256"]}},
+                "scores_sha256": catalog.INT1_PINNED["scores_sha256"], "inputs": {"semantic_record": {"record_sha256": RECEIPTS["semantic_record_sha256"]}},
                 "calibration": {"rows": [{"candidate_id": cid, "group": g, "matches_expectation": True,
                                           "actual": {"final_class": c, "reason_codes": [r], "missing_items": []}}
                                          for cid, (g, c, r) in rows.items()]}})
@@ -1195,6 +1195,7 @@ class StatusSemanticsTests(Base):
             {"check": "upstream_recheck_from_source", "status": "not_available", "reason": "PR #58 未合入 dev"}])
         self.assertEqual((got["unreadable"], got["duplicated"]), ([], []))
         self.assertEqual({e["field"]: (e["expected"], e["actual"]) for e in step["expectations"]}, {
+            "receipt_sha256": (catalog.INT1_PINNED["receipt_sha256"],) * 2,
             "receipt_status": ("required_checks_passed", "required_checks_passed"), "required_checks_not_passed": ([], []),
             "receipt_items_failed": ([], []), "receipt_items_unknown_status": ([], []), "receipt_items_unreadable": ([], []),
             "receipt_items_duplicated": ([], []), "kernel_card_source": ("live_kernel", "live_kernel"),
@@ -2242,6 +2243,12 @@ class FailureDirectionTests(Base):
          "failed", "expectation_mismatch:result_sha256"),
         ("tests.gated", "gated-tests.json", exits(1), "failed", "nonzero_exit:1"),
         ("tests.matrix", "matrix-tests.json", exits(1), "failed", "nonzero_exit:1"),
+        ("int1.run", INT1_CLI + " run", edits_file("--out-dir", "run-status.json", put("report_sha256", NINES)),
+         "failed", "expectation_mismatch:report_sha256"),
+        ("int1.run", INT1_CLI + " run", edits_file("--out-dir", "int1-report.json", put("scores_sha256", NINES)),
+         "failed", "expectation_mismatch:scores_sha256"),
+        ("int1.recheck", INT1_CLI + " recheck", edits_stdout(put("receipt.receipt_sha256", NINES)),
+         "failed", "expectation_mismatch:receipt_sha256"),
         ("int1.run", INT1_CLI + " run", exits(1), "failed", "nonzero_exit:1"),
         ("int1.run", INT1_CLI + " run", exits(2), "failed", "nonzero_exit:2"),
         ("int1.run", INT1_CLI + " run", edits_file("--out-dir", "run-status.json", put("bundle_matches_committed", False)),
@@ -2395,7 +2402,7 @@ class FailureDirectionTests(Base):
         ("2_semantic_record", INT1_CLI + " run", lambda v: edits_file("--out-dir", "int1-report.json", put("inputs.semantic_record.record_sha256", v)), None),
         ("3_candidate", INT1_CLI + " score", lambda v: edits_stdout(put("receipts.candidate_sha256", v)), None),
         ("3_candidate", INT1_CLI + " run", lambda v: edits_file("--out-dir", "int1-scores.json", put("scores.hb-full.receipts.candidate_sha256", v)), None),
-        ("4_fixed_source_recheck", INT1_CLI + " recheck", lambda v: edits_stdout(put("receipt.receipt_sha256", v)), None),
+        ("4_fixed_source_recheck", INT1_CLI + " recheck", lambda v: edits_stdout(put("receipt.receipt_sha256", v)), "int1.recheck"),
         ("4_fixed_source_recheck", INT1_CLI + " score", lambda v: edits_stdout(put("receipts.source_recheck_sha256", v)), None),
         ("5_kernel_evidence", INT1_CLI + " export-inputs", lambda v: edits_file("--out-dir", "inputs-manifest.json", put("bundle_sha256", v)), "int1.export_inputs"),
         ("5_kernel_evidence", INT1_CLI + " run", lambda v: edits_file("--out-dir", "run-status.json", put("bundle_sha256", v)), None),
@@ -2413,7 +2420,11 @@ class FailureDirectionTests(Base):
                     rep = self.world(f"h{number}", tweak={"after": {marker: make(value)}}).report("r")
                     chain = self.step(rep, "chain.candidate")
                     if chain["status"] == "not_available":  # 上游步骤先拦下了缺失的摘要
-                        self.assertEqual(label != "other" and chain["reason_code"], f"dependency_not_passed:{upstream_when_missing}")
+                        if upstream_when_missing == "int1.recheck":
+                            self.assert_step(rep, "int1.recheck", "failed", "expectation_mismatch:receipt_sha256")
+                        else:
+                            self.assertNotEqual(label, "other")
+                        self.assertEqual(chain["reason_code"], f"dependency_not_passed:{upstream_when_missing}")
                         self.assert_step(rep, upstream_when_missing, "failed", self.step(rep, upstream_when_missing)["reason_code"])
                     else:
                         self.assertEqual((chain["status"], chain["reason_code"]), ("failed", f"chain_broken:{hop}"))
@@ -2484,9 +2495,11 @@ class FailureDirectionTests(Base):
 
         rep = self.world(tweak={"after": {INT1_CLI: hook}}).report("r")
         self.assert_step(rep, "int1.export_inputs", "failed", "digest_missing:bundle_sha256")
+        self.assert_step(rep, "int1.run", "failed", "expectation_mismatch:report_sha256")
+        self.assert_step(rep, "int1.recheck", "failed", "expectation_mismatch:receipt_sha256")
         self.assert_step(rep, "int1.score_replay", "not_available", "dependency_not_passed:int1.export_inputs")
-        self.assert_step(rep, "chain.candidate", "not_available", "dependency_not_passed:int1.export_inputs")
-        self.assertEqual(rep["deterministic"]["totals"]["steps"]["failed"], 1)
+        self.assert_step(rep, "chain.candidate", "not_available", "dependency_not_passed:int1.run")
+        self.assertEqual(rep["deterministic"]["totals"]["steps"]["failed"], 3)
         # 直接喂给装配函数：六跳里除第 1 跳（图谱摘要仍在）外全部不相接
         ctx = self.world("direct").context(self.tmp / "direct-out")
         ctx.done = {s["id"]: copy.deepcopy(s) for s in self.world("full").report("r")["deterministic"]["steps"]}
@@ -4663,15 +4676,12 @@ class RealStepTests(Base):
         self.assertEqual((chain["candidate_id"], len(chain["hops"]), all(h["ok"] for h in chain["hops"])), ("hb-full", 6, True))
         recheck = self.step(rep, "int1.recheck")["outputs"]
         receipt, coverage = recheck["receipt_checks"], recheck["receipt_coverage"]
-        self.assertGreater(receipt["listed"], 0)  # 真实回执有逐项检查；没执行的子项各带状态
-        self.assertEqual(receipt["passed"], receipt["listed"])
-        self.assertTrue(all(x["check"] and x["status"] != "passed" for x in receipt["not_passed"]))
-        # 回执的状态与它自己列的执行范围对得上：列了未执行项就不是 passed；必过项都在已执行项里
-        self.assertIn(recheck["receipt_status"], catalog.INT1_RECEIPT_STATUS.values())
-        self.assertEqual(recheck["receipt_status"] == "passed", coverage["unexecuted_checks"] == [])
-        self.assertLessEqual(set(catalog.INT1_REQUIRED_CHECKS), set(coverage["executed_checks"]))
-        self.assertTrue(all(u["id"] and u["status"] in catalog.INT1_UNEXECUTED_STATUSES for u in coverage["unexecuted_checks"]))
-        self.assertEqual(sorted(u["id"] for u in coverage["unexecuted_checks"]), sorted(x["check"] for x in receipt["not_passed"]))
+        self.assertEqual(receipt["passed"], len(catalog.INT1_REQUIRED_CHECKS))
+        self.assertEqual(receipt["not_passed"], [])
+        self.assertEqual(recheck["receipt_status"], "passed")
+        self.assertEqual(coverage["unexecuted_checks"], [])
+        self.assertEqual(coverage["executed_checks"], list(catalog.INT1_REQUIRED_CHECKS + catalog.INT1_ADDITIONAL_CHECKS))
+        self.assertEqual(recheck["receipt_sha256"], catalog.INT1_PINNED["receipt_sha256"])
         self.assertEqual(recheck["fixed_source_recheck"]["receipt_status"], recheck["receipt_status"])
         self.assertEqual(chain["hops"][3]["digests"]["receipt_status"], recheck["receipt_status"])
         # INT-1 自报的未过项有几条就转录几条，一条不少（条数不在这里写死）
@@ -4680,8 +4690,7 @@ class RealStepTests(Base):
         self.assertTrue(own["unmet_items"])
         self.assertLessEqual({f"int1:unmet:{code}" for code in own["unmet_items"]}, listed)
         self.assertEqual(len(listed), len(own["unmet_items"]) + sum(i["status"] != "met" for i in own["issue_acceptance"]))
-        if coverage["unexecuted_checks"]:
-            self.assertIn("int1:unmet:fixed_source_recheck_not_fully_executed", listed)
+        self.assertNotIn("int1:unmet:depends_on_unmerged_pr58", listed)
         rows = {r["row"]: r["outcome"] for r in self.step(rep, "matrix.public_cases")["outputs"]["rows"] if r["row"].startswith("int1:")}
         self.assertEqual(set(rows.values()), {"as_expected"})
         self.assertEqual(len(rows), 7)

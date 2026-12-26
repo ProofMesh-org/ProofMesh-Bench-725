@@ -1,6 +1,6 @@
 # INT-1（#59）多前提 E1 计分：结果摘要
 
-报告摘要 `f5a65b1d8448dec25af0d805b8d7fba9e1eabafaf6eafa6992846ee22ee324ae`，内核证据包 `a6675ceb8d4e31046717d20d7669d2bf638c043e94b57d8bcac9454465b25936`。
+报告摘要 `39ff6488c4307f3111888b45beb37a23c4ec4da1abdc4228497d62430abd7868`，内核证据包 `a6675ceb8d4e31046717d20d7669d2bf638c043e94b57d8bcac9454465b25936`。
 本文件由 `python3 -m research.multi_premise.cli run` 生成，不记录运行方式；现场内核重跑还是读取已提交证据，
 见同目录输出的 `run-status.json` 与命令退出码。
 
@@ -8,15 +8,14 @@
 
 ## 固定源复核的覆盖范围
 
-公开样例的复核回执 `f8b017e1cdac7d59896bc519600e069b23299046d976003037e90746bff82942`，状态 `required_checks_passed`。**这不是整体通过**：必过项全过，但下面列出的项没有执行。
+公开样例的复核回执 `0cbc8e4ac4f8625686b3585d091103f5025db282923013336179bb9c2051cfb9`，状态 `passed`。每一项都执行并通过。
 
-- 已执行：`slot_binding`、`source_file_sha256`、`slot_pin`、`declaration_header_line`、`kernel_declaration`、`kernel_premise_names`、`kernel_text_bridge`
-- 未执行 `atlas_entries_binding`（`not_run`）：no pm-atlas re-index was supplied to this receipt; the command line executes it per run when pm-atlas is available and reports the result in its own output
-- 未执行 `upstream_recheck_from_source`（`not_available`）：PR #58 未合入 dev，pm-atlas 尚无 --semantic-out
+- 已执行：`slot_binding`、`source_file_sha256`、`slot_pin`、`declaration_header_line`、`kernel_declaration`、`kernel_premise_names`、`kernel_text_bridge`、`atlas_entries_binding`、`upstream_recheck_from_source`
+- 未执行：（无）
 
-`atlas_entries_binding` 在报告里记未执行：它要用 pm-atlas 重新索引，结果随运行环境而定，由 `cli run` / `cli recheck` / `cli export-inputs` / `cli atlas-check` 逐次执行。`cli run` 的结果写进 `run-status.json`，`cli export-inputs` 的写进 `inputs-manifest.json`，`cli recheck` / `cli atlas-check` 的只在各自的输出里；重新索引与记录不一致时，该次运行构造的回执全部为 `failed`（含取自内核导出、自身不带图谱摘要的记录的回执），没有候选晋升；有 pm-atlas 但重新索引没有跑成时记未执行并写明原因。
+`atlas_entries_binding` 的结果为 `passed`，`upstream_recheck_from_source` 的结果为 `passed`。语义记录摘要 `27724e4916839547a7f4948e7f6b3a7879e7ecf33dd7abf58b72c71519f662a3`。
 
-全部候选按复核状态计数：`failed` 2，`missing` 6，`not_run` 1，`required_checks_passed` 47，`unbound` 44。通过的 3 条里，3 条建立在有未执行项的回执上，0 条建立在每一项都执行了的回执上。
+全部候选按复核状态计数：`failed` 2，`missing` 6，`not_run` 1，`passed` 47，`unbound` 44。通过的 3 条里，0 条建立在有未执行项的回执上，3 条建立在每一项都执行了的回执上。
 
 ## 一、Heath-Brown 两前提应用的校准
 
@@ -68,7 +67,7 @@
 
 **按构造到不了通过。** 按现有输入，这条配对在本入口里按构造到不了 accepted，所以「不闭合」不是单由数学决定的。候选是带声明的可见声明，不是被隐藏的声明：它的回执是关于它自己那条声明的，绑定不到隐藏声明上，三种读法的复核状态都是 unbound（各自被拦的原因码见 recheck_blocks_promotion）；后两种读法还带变体标签，本来就不能晋升。此外三种读法的轨迹审计状态是 not_supplied，补证取自 #49 语料报告的一行，没有源码摘要固定。
 
-各读法在固定源复核一关被拦的原因码：`pair-as-declared`：`fixed_source_recheck_unbound`；`pair-as-applied-in-trace`：`fixed_source_recheck_unbound`、`candidate_variant_not_fixed_source`、`candidate_premises_differ_from_fixed_source`；`pair-iff-direction`：`fixed_source_recheck_unbound`、`candidate_variant_not_fixed_source`、`candidate_premises_differ_from_fixed_source`。
+各读法在固定源复核一关被拦的原因码：`pair-as-applied-in-trace`：`fixed_source_recheck_unbound`、`candidate_variant_not_fixed_source`、`candidate_premises_differ_from_fixed_source`；`pair-as-declared`：`fixed_source_recheck_unbound`；`pair-iff-direction`：`fixed_source_recheck_unbound`、`candidate_variant_not_fixed_source`、`candidate_premises_differ_from_fixed_source`。
 
 诊断（不计分）：第三种读法若不设 V4 标志、并假定轨迹审计通过（这三种读法没有交轨迹审计），正式判据状态为 `full_reconstruction`。该配对用可见的 iff 定理直接证明了目标，没有用到被隐藏的引理；被隐藏引理本身就是这条 iff 的 mp 方向。
 
@@ -127,26 +126,25 @@
 - `no_real_masked_positive`：没有可重放的真实遮蔽正例，issue 的这一项未满足。预置行 planted-k3 与校准行 hb-full 是同一组评分输入（只换了候选编号、来源标签与生成器标签），补证是保管方一侧未设遮蔽的查询，不是遮蔽下得到的；自主搜索也没有找到。阻塞已记录，没有拿未遮蔽的结果充当遮蔽正例。
 - `no_autonomous_masked_positive`：自主搜索没有遮蔽正例：47 个候选 0 条通过（三张子表都按构造到不了 accepted，这个 0 是清点，不是测量），记为阻塞。
 - `planted_positive_not_pure_real_corpus`：预置行 planted-k3 的目标与 h_trunc 的来源是 #45 的人工用例，只有隐藏引理来自真实语料；#42 的 23 条真实边预置后 0 条到达 accepted，且这 23 行用的是解除遮蔽的诊断行，按构造到不了 accepted。
-- `depends_on_unmerged_pr58`：固定源记录取自未合入的 PR #58 的公开样例；#58 的 recheck_from_source 未接入，须以合入版本重新验收。
-- `fixed_source_recheck_not_fully_executed`：报告里的固定源复核回执状态是 required_checks_passed，不是整体通过：这份回执未执行 atlas_entries_binding（not_run）、upstream_recheck_from_source（not_available）。3 条 accepted 里有 3 条建立在这样的回执上。某次运行是否另外执行了其中一项，见该次运行输出的 fixed_source_recheck。
+- `fixed_source_recheck_not_fully_executed`：公开样例回执状态为 passed。全部候选（含故意不提供内核导出的负对照）的未执行项为 kernel_declaration:not_run × 2、kernel_premise_names:not_run × 2、kernel_text_bridge:not_run × 2。3 条 accepted 里有 0 条使用了有未执行项的回执。
 
 ## 五、校准自检（不是 issue 验收）
 
 下列各项只说明计分路径对校准对照的行为符合预期。全部勾上不表示 issue 的验收全过，未过项见上一节。
 
-- [x] `full_a_plus_b_accepted`
+- [x] `all_calibration_expectations_met`
 - [x] `candidate_without_a_rejected_and_named`
 - [x] `candidate_without_b_rejected_and_named`
-- [x] `source_of_a_removed_rejected_and_named`
-- [x] `source_of_b_removed_rejected_and_named`
-- [x] `inverted_classified_by_certificate`
+- [x] `full_a_plus_b_accepted`
 - [x] `hidden_source_cycle_wrong_slot_not_accepted`
+- [x] `inverted_classified_by_certificate`
 - [x] `missing_recheck_not_promoted`
-- [x] `all_calibration_expectations_met`
 - [x] `pair_49_traced`
 - [x] `planted_copy_of_hidden_statement_reaches_accepted`
 - [x] `planted_never_counts_as_search_success`
 - [x] `recheck_with_unexecuted_checks_never_reported_as_passed`
+- [x] `source_of_a_removed_rejected_and_named`
+- [x] `source_of_b_removed_rejected_and_named`
 
 ## 六、限制
 
@@ -163,5 +161,4 @@
 - 隐藏记录、补证条目、复核回执与对照证书是保管方提供的受信输入，评分入口只核对自摘要与相互绑定，不重做核验。
 - 记录取自内核导出时，复核回执的内核三项与记录同源（same_origin），不构成独立核对；这类回执仍可支持晋升。所以「缺固定源复核不晋升」只对 #58 公开样例的记录有实质含义：取自内核导出的记录，陈述没有被独立复核过，回执却照样可以支持晋升。生成器的自由陈述（唯一接了轨迹审计的自主搜索路径）用的就是这样一份回执。
 - 关系标签 explicit_implication 来自 #58 的静态抽取，尚无独立复核人签字。
-- 固定源记录取自未合入的 PR #58 的公开样例；#58 的 recheck_from_source 未接入。
-- 固定源复核回执的状态 required_checks_passed 只覆盖七条必过项。报告里的回执不执行 atlas_entries_binding（要用 pm-atlas 重新索引，结果随运行环境而定，由命令行逐次执行，结果只在该次运行的输出里），upstream_recheck_from_source 在 dev 上不可用；accepted 都建立在这样的回执上。
+- 固定源语义复核只适用于带图谱绑定的 #58 样例。直接取自内核导出的记录不做旁路比对。

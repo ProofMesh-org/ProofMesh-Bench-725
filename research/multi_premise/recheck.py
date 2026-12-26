@@ -1,6 +1,6 @@
 """第 2 跳：固定源复核。没有 **必过项全过** 的复核回执，候选不得晋升为通过。
 
-在 `dev` 上可做的部分（#58 的 `recheck_from_source` 尚未合入，为它留了具名空位）：
+基础检查：
 
 1. `slot_binding`：记录的槽位、模块、路径与槽位文件一致；
 2. `source_file_sha256`：仓库里这份源码的 SHA-256 等于记录里的 `file_sha256`；
@@ -23,7 +23,7 @@
 回执的整体状态不许说得比实际执行的多。必过项之外还有两个附加项（`ADDITIONAL_CHECKS`）：
 
 - `atlas_entries_binding`：记录声称的图谱摘要与 pm-atlas 重新索引是否一致。调用方给了重新索引的摘要才算执行；
-- `upstream_recheck_from_source`：留给 #58 的 `recheck_from_source`，在 `dev` 上执行不了，恒为 `not_available`。
+- `upstream_recheck_from_source`：核对 #58 重新抽取的语义摘要与当前记录；不带图谱绑定的内核导出不适用。
 
 状态取值（`execution_summary`，生成与校验共用同一个函数）：
 
@@ -42,8 +42,7 @@
 - 记录不带图谱摘要时只有两种写法：`not_applicable`；或者槽位级的 `failed`——调用方本次重新索引这个槽位得到的摘要，
   与同槽位带图谱摘要的记录（公开样例）声称的不同，`detail` 写着这两个摘要且两者不同。`passed` / `not_run` 都不接受。
   槽位级这一种只会把回执变成 `failed`，放宽不了任何结论；
-- `upstream_recheck_from_source` 在本版本里只接受 `not_available`（两个摘要为空）：本版本没有任何代码能执行它，
-  声称它执行过的回执不是本版本产生的，按契约错误拒收。所以**本版本校验得过的回执不会是 `passed`**。
+- 上游复核通过须与固定样例、图谱和 #58 语义摘要同时绑定。未执行或不适用时不填摘要。
 """
 
 from __future__ import annotations
@@ -59,6 +58,7 @@ from .common import (
     RECHECK_SCHEMA, REPO_ROOT, SHA256, SOURCE_RECORD_SCHEMA, ContractError, digest, exact_keys, file_sha256, seal, sealed,
 )
 from .evidence import SLOT
+from .semantic_intake import load_pr58_sample, pinned_semantic_digests
 
 REQUIRED_CHECKS = (
     "slot_binding", "source_file_sha256", "slot_pin", "declaration_header_line",
@@ -73,11 +73,8 @@ RECEIPT_STATUSES = (STATUS_ALL_PASSED, STATUS_REQUIRED_PASSED, "failed", "not_ru
 PROMOTABLE_STATUSES = (STATUS_ALL_PASSED, STATUS_REQUIRED_PASSED)
 _ADDITIONAL_STATUSES = {
     "atlas_entries_binding": ("passed", "failed", "not_run", "not_applicable"),
-    "upstream_recheck_from_source": ("passed", "failed", "not_run", "not_available"),
+    "upstream_recheck_from_source": ("passed", "failed", "not_run", "not_applicable"),
 }
-_UNEXECUTED = ("not_run", "not_available")
-# 本版本执行不了 `upstream_recheck_from_source`，校验时只接受这个状态。#58 合入并接上之后再放开（见文档「#58 合入后的重新验收」）。
-UPSTREAM_STATUS_IN_THIS_VERSION = "not_available"
 _ATLAS_EXECUTED_DETAIL = re.compile(r"re-index ([0-9a-f]{64}), record ([0-9a-f]{64})")
 # 记录自身不带图谱摘要、但本次重新索引与同槽位参照摘要不一致时的写法。只可能是 failed。
 _ATLAS_SLOT_LEVEL_DETAIL = re.compile(
@@ -106,12 +103,12 @@ def bridge_kernel(text: str, declaration: str) -> str:
 def execution_summary(checks: list[dict[str, Any]], atlas: dict[str, Any], upstream: dict[str, Any]) -> dict[str, Any]:
     """由逐项结果推出回执顶层的四个字段：状态、已执行项、未执行项、不适用项。
 
-    只要有一项没执行（`not_run` / `not_available`），状态就不会是 `passed`。
+    只要有一项没执行（`not_run`），状态就不会是 `passed`。
     """
     items = [(c["id"], c["status"], c["detail"]) for c in checks]
     items.append((ADDITIONAL_CHECKS[0], atlas["status"], atlas["detail"]))
     items.append((ADDITIONAL_CHECKS[1], upstream["status"], upstream["reason"]))
-    unexecuted = [{"id": i, "status": s, "reason": r} for i, s, r in items if s in _UNEXECUTED]
+    unexecuted = [{"id": i, "status": s, "reason": r} for i, s, r in items if s == "not_run"]
     blocking = {u["id"] for u in unexecuted} & set(REQUIRED_CHECKS)
     if any(s == "failed" for _i, s, _r in items):
         status = "failed"
@@ -137,10 +134,28 @@ def repo_path_of(record: dict[str, Any]) -> str:
     return f"{_KIT_ROOT}/{record['slot_id']}/{source['rel_path']}"
 
 
+def _upstream_result(record_sha256: str, expected_atlas: str | None, atlas_status: str,
+                     fresh: dict[str, str] | None) -> dict[str, Any]:
+    """只对实际来自 #58 的那条记录确认旁路比对。负对照即使沿用图谱摘要也不能借用正例的结果。"""
+    empty = {"atlas_entries_sha256": None, "records_sha256": None}
+    if expected_atlas is None:
+        return {"status": "not_applicable", "reason": "kernel export has no semantic index binding", **empty}
+    if fresh is None:
+        return {"status": "not_run", "reason": "no fixed-source semantic re-extraction supplied", **empty}
+    exact_keys(fresh, "semantic re-extraction", set(empty))
+    if any(not isinstance(v, str) or not SHA256.fullmatch(v) for v in fresh.values()):
+        raise ContractError("semantic re-extraction requires two lowercase SHA-256 digests")
+    ok = (atlas_status == "passed" and fresh["atlas_entries_sha256"] == expected_atlas
+          and fresh == pinned_semantic_digests() and record_sha256 == load_pr58_sample()["record_sha256"])
+    return {"status": "passed" if ok else "failed",
+            "reason": "fixed-source semantic index matches sample" if ok else "fixed-source semantic binding mismatch",
+            **fresh}
+
+
 def recheck_fixed_source(
     record: dict[str, Any], *, kernel_card: dict[str, Any] | None, slot_path: Path = SLOT,
     repo_root: Path = REPO_ROOT, atlas_entries_sha256: str | None = None,
-    slot_atlas_reference_sha256: str | None = None,
+    slot_atlas_reference_sha256: str | None = None, source_recheck: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """对一条固定源记录做复核，返回回执。`kernel_card` 为 None 时内核三项记 `not_run`，整体不算通过。
 
@@ -230,14 +245,11 @@ def recheck_fixed_source(
             atlas = {"status": "failed", "detail": f"slot re-index {atlas_entries_sha256}, slot reference "
                                                    f"{slot_atlas_reference_sha256}; the record itself carries no atlas digest"}
     elif atlas_entries_sha256 is None:
-        atlas = {"status": "not_run", "detail": "no pm-atlas re-index was supplied to this receipt; the command line executes "
-                                               "it per run when pm-atlas is available and reports the result in its own output"}
+        atlas = {"status": "not_run", "detail": "no pm-atlas re-index supplied"}
     else:
         atlas = {"status": "passed" if atlas_entries_sha256 == expected_atlas else "failed",
                  "detail": f"re-index {atlas_entries_sha256}, record {expected_atlas}"}
-    # 留给 #58 合入后的 `semantic_adapter.recheck_from_source`：届时填入两个摘要并纳入必过项。
-    upstream = {"status": UPSTREAM_STATUS_IN_THIS_VERSION, "reason": "PR #58 未合入 dev，pm-atlas 尚无 --semantic-out",
-                "atlas_entries_sha256": None, "records_sha256": None}
+    upstream = _upstream_result(record["record_sha256"], expected_atlas, atlas["status"], source_recheck)
     summary = execution_summary(checks, atlas, upstream)
 
     body = {
@@ -333,9 +345,11 @@ def validate_receipt(receipt: Any) -> dict[str, Any]:
         if shown is None or shown.group(2) != expected_atlas or (atlas["status"] == "passed") != (shown.group(1) == shown.group(2)):
             raise ContractError("source recheck receipt.atlas_entries_binding: an executed item must state the re-indexed digest "
                                 "and the record's digest, and its status must follow from comparing them")
-    if upstream["status"] != UPSTREAM_STATUS_IN_THIS_VERSION or (upstream["atlas_entries_sha256"], upstream["records_sha256"]) != (None, None):
-        raise ContractError("source recheck receipt.upstream_recheck_from_source: this version cannot execute it, so the only "
-                            f"status it accepts is {UPSTREAM_STATUS_IN_THIS_VERSION!r} with no digests")
+    fresh = {k: upstream[k] for k in ("atlas_entries_sha256", "records_sha256")}
+    expected = _upstream_result(receipt["record_sha256"], expected_atlas, atlas["status"],
+                                fresh if any(v is not None for v in fresh.values()) else None)
+    if upstream != expected:
+        raise ContractError("source recheck receipt.upstream_recheck_from_source: inconsistent status or semantic binding")
     # 状态与三张清单必须能由逐项结果重新推出：只改状态字段、或把没执行的项从清单里拿掉，都会被发现。
     # 连同逐项结果一起改并重算自摘要则发现不了，回执是保管方提供的受信输入，自摘要只防无意的改动
     # （见 docs/INT1_MULTI_PREMISE_E1.md「信任边界」）。
