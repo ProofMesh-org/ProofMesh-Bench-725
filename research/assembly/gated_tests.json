@@ -91,6 +91,9 @@
   {"group": "wider_pm_atlas", "gate": "module:research.amplifier+PM_ATLAS_BIN", "id": "test_feedback_run_amplifier.TestAmplifierAdapter.test_real_atlas_demo_closure_dispatch_and_controls"},
   {"group": "wider_other", "gate": "module:research.amplifier", "id": "test_feedback_run_amplifier.TestAmplifierAdapter.test_route_ir_requires_proposal_ir"},
   {"group": "wider_other", "gate": "module:research.amplifier", "id": "test_feedback_run_amplifier.TestAmplifierAdapter.test_v5_blocks_non_adjacent_and_dependency_across_slots"},
+  {"group": "wider_pm_atlas", "gate": "PM_ATLAS_BIN", "id": "test_c_arm_driver_and_bridge_lint.CArmDriverTests.test_real_pm_atlas_end_to_end"},
+  {"group": "wider_lean", "gate": "lean", "id": "test_free_statement_kernel.FreeStatementLeanKernelTests"},
+  {"group": "wider_pm_atlas", "gate": "PM_ATLAS_BIN+lean", "id": "test_multi_premise_discovery.MultiPremiseRealCorpusTests.test_real_corpus_masked_autonomous_positive_with_lean_kernel"},
   {"group": "int_modules", "gate": "PM_ATLAS_BIN+lean+modules", "id": "test_int4_assembly.RealStepTests"}
  ]
 }
