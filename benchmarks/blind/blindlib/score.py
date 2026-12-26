@@ -269,7 +269,11 @@ def _summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
         "unmeasurable_rate_all": _rate(counts["unmeasurable"], len(results)),
         "usage_measured_items": sum(1 for r in results if r["usage_measured"]),
         "tokens_used_actual": sum(r["tokens_used"] for r in results if r["usage_measured"]),
-        "tokens_estimated_separate": sum(r["tokens_estimated"] for r in results if isinstance(r["tokens_estimated"], int)),
+        "tokens_estimated_separate": sum(
+            r["tokens_estimated"]
+            for r in results
+            if isinstance(r["tokens_estimated"], int) and not isinstance(r["tokens_estimated"], bool)
+        ),
         "note": (
             "correct_rate_measurable 的分母是可测题数（排除 unmeasurable）；refused 与 tampered 留在分母内。"
             "不汇总单一总分；tokens_used_actual 只汇总实测值，估算值单列。"

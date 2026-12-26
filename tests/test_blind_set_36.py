@@ -628,6 +628,45 @@ class TestCli(unittest.TestCase):
             self.assertIn("Git working tree", proc.stderr)
             self.assertFalse((REPO_ROOT / "benchmarks" / "blind" / "_tmp_seal").exists())
 
+    def test_cli_seal_refuses_calibration_inside_git_tree_and_issue81_guards(self):
+        # 1) #81: calibration 分割也必须禁止写入 Git 工作树
+        cal_master = _formal_master()
+        cal_master["split"] = "calibration"
+        cal_master["profile"] = "calibration"
+        for it in cal_master["items"]:
+            it["split"] = "calibration"
+        with tempfile.TemporaryDirectory() as tmp:
+            master = Path(tmp) / "cal_master.json"
+            master.write_text(json.dumps(cal_master, ensure_ascii=False), encoding="utf-8")
+            proc = self._run("seal", "--master", str(master), "--out-dir", str(REPO_ROOT / "benchmarks" / "blind" / "_tmp_seal_cal"))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Git working tree", proc.stderr)
+            self.assertFalse((REPO_ROOT / "benchmarks" / "blind" / "_tmp_seal_cal").exists())
+
+        # 2) #81: QUESTION_IDS 必须是 tuple 而非 str（防止子串误放行）
+        from benchmarks.blind.blindlib import score as blind_score
+        from benchmarks.blind.blindlib import validate as blind_validate
+
+        self.assertIsInstance(blind_validate.QUESTION_IDS, tuple)
+        bad_item = copy.deepcopy(cal_master["items"][0])
+        bad_item["task"]["question_id"] = "bridge"
+        self.assertTrue(any("question_id" in e for e in blind_validate.validate_item_semantics(bad_item)))
+
+        # 3) #81: tokens_estimated=True (bool) 不得被当成整数 1 计入 tokens_estimated_separate
+        summary = blind_score._summarize([
+            {
+                "item_id": "x1", "family": "hidden_step", "verdict": "correct",
+                "usage_measured": True, "tokens_used": 10, "tokens_estimated": True,
+                "unmeasurable_reason": None,
+            },
+            {
+                "item_id": "x2", "family": "hidden_step", "verdict": "correct",
+                "usage_measured": True, "tokens_used": 5, "tokens_estimated": 7,
+                "unmeasurable_reason": None,
+            },
+        ])
+        self.assertEqual(summary["tokens_estimated_separate"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()

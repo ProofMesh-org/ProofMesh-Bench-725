@@ -38,7 +38,7 @@ def _cmd_validate_master(args: argparse.Namespace) -> int:
 def _cmd_seal(args: argparse.Namespace) -> int:
     master = load_json(args.master)
     out = Path(args.out_dir)
-    if master.get("split") == "formal":
+    if master.get("split") != "synthetic":
         assert_not_in_git(out)
     bundle, commitment = build_bundle(
         master, now=args.now, order_seed=args.order_seed, deterministic_salts=args.deterministic_salts

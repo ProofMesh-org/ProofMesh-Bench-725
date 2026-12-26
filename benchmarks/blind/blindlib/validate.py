@@ -194,7 +194,7 @@ FAMILY_SUBTYPES = {
 REASON_CODES = ("missing_premise", "equivalence_bypass", "circular", "cross_version", "invalid_generalization", "other")
 SPLITS = ("synthetic", "calibration", "formal")
 ITEM_STATUSES = ("draft_unreviewed", "reviewed", "unqualified")
-QUESTION_IDS = ("bridge-v1")
+QUESTION_IDS = ("bridge-v1",)
 
 
 def validate_item_semantics(item: dict[str, Any]) -> list[str]:
