@@ -246,17 +246,41 @@ def validate_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def load_strict_json(path: Path) -> tuple[bytes, Any]:
-    raw = path.read_bytes()
-    text = raw.decode("utf-8")
-    data = json.loads(
+def _parse_strict_json(text: str) -> Any:
+    return json.loads(
         text,
         object_pairs_hook=validate_no_duplicate_keys,
         parse_constant=lambda c: (_ for _ in ()).throw(
             ValueError(f"Non-standard JSON constant forbidden: {c}")
         ),
     )
-    return raw, data
+
+
+def load_strict_json(path: Path) -> tuple[bytes, Any]:
+    raw = path.read_bytes()
+    return raw, _parse_strict_json(raw.decode("utf-8"))
+
+
+def inline_candidate_bytes(candidate: dict[str, Any]) -> bytes:
+    """Recover the E6 source verbatim, retaining compact replay for historical jobs."""
+    if "_pm_e6_source" not in candidate:
+        return canonical_json_bytes(candidate)
+    fields = candidate.copy()
+    source = fields.pop("_pm_e6_source")
+    if not isinstance(source, dict) or set(source) != {"utf8", "config_sha256"}:
+        raise ValueError("invalid candidate._pm_e6_source")
+    text = source["utf8"]
+    if not isinstance(text, str):
+        raise ValueError("candidate._pm_e6_source.utf8 must be a string")
+    raw = text.encode("utf-8")
+    if sha256_bytes(raw.replace(b"\r\n", b"\n")) != source["config_sha256"]:
+        raise ValueError("candidate source does not match config_sha256")
+    # Compare as JSON, not Python values (True == 1). Neither the job nor its
+    # config digest should be mutated by stripping the transport metadata.
+    parsed = _parse_strict_json(text)
+    if not isinstance(parsed, dict) or canonical_json_bytes(parsed) != canonical_json_bytes(fields):
+        raise ValueError("candidate source does not match candidate fields")
+    return raw
 
 
 def validate_job(job: Any) -> list[str]:
@@ -327,6 +351,11 @@ def validate_job(job: Any) -> list[str]:
                     errs.append("params.candidate_path must be a safe relative path")
             if has_inline and not isinstance(params["candidate"], dict):
                 errs.append("params.candidate must be an object")
+            elif has_inline and "_pm_e6_source" in params["candidate"]:
+                try:
+                    inline_candidate_bytes(params["candidate"])
+                except (ValueError, RecursionError) as exc:
+                    errs.append(f"invalid params.candidate: {exc}")
             tier = params.get("compute_tier", "lite")
             if tier not in COMPUTE_TIER_MAX_N:
                 errs.append(f"params.compute_tier must be one of {sorted(COMPUTE_TIER_MAX_N)}")
@@ -1178,9 +1207,10 @@ def run_job(
             candidate_rel = params["candidate_path"]
             temp_candidate_file = None
         else:
+            candidate_bytes = inline_candidate_bytes(params["candidate"])
             temp_dir = Path(tempfile.mkdtemp(prefix="pm725-cand-"))
             temp_candidate_file = temp_dir / "candidate.v02.json"
-            temp_candidate_file.write_bytes(canonical_json_bytes(params["candidate"]))
+            temp_candidate_file.write_bytes(candidate_bytes)
             candidate_path = temp_candidate_file
             candidate_rel = "<inline>"
     except ValueError as exc:
