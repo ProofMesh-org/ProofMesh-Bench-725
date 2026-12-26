@@ -32,12 +32,14 @@ from research.three_arm_replay import paired, summarize
 
 from . import int2_binding, int2_standin
 from .arm_io import (
+    STATUS_REASON_KEY,
     check_no_replay,
     cross_arm_overlap,
     leak_counts,
     replay_comparable,
     replayed_pairs,
     shared_artifacts,
+    status_reason_of,
     validate_arm_output,
 )
 from .billing import NOT_MEASURED, arm_billing, has_complete_usage
@@ -62,6 +64,8 @@ PER_ITEM_SCOPE = {
     "aggregates_note": "各组的命中数与类别计数由答案算出；全部命中、零命中或某个计数只有一题对得上时，能由它们定位到题。",
 }
 # 脱敏报告逐题行里允许出现的键：全部取自该组自己的冻结输出（经计费口径算出），与封存的答案无关。
+# `status_reason`（没有作答的行自报的原因）不在其中，只进保管端报告：它同样是该组自报、与答案无关，
+# 但它是由该组控制的自由文本，而公开侧不回显任何由三组控制的文本（`public_issue` 同一条规矩）。
 PUBLIC_ITEM_KEYS = (
     "status",
     "billed_tokens",
@@ -185,8 +189,33 @@ def _add_known(a: Any, b: Any) -> int | None:
     return None if a is None or b is None else a + b
 
 
+# 没给另行留存的冻结摘要时，`int2_snapshot_invalid` 的保管端原文后面补的一句（只在保管端报告里；公开侧只留代码和组）。
+NOT_ANCHORED_HINT = (
+    "the frozen output is exactly what the held receipt binds, so unless that receipt was replaced this is INT-2 or the adapter "
+    "having changed since the freeze, not this arm; no out-of-band freeze digest was supplied, so the tool cannot tell"
+)
+
+
+def _bound_by_receipt(doc: Any, held_entry: dict[str, Any], pack_view: dict[str, Any]) -> bool:
+    """冻结目录里这一组的输出是不是留存回执钉住的那一份，回执里的快照是不是对着同一份题包视图做的。
+
+    两条都成立时，冻结那一步拿到的输入与现在逐字相同：那时组出了快照（回执里有它的摘要），现在的结论就应当一样。
+    """
+    binding = held_entry.get("int2_binding")
+    return (
+        isinstance(binding, dict)
+        and digest_obj(doc) == held_entry.get("arm_output_sha256")
+        and binding.get("pack_sha256") == digest_obj(pack_view)
+    )
+
+
+def _arm_scoped(code: str, arm: str, detail: str) -> str:
+    """`代码: 组: 细节`。细节本来就以组名开头的（`int2_binding.build_snapshot` 的拒收）不再重复一遍组名。"""
+    return f"{code}: {detail}" if detail.startswith(f"{arm}: ") else f"{code}: {arm}: {detail}"
+
+
 def _score_arm(
-    arm: str, custody: dict[str, Any], held: dict[str, Any], frozen_arm: dict[str, Any], global_code: str | None
+    arm: str, custody: dict[str, Any], held: dict[str, Any], frozen_arm: dict[str, Any], global_code: str | None, anchored: bool = False
 ) -> dict[str, Any]:
     pub = custody["publication"]
     run_config = custody["run_config"]
@@ -234,7 +263,14 @@ def _score_arm(
         except Int3Error as exc:
             if exc.code == "int2_interface_drift":
                 raise  # 接口变了不是哪一组的问题：整次评分停下，不把它记成 tampered
-            result["arm_code"] = f"{exc.code}: {arm}: {exc.detail}"
+            result["arm_code"] = _arm_scoped(exc.code, arm, exc.detail)
+            if exc.code == "int2_snapshot_invalid" and _bound_by_receipt(doc, held_entry, pub["int2_pack_view"]):
+                # INT-2 拒收的是由“回执钉住的那份输出”重建的快照。同一份输入在冻结时组出了快照，所以变的不是这一组。
+                # 回执对上了另行留存的摘要时，这一点站得住：整次停下，和接口自检不过时一样，不出把三组记成 tampered 的报告。
+                # 没给摘要时站不住（留存回执可以连输出一起被重做），照旧记到这一组头上，原文里写明工具分辨不了。
+                if anchored:
+                    raise int2_binding.drift_at_score(arm, exc.detail) from exc
+                result["arm_code"] += f"; {NOT_ANCHORED_HINT}"
         except (KeyError, TypeError, AttributeError, IndexError) as exc:
             result["arm_code"] = f"frozen_output_unreadable: {arm}: {exc.__class__.__name__}"
     # 保管端对冻结目录重做隔离检查（别组的缓存命名空间、缓存以外的文件、两组共用的字节）：
@@ -261,6 +297,8 @@ def _score_arm(
         rank: {r["item_id"]: r for r in docs["score_report"]["items"]} for rank, docs in result["ranks"].items()
     }
     bills = {r["anon_id"]: r for r in result["billing"]["rows"]} if result["billing"] else {}
+    # 各行自报的原因：与 `status` 同一个来历（冻结目录里现存、过了格式校验的输出）；输出被拒收时没有。
+    reasons = {it["anon_id"]: status_reason_of(it) for it in doc["items"]} if result["billing"] else {}
     submitted = {}
     if result["arm_code"] is None:
         submitted = {it["anon_id"]: [c["verdict"] for c in it["candidates"]] for it in doc["items"]}
@@ -279,6 +317,8 @@ def _score_arm(
                 "anon_id": anon,
                 # 这一行只进保管端报告；脱敏报告的逐题行由 `public_item_row` 从中取各组自报的那几项。
                 "status": bill["status"] if bill else None,
+                # 没有作答的行自报的原因，原样照抄；没给或输出被拒收时为 null。不参与判分、分母和计费，不进脱敏报告。
+                STATUS_REASON_KEY: reasons.get(anon),
                 "top1": outcome["top1"],
                 "topk": outcome["topk"],
                 "reason": outcome["reason"],
@@ -422,8 +462,15 @@ def _rejection_review(arm: str, custody: dict[str, Any], held: dict[str, Any], f
     return {"review": review, "issues": issues}
 
 
-def derive_scores(custody: dict[str, Any], held: dict[str, Any], frozen: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """由保管端材料 + 留存回执 + 冻结输出重建全部评分产物。返回 `{"files": {相对路径: 文档}, "issues": [...]}`。"""
+def derive_scores(
+    custody: dict[str, Any], held: dict[str, Any], frozen: dict[str, dict[str, Any]], *, anchored: bool = False
+) -> dict[str, Any]:
+    """由保管端材料 + 留存回执 + 冻结输出重建全部评分产物。返回 `{"files": {相对路径: 文档}, "issues": [...]}`。
+
+    `anchored` 是调用方核对过的事实：留存回执的摘要等于另行留存的那一个。它不进任何产物，同一批输入给不给它，
+    写出的文件逐字节相同；它只决定一种情形怎么收场：INT-2 拒收由“回执钉住的那份输出”重建的快照时，
+    有锚就整次停下（`int2_interface_drift`），没有锚就照旧记到那一组头上（`_score_arm`）。
+    """
     pub = custody["publication"]
     run_config = custody["run_config"]
     release = pub["release"]
@@ -457,7 +504,7 @@ def derive_scores(custody: dict[str, Any], held: dict[str, Any], frozen: dict[st
         issues.append(global_code)
     issues.extend(int2_file_issues(custody, held, frozen))
 
-    results = {arm: _score_arm(arm, custody, held, frozen[arm], global_code) for arm in ARMS}
+    results = {arm: _score_arm(arm, custody, held, frozen[arm], global_code, anchored) for arm in ARMS}
     files: dict[str, Any] = {}
     for arm in ARMS:
         res = results[arm]
@@ -646,7 +693,7 @@ def int2_file_issues(custody: dict[str, Any], held: dict[str, Any], frozen: dict
             found.append(f"int2_frozen_mismatch: {arm}")
             continue
         try:
-            # 摘要对得上锚之后再做一遍结构校验（#63 的校验函数可导入时也用它）。
+            # 摘要对得上锚之后再做一遍结构校验（INT-2 的 `validate`）。
             int2_binding.validate_snapshot(custody["publication"]["int2_pack_view"], snapshot)
         except Int3Error as exc:
             if exc.code == "int2_interface_drift":

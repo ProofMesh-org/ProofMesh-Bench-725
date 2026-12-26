@@ -1,46 +1,51 @@
-"""INT-2（#60）有序候选冻结的对接：格式、绑定元组和信任锚规则取自 PR #63 @ 353b662。
+"""INT-2（#60）有序候选冻结的对接：格式、绑定元组和信任锚规则取自 `research/ranked_replay/freeze.py`。
 
-PR #63 由另一位贡献者提交，写本模块时未复核、未合入，格式可能再变。本模块从它取三样东西：
+INT-2 由另一位贡献者提交（PR #63），已合入 dev（合并提交 8e16c9b）。本模块从它取三样东西：
 
-1. 冻结格式 `pm725.ranked-replay/frozen/v1`：每组一份快照，键集合、状态词表、题目清单规则、
-   “名次 = `candidates` 数组下标（从 1 起）”都照它的 `freeze.py`；
+1. 冻结格式 `pm725.ranked-replay/frozen/v1`：每组一份快照，由它的 `freeze_ranked` 组装、`validate` 校验；
+   键集合、状态词表、题目清单规则、“名次 = `candidates` 数组下标（从 1 起）”都是它的规则，本包不再另存一份；
 2. 绑定元组 `(frozen_sha256, item_id, seed, "candidates" | "simple", candidate_id)`，
    其中 `frozen_sha256 = digest_obj(快照)`；
 3. 信任锚规则：`frozen_sha256` 由保管端另行留存，核对时只能拿外部给的摘要去比待检文件，
    不能从待检文件里取。快照本身没有自带摘要字段，`resolve` 的 `expected_sha256` 是必填参数。
 
 不从它取的：对 #36 桥接题的判分（仍由 `blindlib.score.score_run` 做）、简单基线（它的基线规则
-只对合成 E1 蕴含图有定义）、U/S 实验（同上）。本模块不导入也不重写 `research/ranked_replay/score.py`。
+只对合成 E1 蕴含图有定义）、U/S 实验（同上）。本模块不导入也不重写 `research/ranked_replay/score.py`；
+从那个包里导入的只有 `freeze` 这一个模块，用到的只有 `SCHEMA`、`validate`、`freeze_ranked` 三个名字。
 
-#63 的候选外形里没有位置的东西，都留在本层自己的文档里，靠摘要绑定，不往快照里加键：
+INT-2 的候选外形里没有位置的东西，都留在本层自己的文档里，靠摘要绑定，不往快照里加键：
 
 - `verdict`、`reason_code`、`explanation`、原样的 `bridge`：在 `arm_output.json` 的候选里。
   `candidate_id` 就是 `digest_obj({"schema", "ordinal", "candidate"})`，所以由元组可以找回并核对原候选。
 - 用量与计费：在 `arm_output.json` 的 `usage` 里，冻结回执逐题记 `usage_sha256`，整份记 `arm_output_sha256`。
-- 行状态 `error`：#63 的词表里没有，快照里写 `unmeasurable`，原状态在 `arm_output.json` 和冻结回执里。
+- 行状态 `error`：INT-2 的词表里没有，快照里写 `unmeasurable`、候选为空；原状态和该组自报的原因（`status_reason`）
+  在 `arm_output.json` 里，冻结回执逐题记 `status` 和 `status_reason_sha256`。
 - 合成/模拟标签：快照没有状态字段，标签写进 `run_id` 和题包视图的 `status`。
 
-#63 合入之前，结构校验用 `ranked_replay_mirror.py`；`research.ranked_replay.freeze` 可导入时两者都跑，
-镜像接受而它拒收就报 `int2_interface_drift`。
+结构校验只有 INT-2 的这一套。它不再发布钉住的格式名、少了三个名字之一、或者对本层固定的一份小样给出
+与钉住的结论不同的结果（`_PROBE_*`）：报 `int2_interface_drift`，整次停下，不把它记到哪一组头上。
+小样的行由本层自己的组行函数（`snapshot_rows`）从一份固定的小输出组出来，再与写死的预期逐字比较，
+所以本层组行的写法变了，同样在这里停下，不会等到冻结或评分时算到哪一组头上。
+小样只覆盖本层会写出的那几种写法，它之外的规则变动这里发现不了；评分时另有一道（`scoring._score_arm`）：
+留存回执对上了另行留存的摘要、冻结目录里的输出就是回执钉住的那一份，而 INT-2 拒收由它重建的快照，
+那说明变的是 INT-2 或本层，同样报 `int2_interface_drift`。
 """
 
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
 from typing import Any
 
-from . import ranked_replay_mirror as mirror
 from .common import Int3Error, digest_obj
 from .runconfig import model_version_digest
 
-INTERFACE = mirror.SCHEMA
+# 钉住的格式名：写成字面值，不从 `research.ranked_replay.freeze` 取，这样它改了名这里才看得出来。
+INTERFACE = "pm725.ranked-replay/frozen/v1"
+# PR #63 合入 dev 的合并提交。合入时 `research/ranked_replay/` 与 PR 头 353b662 逐字节相同。
 INTERFACE_PIN = {
     "issue": 60,
     "pull_request": 63,
-    "commit": mirror.MIRRORED_COMMIT,
-    "state_when_pinned": "open_unreviewed_unmerged",
+    "commit": "8e16c9b26cf35914ff2b3155e83e4154dfff3cca",
+    "state_when_pinned": "merged",
 }
 PACK_VIEW_SCHEMA = "pm-int3/int2-pack-view/v1"
 CANDIDATE_ID_SCHEMA = "pm-int3/int2-candidate-id/v1"
@@ -49,16 +54,19 @@ SLOTS = ("candidates", "simple")
 # 判分不取自 INT-2：逐名次的判定来自 #56 的 score_run。
 JUDGING = "pm_blind_score_run_not_int2"
 SEED_RULE = "run_config_seed_one_trial_per_item"
-# #63 的候选只能写“一条陈述”。写不成陈述的候选仍要占住自己的名次，结论处填下面的保留标记。
+# INT-2 的候选只能写“一条陈述”。写不成陈述的候选仍要占住自己的名次，结论处填下面的保留标记。
 NO_STATEMENT_PREFIX = "pm-int3/no-statement/v1:"
 NOT_DERIVABLE_MARK = NO_STATEMENT_PREFIX + "not_derivable"
 UNREPRESENTABLE_MARK = NO_STATEMENT_PREFIX + "unrepresentable"
-# 本层行状态 → #63 行状态。answered 另看有没有候选（没有则 empty）。
+# 本层行状态 → INT-2 行状态。answered 另看有没有候选（没有则 empty）。
 _STATUS_MAP = {"refused": "refused", "timeout": "timeout", "error": "unmeasurable"}
 
-MIRROR_LABEL = "local_mirror_of_pr63_at_353b662"
-REAL_LABEL = "research.ranked_replay.freeze+local_mirror"
-_REAL_PACKAGE = "research.ranked_replay"
+# 结构校验的标签：只有 INT-2 的 `freeze` 这一套。只许打印，或写进环境记录（`envrecord.py`，不进任何摘要）。
+VALIDATOR_LABEL = "research.ranked_replay.freeze"
+_FREEZE_NAMES = ("validate", "freeze_ranked")
+# `validate` / `freeze_ranked` 对不合规的输入可能抛出的异常：它自己的拒收是 `ValueError`；
+# 形状不对到它的代码走不下去时是另外三种（例如快照不是对象）。四种都算它拒收。
+_REJECTIONS = (ValueError, KeyError, TypeError, AttributeError)
 # 判定候选与留存绑定的关系（保管端报告里每条判定都带其中一个）。
 CANDIDATE_ANCHORED = "anchored"
 CANDIDATE_ABSENT = "no_candidate_at_this_rank"
@@ -67,64 +75,140 @@ CANDIDATE_NOT_FROZEN = "not_the_frozen_candidate"
 CANDIDATE_NOT_RELEASED = "item_not_in_release"
 
 
-def real_package_present() -> bool:
-    """`research.ranked_replay` 这个包在不在（#63 合入后才在）。
+# 接口自检用的固定小样（不是数据，也不进任何产物）。一份小的组输出，本层会写出的每一种写法各出现一次：
+# 有陈述的候选、两种保留标记（前提为空）、空答、拒答、超时、报错行写成的 `unmeasurable`、每行 `simple = null`。
+_PROBE_SEED = 0
+_PROBE_CANDIDATES = [
+    {"verdict": "derivable", "bridge": {"premises": ["P"], "conclusion": "Q"}, "reason_code": None, "explanation": ""},
+    {"verdict": "not_derivable", "bridge": None, "reason_code": "probe", "explanation": ""},
+    {"verdict": "derivable", "bridge": {"premises": [], "conclusion": " "}, "reason_code": None, "explanation": ""},
+]
+_PROBE_OUTPUT = {
+    "arm": "A",
+    "seed": _PROBE_SEED,
+    "items": [
+        {"anon_id": "probe-1", "status": "answered", "candidates": _PROBE_CANDIDATES},
+        {"anon_id": "probe-2", "status": "answered", "candidates": []},
+        {"anon_id": "probe-3", "status": "refused", "candidates": []},
+        {"anon_id": "probe-4", "status": "timeout", "candidates": []},
+        {"anon_id": "probe-5", "status": "error", "candidates": []},
+    ],
+}
+_PROBE_PACK = {"schema": "pm-int3/int2-interface-probe/v1", "items": [{"item_id": f"probe-{n}", "seed": _PROBE_SEED} for n in range(1, 6)]}
+_PROBE_PARAMS = {"k": 2, "run_id": "int3/interface-probe", "model_id": "probe", "version_sha256": "0" * 64}
+# 上面那份小输出应当组出的行：逐字写死，不经 `snapshot_rows`。每条候选的 (前提, 结论)，以及每行的状态。
+_PROBE_STATEMENTS = ((["P"], "Q"), ([], NOT_DERIVABLE_MARK), ([], UNREPRESENTABLE_MARK))
+_PROBE_ROW_STATUSES = ("answered", "empty", "refused", "timeout", "unmeasurable")
 
-    只留下 `__pycache__` 的空目录不算在：检出过 PR #63、跑过它的测试、再切回本分支，就会留下这样一个目录，
-    `git status` 看不出来，Python 却会把它当成没有 `__init__.py` 的命名空间包。判据是包目录里直接有没有 `.py` 文件。
+
+def _probe_rows() -> list[dict[str, Any]]:
+    """小样的预期行。候选标识按 `candidate_id_for` 现算（它是内容摘要，写死一串十六进制反而看不出对错）。"""
+    candidates = [
+        {
+            "candidate_id": candidate_id_for(n, candidate),
+            "premises": premises,
+            "conclusion": conclusion,
+            "path_node_ids": [],
+            "v4_trivial_bridge": False,
+            "cross_slot_unaligned": False,
+        }
+        for n, (candidate, (premises, conclusion)) in enumerate(zip(_PROBE_CANDIDATES, _PROBE_STATEMENTS), start=1)
+    ]
+    return [
+        {"item_id": f"probe-{n}", "seed": _PROBE_SEED, "status": status, "candidates": candidates if n == 1 else [], "simple": None}
+        for n, status in enumerate(_PROBE_ROW_STATUSES, start=1)
+    ]
+
+
+def _probe(real: Any) -> str | None:
+    """拿固定小样问一次：本层组出的行还是不是钉住的那几行，`freeze_ranked` 给出的还是不是钉住的那个快照外形，
+    `validate` 还拒不拒收对不上题包的快照。
+
+    返回 `None` 表示与钉住的一致；否则返回一句说明。
     """
-    if _REAL_PACKAGE in sys.modules:
-        return True
+    rows = _probe_rows()
     try:
-        spec = importlib.util.find_spec(_REAL_PACKAGE)
-    except (ImportError, ValueError):
-        return False
-    if spec is None:
-        return False
-    for location in spec.submodule_search_locations or ():
-        try:
-            if any(path.is_file() for path in Path(location).glob("*.py")):
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def real_freeze_module() -> Any | None:
-    """`research.ranked_replay.freeze`（#63 合入后才有）；包不在时返回 `None`。
-
-    包在、但 `freeze` 模块导入不了（改名了、删了、它自己的导入失败），或它已不发布钉住的格式名：
-    都是接口变了，报 `int2_interface_drift`，不退回去只用镜像。
-    """
-    if not real_package_present():
+        built = snapshot_rows(_PROBE_OUTPUT)
+    except Exception as exc:  # noqa: BLE001  自检里抛什么都算“结论变了”
+        return f"this adapter cannot build the pinned probe rows ({exc.__class__.__name__})"
+    if built != rows:
+        return "this adapter no longer builds the pinned probe rows"
+    expected = {"schema": INTERFACE, "pack_sha256": digest_obj(_PROBE_PACK), **_PROBE_PARAMS, "rows": rows}
+    try:
+        snapshot = real.freeze_ranked(_PROBE_PACK, built, **_PROBE_PARAMS)
+        real.validate(_PROBE_PACK, expected)
+    except Exception as exc:  # noqa: BLE001  自检里它抛什么都算“结论变了”，不让别人模块里的异常变成回溯
+        return f"it rejects the pinned probe snapshot ({exc.__class__.__name__})"
+    if snapshot != expected:
+        return "freeze_ranked no longer returns the pinned snapshot shape"
+    try:
+        real.validate(_PROBE_PACK, {**expected, "pack_sha256": "0" * 64})
+    except ValueError:
         return None
+    except Exception as exc:  # noqa: BLE001  同上
+        return f"validate fails on a snapshot made against another pack with {exc.__class__.__name__} instead of rejecting it"
+    return "validate accepts a snapshot that was not made against the pack"
+
+
+def ranked_replay_freeze() -> Any:
+    """`research.ranked_replay.freeze`，并核对它还是钉住的那个接口；不是就报 `int2_interface_drift`。
+
+    三种情况都是接口变了，都不退回别的校验（本包没有第二套）：
+
+    - 模块导入不了（改了名、被删、它自己的导入失败、这个解释器读不了它的语法）；
+    - 它不再发布钉住的格式名 `SCHEMA`，或没有 `validate`、`freeze_ranked`；
+    - 它对固定小样的结论与钉住的不同，或者本层自己由小样组出的行已经不是钉住的那几行（`_probe`）。
+
+    每次调用都重新核对（小样只有 5 行，代价可以不计）：测试会把这个模块换成替身，不能记住上一次的结论。
+    """
+    pin = INTERFACE_PIN["commit"][:7]
     try:
-        from research.ranked_replay import freeze as real  # type: ignore[import-not-found]
-    except ImportError as exc:
+        from research.ranked_replay import freeze as real
+    except Exception as exc:  # noqa: BLE001  导入别人的模块时什么都可能抛（ImportError、SyntaxError……）：一律报成带代码的拒收，不以回溯结束
         raise Int3Error(
             "int2_interface_drift",
-            f"research.ranked_replay is present but its freeze module cannot be imported ({exc.__class__.__name__}); "
-            f"this adapter is pinned to {mirror.MIRRORED_COMMIT[:7]}",
+            f"research.ranked_replay.freeze cannot be imported ({exc.__class__.__name__}); this adapter is pinned to {pin}",
         ) from exc
-    if getattr(real, "SCHEMA", None) != INTERFACE or not all(hasattr(real, n) for n in ("validate", "freeze_ranked")):
+    if getattr(real, "SCHEMA", None) != INTERFACE or not all(callable(getattr(real, name, None)) for name in _FREEZE_NAMES):
         raise Int3Error(
             "int2_interface_drift",
-            f"research.ranked_replay.freeze no longer publishes {INTERFACE}; this adapter is pinned to {mirror.MIRRORED_COMMIT[:7]}",
+            f"research.ranked_replay.freeze no longer publishes {INTERFACE} with validate and freeze_ranked; this adapter is pinned to {pin}",
         )
+    problem = _probe(real)
+    if problem is not None:
+        raise Int3Error("int2_interface_drift", f"research.ranked_replay.freeze: {problem}; this adapter is pinned to {pin}")
     return real
 
 
+def drift_at_score(arm: str, rejection: str) -> Int3Error:
+    """评分或复算时，INT-2 拒收了由“留存回执钉住的那份输出”重建的快照：变的是 INT-2 或本层，不是这一组。
+
+    调用方（`scoring._score_arm`）先确认两件事：留存回执对上了另行留存的摘要；冻结目录里这一组的输出和题包视图
+    就是回执钉住的那一份。同一份输入在冻结时组出了快照（回执里有它的摘要），现在却被拒收，所以不记到这一组头上。
+    工具分辨不了的另一种可能也写在细节里：回执不是本工具的 `freeze` 做的。两种情况下都什么也不评。
+    """
+    return Int3Error(
+        "int2_interface_drift",
+        f"research.ranked_replay.freeze now rejects the snapshot rebuilt from arm {arm}'s frozen output, although that output is "
+        "exactly what the anchored freeze receipt binds: INT-2 or this adapter is not what the freeze ran with "
+        "(or the receipt was not made by this tool's freeze); nothing is scored; "
+        f"this adapter is pinned to {INTERFACE_PIN['commit'][:7]}. It said: {rejection}",
+    )
+
+
 def validator_label() -> str:
-    """当前用的是哪套校验。结果随环境而变：只许打印，或写进环境记录（`envrecord.py`，不进任何摘要）；
-    不许写进任何带摘要的文档，也不许拿它做判定。"""
-    return REAL_LABEL if real_freeze_module() is not None else MIRROR_LABEL
+    """用的是哪套结构校验。只有一套，所以是常量；接口变了时不返回标签，报 `int2_interface_drift`。
+
+    只许打印，或写进环境记录（`envrecord.py`，不进任何摘要）；不许写进任何带摘要的文档，也不许拿它做判定。
+    """
+    ranked_replay_freeze()
+    return VALIDATOR_LABEL
 
 
-# 本进程里两套结构校验各被调用了多少次（调用即计数，接受还是拒收都算）。只供环境记录如实写下
-# “这一阶段实际跑了哪一套、各几次”，不参与任何判定，也不进任何带摘要的文档。
-CHECKER_MIRROR = "local_mirror"
-CHECKER_REAL = "research_ranked_replay_freeze"
-_STRUCTURAL_CHECK_CALLS = {CHECKER_MIRROR: 0, CHECKER_REAL: 0}
+# 本进程里 INT-2 的结构校验被调用了多少次（调用即计数，接受还是拒收都算；接口自检的小样不算）。
+# 只供环境记录如实写下“这一阶段实际调用了几次”，不参与任何判定，也不进任何带摘要的文档。
+CHECKER_KEY = "research_ranked_replay_freeze"
+_STRUCTURAL_CHECK_CALLS = {CHECKER_KEY: 0}
 
 
 def structural_check_calls() -> dict[str, int]:
@@ -132,28 +216,19 @@ def structural_check_calls() -> dict[str, int]:
     return dict(_STRUCTURAL_CHECK_CALLS)
 
 
-def _count(checker: str) -> None:
-    _STRUCTURAL_CHECK_CALLS[checker] += 1
-
-
 def validate_snapshot(pack_view: Any, snapshot: Any) -> None:
-    """结构校验：镜像总要过；`research.ranked_replay.freeze` 可导入时它也要过。"""
-    _count(CHECKER_MIRROR)
-    try:
-        mirror.validate(pack_view, snapshot)
-    except ValueError as exc:
-        raise Int3Error("int2_snapshot_invalid", str(exc)) from exc
-    real = real_freeze_module()
-    if real is None:
-        return
-    _count(CHECKER_REAL)
+    """结构校验：调用 INT-2 的 `validate`。它拒收的快照报 `int2_snapshot_invalid`，原因照抄它的报错。"""
+    real = ranked_replay_freeze()
+    _STRUCTURAL_CHECK_CALLS[CHECKER_KEY] += 1
     try:
         real.validate(pack_view, snapshot)
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise Int3Error(
-            "int2_interface_drift",
-            f"research.ranked_replay.freeze.validate rejects a snapshot the pinned rules accept: {exc.__class__.__name__}: {exc}",
-        ) from exc
+    except _REJECTIONS as exc:
+        raise Int3Error("int2_snapshot_invalid", _rejection_text(exc)) from exc
+
+
+def _rejection_text(exc: Exception) -> str:
+    """INT-2 自己的拒收（`ValueError`）照抄原文；另外三种只有异常类名才说得清是什么。"""
+    return str(exc) if type(exc) is ValueError else f"{exc.__class__.__name__}: {exc}"
 
 
 def build_pack_view(arm_pack: dict[str, Any], run_config: dict[str, Any], release: dict[str, Any]) -> dict[str, Any]:
@@ -250,10 +325,10 @@ def row_status(item: dict[str, Any]) -> str:
     return _STATUS_MAP[item["status"]]
 
 
-def build_snapshot(arm_output: dict[str, Any], *, pack_view: dict[str, Any], run_config: dict[str, Any]) -> dict[str, Any]:
-    """一组的冻结快照，严格符合 `pm725.ranked-replay/frozen/v1`。调用前输出文档必须已通过 `validate_arm_output`。"""
+def snapshot_rows(arm_output: dict[str, Any]) -> list[dict[str, Any]]:
+    """一组输出在 INT-2 快照里的行：本层自己的组行规则（状态映射、候选投影、`simple = null`）。接口自检也走这里。"""
     arm = arm_output["arm"]
-    rows = [
+    return [
         {
             "item_id": item["anon_id"],
             "seed": arm_output["seed"],
@@ -264,27 +339,25 @@ def build_snapshot(arm_output: dict[str, Any], *, pack_view: dict[str, Any], run
         }
         for item in arm_output["items"]
     ]
+
+
+def build_snapshot(arm_output: dict[str, Any], *, pack_view: dict[str, Any], run_config: dict[str, Any]) -> dict[str, Any]:
+    """一组的冻结快照，严格符合 `pm725.ranked-replay/frozen/v1`。调用前输出文档必须已通过 `validate_arm_output`。"""
+    arm = arm_output["arm"]
+    # 接口自检放在最前面：它连本层自己的组行函数一起核对，不过就整次停下；过了之后再碰这一组的输出。
+    real = ranked_replay_freeze()
+    rows = snapshot_rows(arm_output)
     params = {
         "k": arm_output["k"],
         "run_id": run_id_for(arm_output["status"], run_config["study_id"], arm),
         "model_id": arm_output["model_id"],
         "version_sha256": model_version_digest(run_config, arm),
     }
-    real = real_freeze_module()
-    _count(CHECKER_MIRROR)
+    _STRUCTURAL_CHECK_CALLS[CHECKER_KEY] += 1
     try:
-        snapshot = mirror.freeze_ranked(pack_view, rows, **params)
-    except ValueError as exc:
-        raise Int3Error("int2_snapshot_invalid", f"{arm}: {exc}") from exc
-    if real is not None:
-        _count(CHECKER_REAL)
-        try:
-            theirs = real.freeze_ranked(pack_view, rows, **params)
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise Int3Error("int2_interface_drift", f"{arm}: freeze_ranked rejects rows the pinned rules accept: {exc}") from exc
-        if digest_obj(theirs) != digest_obj(snapshot):
-            raise Int3Error("int2_interface_drift", f"{arm}: freeze_ranked no longer returns the pinned snapshot shape")
-    return snapshot
+        return real.freeze_ranked(pack_view, rows, **params)
+    except _REJECTIONS as exc:
+        raise Int3Error("int2_snapshot_invalid", f"{arm}: {_rejection_text(exc)}") from exc
 
 
 def binding(snapshot: dict[str, Any], *, status: str, seed: int) -> dict[str, Any]:
@@ -359,8 +432,8 @@ def judged_ref(
 
     判定是对“冻结目录里现存的输出”做的，元组指的是“留存绑定里冻结时的那条候选”。两者是同一条时才挂：
 
-    - 该题在评分时被判为冻结后改动过（换序、换候选、改状态、改用量）：一律不挂，`CANDIDATE_ITEM_TAMPERED`。
-      用量改动不换候选，但会改变 pm-blind 的判定（缺用量与否），所以同样不挂；
+    - 该题在评分时被判为冻结后改动过（换序、换候选、改状态、改自报的原因、改用量）：一律不挂，`CANDIDATE_ITEM_TAMPERED`。
+      用量改动不换候选，但会改变 pm-blind 的判定（缺用量与否），所以同样不挂；改原因不影响判定，但这一行已不是冻结时的那一行，按同一条规矩办；
     - 冻结时该名次没有候选：`CANDIDATE_ABSENT`；
     - 现存输出在该名次上的候选，按 `candidate_id_for` 重算的标识不等于留存绑定里的：`CANDIDATE_NOT_FROZEN`；
     - 其余：挂元组，`CANDIDATE_ANCHORED`。

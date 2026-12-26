@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import copy
 import io
@@ -28,7 +27,7 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
-from research.assembly import catalog, cli, compare, decide, report, steps, unittest_probe  # noqa: E402
+from research.assembly import catalog, cli, compare, decide, gate_scan, report, steps, unittest_probe  # noqa: E402
 from research.assembly.common import (  # noqa: E402
     DEFAULT_GIT_BASE, FROZEN_CANDIDATES, NESTED_ENV, REDACTED, AssemblyError, Completed, digest, host_needles, load_json,
     needle_pattern, reason_text, scrub, write_json,
@@ -36,9 +35,12 @@ from research.assembly.common import (  # noqa: E402
 
 PKG = REPO_ROOT / "research" / "assembly"
 HEAD = "a" * 40
-K, F, R = "b" * 64, "c" * 64, "d" * 64
+# 假进程的 INT-2 默认打印清单钉住的三个摘要（K、F、报告摘要）；要造“值变了”的情形，用 tweak["int2_digests"] 换掉。
+K, F, R = (catalog.INT2_PINNED[name] for name in ("key_sha256", "frozen_sha256", "report_sha256"))
 INT_TEST_MODULES = {"test_int1_multi_premise": catalog.INT1, "test_ranked_replay": catalog.INT2, "test_int3_blind_three_arm": catalog.INT3}
-INT3_MIRROR_ONLY = "local_mirror_of_pr63_at_353b662"  # INT-2 不在本 SHA 上时 INT-3 报的结构校验标签
+INT3_OTHER_LABEL = "research.ranked_replay.freeze+local_mirror"  # 不是钉住的那个标签（INT-3 删掉本地镜像之前报的就是它）
+INT3_DRIFT = {"error": "int2_interface_drift: research.ranked_replay.freeze cannot be imported (ModuleNotFoundError); this adapter is pinned to 8e16c9b",
+              "error_code": "int2_interface_drift", "ok": False}  # INT-3 调不到 INT-2 的 freeze 时两条命令的输出，退出码 3
 INT3_SKIPPED = [{"check": "public_release_ok", "reason": "custody_only_scope_does_not_read_public_or_arms"},
                 {"check": "arms_layout_ok", "reason": "custody_only_scope_does_not_read_public_or_arms"}]
 INT1_ROWS = {
@@ -94,7 +96,7 @@ class FakeWorld:
     instances = 0
 
     def __init__(self, tmp: Path, *, binaries: bool = True, lean: bool = True, modules: bool = True, dirty: bool = False,
-                 symlinks: bool = True, python: tuple = (3, 13), tweak: dict | None = None) -> None:
+                 symlinks: bool = True, python: tuple = (3, 13), tweak: dict | None = None, tests: dict | None = None) -> None:
         self.tmp, self.lean, self.modules, self.dirty = tmp, lean, modules, dirty  # modules：真假，或在本 SHA 上的模块名集合
         self.symlinks, self.python = symlinks, python
         self.tweak = tweak or {}
@@ -110,6 +112,12 @@ class FakeWorld:
                 path.write_bytes(self.tweak.get("binary_bytes", b"fake-binary:") + file.encode())
                 self.env[name] = str(path)
         self.gates = {t["id"]: t["gate"] for t in load_json(PKG / "gated_tests.json")["tests"]}
+        # 门控清单完整性扫描读的测试目录：一棵合成的树（{文件名: 源码}），默认是空的。假世界不读仓库里别人的测试文件，
+        # 所以这里的结论不随 tests/ 下别的文件变化；真实的树只在总装运行和 `check-catalogue` 里扫描。
+        self.tests_dir = tmp / "tests-tree"
+        self.tests_dir.mkdir()
+        for name, source in (tests or {}).items():
+            (self.tests_dir / name).write_text(source, encoding="utf-8")
 
     def has(self, module: str) -> bool:
         return self.modules if isinstance(self.modules, bool) else module in self.modules
@@ -122,7 +130,7 @@ class FakeWorld:
         return steps.Context(repo_root=REPO_ROOT, out_dir=out_dir, env=env, only=only, runner=self.run, git_base=git_base,
                              module_available=self.has,
                              lean_probe=lambda: (self.lean, "" if self.lean else f"elan not found under {self.tmp}"),
-                             symlink_probe=lambda directory: self.symlinks, python_version=self.python)
+                             symlink_probe=lambda directory: self.symlinks, python_version=self.python, tests_dir=self.tests_dir)
 
     def report(self, name: str, *, role: str = "assembler", only: list[str] | None = None, nested: bool = False,
                git_base: str = DEFAULT_GIT_BASE) -> dict:
@@ -204,6 +212,11 @@ class FakeWorld:
             return 0, "{}", ""
         if "research.assembly.unittest_probe" in a:
             ids = a[a.index("--json-out") + 2:]
+            if self.tweak.get("real_probe"):  # 真的起探针（当前解释器），对着这个假世界的合成测试树跑
+                done = subprocess.run([sys.executable, "-m", "research.assembly.unittest_probe", "--start-dir", str(self.tests_dir),
+                                       "--json-out", str(opt("--json-out")), *ids], cwd=REPO_ROOT, capture_output=True, encoding="utf-8",
+                                      timeout=300)
+                return done.returncode, done.stdout, done.stderr
             write_json(opt("--json-out"), {"tests": [self._probe(i) for i in ids]})
             return 0, "", ""
         if "research.multi_premise.cli" in a:
@@ -234,6 +247,8 @@ class FakeWorld:
             return {"requested": test_id, "id": test_id, **self.tweak["test_outcomes"][test_id]}
         if module in INT_TEST_MODULES and not self.has(INT_TEST_MODULES[module]):
             return {"requested": test_id, "id": test_id, "outcome": "not_found", "message": f"no test module {module}"}
+        if module in catalog.INT2_DEPENDENT_TEST_MODULES and not self.has(catalog.INT2):  # INT-3 的测试文件导入时就要 INT-2
+            return {"requested": test_id, "id": test_id, "outcome": "error", "message": f"ModuleNotFoundError: {catalog.INT2}"}
         if module in catalog.MODERN_PYTHON_TEST_MODULES and self.python < (3, 10):  # INT-2 的实现在 3.9 上一导入就报错
             return {"requested": test_id, "id": test_id, "outcome": "error", "message": "TypeError: zip() takes no keyword arguments"}
         if "lean" in gates and not self.lean:
@@ -317,15 +332,16 @@ class FakeWorld:
 
     def _int2(self, a: list[str], opt) -> tuple[int, str, str]:
         sub = a[a.index("research.ranked_replay") + 1]
+        printed = {"K": K, "F": F, "R": R, **self.tweak.get("int2_digests", {})}  # 这个假世界里 INT-2 给出的三个摘要
         if sub == "prepare":
             write_json(opt("--pack"), {"items": []})
             write_json(opt("--key"), {"answers": []})
-            return 0, K + "\n", ""
+            return 0, printed["K"] + "\n", ""
         if sub == "freeze":
             assert "--key" not in a, "freeze must not read the custodian key"
             write_json(opt("--frozen"), {"rows": []})
-            return 0, F + "\n", ""
-        pinned = a[a.index("--expected-sha256") + 1] == F and a[a.index("--key-sha256") + 1] == K
+            return 0, printed["F"] + "\n", ""
+        pinned = a[a.index("--expected-sha256") + 1] == printed["F"] and a[a.index("--key-sha256") + 1] == printed["K"]
         if not pinned and not self.tweak.get("unpinned_score_accepted"):
             return 1, "", REFUSAL
         if sub == "score":
@@ -333,16 +349,17 @@ class FakeWorld:
             summary = {"denominator": 3, "top_1_hits": 0, "top_k_hits": 1, "simple_hits": 3, "diagnostic_answer_selected_hits": 2,
                        "false_accepts": 0, "top_k_status": {"hit": 1, "zero_hit": 2}}
             return 0, json.dumps({"primary": summary, "repeats": summary}), ""
-        return 0, f"verified {R}\n", ""
+        return 0, f"verified {printed['R']}\n", ""
 
     def _int3(self, a: list[str]) -> tuple[int, str, str]:
-        label = catalog.INT3_VALIDATOR_WITH_INT2 if self.has(catalog.INT2) else INT3_MIRROR_ONLY
+        if not self.has(catalog.INT2):  # INT-3 直接调用 INT-2 的 freeze：INT-2 不在时两条命令都以 3 退出，什么都不写
+            return 3, json.dumps(INT3_DRIFT), ""
+        label = catalog.INT3_VALIDATOR
         if "run" in a:
-            calls = 3 if self.has(catalog.INT2) else 0
             for rel in INT3_ENV_RECORDS:  # INT-3 各阶段写在运行目录里的环境记录：自报，不进任何摘要
                 write_json(Path(a[a.index("--out-dir") + 1]) / rel, {
                     "schema": "pm-int3/environment-record/v1", "stage": Path(rel).stem, "int2_validator": label, "authenticated": False,
-                    "in_any_digest": False, "int2_structural_check_calls": {"local_mirror": 3, "research_ranked_replay_freeze": calls}})
+                    "in_any_digest": False, "int2_structural_check_calls": {"research_ranked_replay_freeze": 3}})
             return 0, json.dumps({"ok": True, "status": "synthetic_offline_only", "verify_ok": True, "matches_committed_sample": True,
                                   "release_sha256": "1" * 64, "arm_input_sha256": "2" * 64, "freeze_receipt_sha256": "3" * 64,
                                   "report_sha256": "4" * 64, "tree_sha256": "5" * 64, "file_count": 91, "integrity_issues": [],
@@ -352,7 +369,7 @@ class FakeWorld:
                                   "int2_frozen_sha256": {"A": "7" * 64, "B": "8" * 64, "C": "9" * 64},
                                   "environment_records": [{"path": rel, "written": True, "reason": None, "in_tree_sha256": False,
                                                            "older_record": "replaced_or_absent"} for rel in INT3_ENV_RECORDS],
-                                  "int2_validator": label, "int2_validator_stdout_only": label}), ""
+                                  "int2_validator": label}), ""
         ok = a[a.index("--expected-freeze-sha256") + 1] == "3" * 64 and a[a.index("--expected-release-sha256") + 1] == "1" * 64
         state = "matched" if ok else "mismatch"
         return (0 if ok else 3), json.dumps({
@@ -362,152 +379,6 @@ class FakeWorld:
             "checks_executed": 11, "checks_skipped": INT3_SKIPPED, "int2_validator": label,
             "environment_record": {"path": "environment/verify_custody_only.json", "written": False, "reason": "no_write_requested",
                                    "in_tree_sha256": False, "older_record": "not_touched"}}), ""
-
-
-_BINARY_ENVS = ("PM_ATLAS_BIN", "PM_MATH_CORE_BIN", "PM_PARITY_LAB_BIN")
-
-
-def _env_name(node: ast.AST) -> str | None:
-    return node.value if isinstance(node, ast.Constant) and node.value in _BINARY_ENVS else None
-
-
-def _removals(func: ast.AST) -> tuple[set[int], dict[str, tuple[str, bool]]]:
-    """一个函数里“只为把二进制环境变量拿掉”的引用。拿掉变量是让用例不随本机装了哪个二进制而变，不是依赖它。
-
-    返回（不算门控迹象的常量节点，{参数名: (环境变量名, 参数取什么真假时照样拿掉)}）：
-    - `os.environ.pop("PM_X_BIN", …)` 与 `k != "PM_X_BIN"` 是拿掉；
-    - 拿掉的那一句直接套在 `if 参数:` 或 `if not 参数:` 里、且参数的默认值正好让它被拿掉时，默认调用不依赖这个二进制；
-      调用方显式传这个参数、传的又不是“照样拿掉”的常量，才算碰到二进制（由 `_switched_on` 在调用处判断）；
-    - 套在别的条件里、套了不止一层条件、或默认值不拿掉的，看不懂，照旧算门控迹象。
-    """
-    candidates: dict[int, str] = {}
-    for sub in ast.walk(func):
-        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "pop" and sub.args and _env_name(sub.args[0]):
-            candidates[id(sub.args[0])] = sub.args[0].value
-        elif isinstance(sub, ast.Compare) and len(sub.ops) == 1 and isinstance(sub.ops[0], ast.NotEq):
-            candidates.update({id(c): c.value for c in (sub.left, *sub.comparators) if _env_name(c)})
-    defaults: dict[str, object] = {}
-    if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        args = func.args
-        positional = args.posonlyargs + args.args
-        pairs = list(zip(positional[len(positional) - len(args.defaults):], args.defaults)) + list(zip(args.kwonlyargs, args.kw_defaults))
-        defaults = {a.arg: d.value for a, d in pairs if isinstance(d, ast.Constant)}
-    guards: dict[int, list[tuple[str, bool] | None]] = {}
-    for sub in ast.walk(func):
-        if not isinstance(sub, ast.If):
-            continue
-        negated = isinstance(sub.test, ast.UnaryOp) and isinstance(sub.test.op, ast.Not)
-        name = sub.test.operand if negated else sub.test
-        known = (name.id, not negated) if isinstance(name, ast.Name) and name.id in defaults else None
-        for branch, guard in ((sub.body, known), (sub.orelse, None)):
-            for stmt in branch:
-                for inner in ast.walk(stmt):
-                    if id(inner) in candidates:
-                        guards.setdefault(id(inner), []).append(guard)
-    ignored, switches = set(), {}
-    for node_id, env in candidates.items():
-        seen = guards.get(node_id, [])
-        if not seen:
-            ignored.add(node_id)
-        elif len(seen) == 1 and seen[0] is not None and bool(defaults[seen[0][0]]) == seen[0][1]:
-            ignored.add(node_id)
-            switches[seen[0][0]] = (env, seen[0][1])
-    return ignored, switches
-
-
-def _docstrings(node: ast.AST) -> set[int]:
-    """函数与类的文档字符串：说明文字里提到环境变量名不是读它。"""
-    out: set[int] = set()
-    for sub in ast.walk(node):
-        body = getattr(sub, "body", None) if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else None
-        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
-            out.add(id(body[0].value))
-    return out
-
-
-def _signs(node: ast.AST, ignored: set[int] = frozenset()) -> set[str]:
-    """一段代码里的门控迹象：skip、symlink，或某个二进制环境变量名。
-
-    不算的两种：文档字符串里的提及；`ignored` 里的常量（只为拿掉变量的引用，见 `_removals`）。
-    """
-    names: set[str] = set()
-    ignored = set(ignored) | _docstrings(node)
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Attribute):
-            names.add(sub.attr)
-        elif isinstance(sub, ast.Name):
-            names.add(sub.id)
-        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str) and id(sub) not in ignored:
-            names.update(env for env in _BINARY_ENVS if env in sub.value)
-    out = names & set(_BINARY_ENVS)
-    if names & {"skipTest", "SkipTest", "skipIf", "skipUnless"}:
-        out.add("skip")
-    if names & {"symlink", "symlink_to"}:
-        out.add("symlink")
-    return out
-
-
-def _called(node: ast.AST) -> set[str]:
-    return {sub.attr if isinstance(sub, ast.Attribute) else sub.id for sub in ast.walk(node) if isinstance(sub, (ast.Attribute, ast.Name))}
-
-
-def _switched_on(node: ast.AST, switches: dict[str, dict[str, tuple[str, bool]]]) -> set[str]:
-    """调用了“默认把二进制变量拿掉”的辅助函数、却显式传参让它不拿掉：这样的调用碰到了本机的二进制。"""
-    out: set[str] = set()
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Call) and isinstance(sub.func, (ast.Attribute, ast.Name)):
-            callee = sub.func.attr if isinstance(sub.func, ast.Attribute) else sub.func.id
-            for keyword in sub.keywords:
-                env, removes_when = switches.get(callee, {}).get(keyword.arg, (None, None))
-                if env and not (isinstance(keyword.value, ast.Constant) and bool(keyword.value.value) == removes_when):
-                    out.add(env)
-    return out
-
-
-def scan_gates(path: Path) -> dict[str, set[str]]:
-    """一个测试文件里带门控迹象的用例：{用例编号: 迹象}。迹象沿辅助函数、类装饰器和 setUp/setUpClass 传到用例上。"""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
-    helpers: dict[str, set[str]] = {}
-    calls: dict[str, set[str]] = {}
-    switches: dict[str, dict[str, tuple[str, bool]]] = {}
-    classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
-    helper_nodes = [node for node in [n for n in tree.body if isinstance(n, functions)] + [m for c in classes for m in c.body if isinstance(m, functions)]
-                    if not node.name.startswith("test")]
-    removed = {id(node): _removals(node) for node in helper_nodes}
-    for node in helper_nodes:
-        switches.setdefault(node.name, {}).update(removed[id(node)][1])
-
-    def own(node: ast.AST, ignored: set[int] = frozenset()) -> set[str]:
-        return _signs(node, ignored) | _switched_on(node, switches)
-
-    for node in helper_nodes:
-        helpers[node.name] = helpers.get(node.name, set()) | own(node, removed[id(node)][0])
-        calls[node.name] = calls.get(node.name, set()) | _called(node)
-    changed = True
-    while changed:
-        changed = False
-        for name in helpers:
-            for callee in calls[name] & set(helpers):
-                if not helpers[callee] <= helpers[name]:
-                    helpers[name] |= helpers[callee]
-                    changed = True
-
-    def with_helpers(node: ast.AST) -> set[str]:
-        return own(node, _removals(node)[0]).union(*(helpers[c] for c in _called(node) & set(helpers)))
-
-    out: dict[str, set[str]] = {}
-    for cls in classes:
-        shared: set[str] = set().union(*(with_helpers(d) for d in cls.decorator_list))
-        for item in cls.body:
-            if isinstance(item, functions) and item.name in ("setUp", "setUpClass"):
-                shared |= with_helpers(item)
-        for item in cls.body:
-            if isinstance(item, functions) and item.name.startswith("test"):
-                found = shared | with_helpers(item)
-                if found:
-                    out[f"{path.stem}.{cls.name}.{item.name}"] = found
-    return out
 
 
 class Base(unittest.TestCase):
@@ -676,7 +547,9 @@ class StatusSemanticsTests(Base):
         got = self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:2")
         self.assertEqual((got["outputs"]["ran"], got["outputs"]["executed"], got["outputs"]["skipped"]), (3, 1, 2))
         self.assertEqual(got["outputs"]["skipped_tests"], ["test_new.T.test_c", "test_x.T.test_b"])
-        self.assertEqual(rep["local"]["steps"]["selfcheck.unittest"]["skip_messages"]["test_new.T.test_c"], "别的原因")
+        self.assertEqual(rep["local"]["steps"]["selfcheck.unittest"]["skip_messages"]["test_new.T.test_c"], ["别的原因"])
+        self.assertEqual((got["outputs"]["skip_events_listed"], got["outputs"]["skipped_methods"], got["outputs"]["tests_with_several_skips"]),
+                         (2, 2, {}))
         # 两条都不在门控清单里：单列出来，不当作已知跳过
         self.assertEqual(rep["deterministic"]["totals"]["uncatalogued_skips"], ["test_new.T.test_c", "test_x.T.test_b"])
 
@@ -713,17 +586,31 @@ class StatusSemanticsTests(Base):
             ({"outcome": "skipped", "message": "本机的目录权限位挡不住写入（管理员账户或 Windows），无法用只读目录构造这一种情况；上面的替身用例已覆盖同一条路径"},
              absent, ("skipped", "permission_bits_not_enforced")),
             ({"outcome": "skipped", "message": "本机不能创建符号链接或硬链接，无法构造这一种改法：OSError"}, absent, ("skipped", "symlink_not_permitted")),
+            # INT-3 只说硬链接的那一条（`drop_previous` 的硬链接一段）：按硬链接记，不落到“归不了类”
+            ({"outcome": "skipped", "message": "本机不能创建硬链接，无法构造这一种情况：PermissionError"}, absent, ("skipped", "hardlink_not_supported")),
+            # 同一条用例里硬链接一段、符号链接一段各跳过一次：两个原因都写出来
+            ({"outcome": "skipped", "message": "本机不能创建硬链接，无法构造这一种情况：PermissionError",
+              "skip_messages": ["本机不能创建硬链接，无法构造这一种情况：PermissionError", "本机不能创建符号链接，无法构造这一种情况：PermissionError"]},
+             absent, ("skipped", "skip_reasons_differ:hardlink_not_supported+symlink_not_permitted")),
+            # #66 的硬链接用例：原文后面跟着操作系统的报错和两个临时路径。路径里碰巧有别的关键词（Lean、pm-atlas、symlink）时，
+            # 仍然是硬链接这一条，不能被认成缺 Lean 或缺二进制
+            ({"outcome": "skipped", "message": "filesystem lacks hard links: [Errno 1] Operation not permitted: '/tmp/x/review.json' -> '/tmp/x/external'"},
+             absent, ("skipped", "hardlink_not_supported")),
+            ({"outcome": "skipped", "message": "filesystem lacks hard links: [Errno 18] Invalid cross-device link: '/work/Lean4/tmp1/review.json' -> '/work/Lean4/tmp1/external'"},
+             absent, ("skipped", "hardlink_not_supported")),
+            ({"outcome": "skipped", "message": "filesystem lacks hard links: [Errno 1] Operation not permitted: '/home/u/pm-atlas/PM_ATLAS_BIN/symlink/a' -> 'b'"},
+             absent, ("skipped", "hardlink_not_supported")),
             ({"outcome": "skipped", "message": "module_not_on_this_sha:research.ranked_replay：INT-2 未合入"}, absent,
              ("skipped", "module_not_on_this_sha:research.ranked_replay")),
             ({"outcome": "skipped", "message": "checkout_dirty:research：research/ 有未提交改动"}, absent, ("skipped", "checkout_dirty:research")),
             ({"outcome": "skipped", "message": "python_too_old：解释器低于 3.10"}, absent, ("skipped", "python_too_old")),
             ({"outcome": "skipped", "message": "repro receipt not yet generated"}, absent, ("skipped", "committed_file_missing")),
+            # #58 的 test_committed_report_is_self_consistent：已提交的 report.json 不在时跳过
+            ({"outcome": "skipped", "message": "report.json not present"}, absent, ("skipped", "committed_file_missing")),
             ({"outcome": "skipped", "message": "别的没见过的原因"}, absent, ("skipped", "skip_reason_unclassified")),
             ({"outcome": "not_found", "message": "no test module x"}, absent, ("not_available", "test_not_on_this_sha")),
             # 文件在、用例不在：是清单过期，不是“模块未合入”，按失败记
             ({"outcome": "id_not_found", "message": "module test_x has no such test"}, absent, ("failed", "test_id_not_found")),
-            ({"outcome": "skipped", "message": "research.ranked_replay 不可导入：PR #63（#60）未合入 dev。"}, absent,
-             ("skipped", "module_not_on_this_sha:research.ranked_replay")),
             ({"outcome": "skipped", "message": "PM_ATLAS_BIN 产出的图谱不含 referenced_decls（M3-1 Rust 侧未合入）"}, present,
              ("skipped", "pm_atlas_output_outdated")),
             # 没给解释器版本时，报错就是报错
@@ -740,6 +627,20 @@ class StatusSemanticsTests(Base):
         for result, binaries, want in cases:
             with self.subTest(result=result, binaries=binaries):
                 self.assertEqual(steps.classify_test(result, binaries), want)
+        self.assertEqual(steps._KEYWORDS[0], ("lacks hard links", "hardlink_not_supported"))  # 排在最前，见上面带路径的三条
+        # INT-3 那条用例现在有只因硬链接而跳过的一段，清单的 gate 写了出来
+        int3_drop = "test_int3_blind_three_arm.TestEnvironmentRecord.test_a_failed_record_write_leaves_no_temporary_file_and_no_stale_record"
+        self.assertEqual([t["gate"] for t in load_json(PKG / "gated_tests.json")["tests"] if t["id"] == int3_drop], ["permission_bits+symlink+hardlink"])
+        # INT-3 那条“research.ranked_replay 不可导入”的跳过已随镜像一起删掉，关键词表里不再留它
+        self.assertFalse([word for word, _ in steps._KEYWORDS if "ranked_replay" in word])
+        self.assertEqual(reason_text("hardlink_not_supported"), "本机的文件系统不支持硬链接，无法构造该负例")
+        # 走完整流程：清单里那条硬链接用例被跳过时，第 11 步如实记成没跑，原因是硬链接
+        hardlink = "test_swarm_review_packet.ReviewPacketTests.test_linked_copy_rejected"
+        message = "filesystem lacks hard links: [Errno 1] Operation not permitted: '/x/Lean/review.json' -> '/x/Lean/external'"
+        rep = self.world(tweak={"test_outcomes": {hardlink: {"outcome": "skipped", "message": message}}}).report("r")
+        got = self.assert_step(rep, "tests.gated", "skipped", "tests_not_run:1")
+        entry = next(t for t in got["outputs"]["tests"] if t["id"] == hardlink)
+        self.assertEqual((entry["group"], entry["gate"], entry["status"], entry["reason_code"]), ("wider_hardlink", "hardlink", "skipped", "hardlink_not_supported"))
 
     def test_a_failing_or_skipped_gated_test_keeps_the_step_from_passing(self) -> None:
         symlink = "test_m3_review_fixes.TestOutputsAndSecrets.test_dangling_symlink_outputs_rejected"
@@ -753,7 +654,12 @@ class StatusSemanticsTests(Base):
         failed = self.world("w2", tweak={"test_outcomes": {symlink: {"outcome": "failure", "message": "AssertionError"}}}).report("run")
         self.assert_step(failed, "tests.gated", "failed", "tests_failed:1")
 
-    def test_gated_catalogue_lists_the_inferred_six_plus_one_and_its_ids_exist(self) -> None:
+    def test_gated_catalogue_lists_the_inferred_six_plus_one_and_is_well_formed(self) -> None:
+        """只核对本单自己的清单文件：分组、编号的写法、例外清单的形状。
+
+        清单里的编号在不在测试树里、测试树里的门控用例在不在清单里，都不在这里查：那两项取决于别人的测试文件，
+        由总装时的第 11 步和 `check-catalogue` 对着真实的 `tests/` 核对（见 `CatalogueCompletenessTests`）。
+        """
         doc = load_json(PKG / "gated_tests.json")
         by_group: dict[str, list[str]] = {}
         for test in doc["tests"]:
@@ -765,58 +671,20 @@ class StatusSemanticsTests(Base):
         self.assertEqual(set(by_group), set(doc["groups"]))
         ids = [t["id"] for t in doc["tests"]]
         self.assertEqual(len(ids), len(set(ids)))
-        # 清单里凡是指向本 SHA 上已有测试文件的编号，方法名必须真的存在（防止改名后静默漏跑）
-        for test_id in ids:
-            parts = test_id.split(".")
-            path = REPO_ROOT / "tests" / f"{parts[0]}.py"
-            if path.is_file():
-                source = path.read_text(encoding="utf-8")
-                self.assertIn(f"class {parts[1]}(", source, test_id)
-                if len(parts) == 3:
-                    self.assertIn(f"def {parts[2]}(", source, test_id)
+        for test in doc["tests"]:  # 编号写到方法或只写到类；gate 是非空字符串
+            self.assertRegex(test["id"], r"^test_\w+\.\w+(\.test\w*)?$")
+            self.assertTrue(isinstance(test["gate"], str) and test["gate"], test["id"])
+        self.assertIn("test_int4_assembly.RealStepTests", ids)  # 本文件带门控的用例按整类收录
+        # 例外清单：每条带理由（不成形时 scan_exceptions 抛错）；本文件不扫描；替身二进制的豁免只对按编号收录的条目有意义
+        excluded, not_gated, stand_in = gate_scan.scan_exceptions(doc)
+        self.assertEqual(list(excluded), [Path(__file__).name])
+        self.assertEqual((len(not_gated), len(stand_in)), (4, 1))
+        self.assertLessEqual(set(stand_in), set(ids))
+        self.assertFalse(set(not_gated) & set(ids))
+        self.assertTrue(all(len(reason) >= 10 for reason in [*excluded.values(), *not_gated.values()]))
 
-    # 扫描会看到、但不是门控的用例：它们自己把环境变量改掉来测解析逻辑，或只把二进制当占位参数，断言与有没有二进制无关。
-    # 最后一条是 INT-1 的：它把变量指到一个不存在的路径，测的正是“默认不读本机的 pm-atlas”。
-    SEEN_BUT_NOT_GATED = {
-        "test_m3_review_fixes.TestRound3Provenance.test_missing_pm_atlas_binary_is_never_verified",
-        "test_m3_review_fixes.TestRound3Provenance.test_pm_atlas_bin_never_resolved_from_path_or_cwd",
-        "test_m3_review_fixes.TestRound3Provenance.test_unsafe_rel_path_and_oversize_source_rejected",
-        "test_int1_multi_premise.CliTests.test_cli_tests_do_not_inherit_the_ambient_pm_atlas",
-    }
-    # 在清单里（另有别的门控），但碰到的二进制变量指向用例自己写的替身脚本，不是本机的二进制：这一项不要求清单声明。
-    STAND_IN_BINARY = {
-        "test_int1_multi_premise.CliTests.test_a_disagreeing_pm_atlas_binary_gives_the_same_answer_through_run_export_and_recheck": {"PM_ATLAS_BIN"},
-    }
-
-    def test_every_gate_seen_in_the_test_tree_is_in_the_catalogue(self) -> None:
-        """扫描 tests/ 的源码：凡是会跳过、会建符号链接、或读三个二进制环境变量的用例，都必须在门控清单里。
-
-        这样清单漏掉“缺条件时不跳过、改走替身”的静默门控时，本用例会失败，而不是等到运行时才发现。
-        合入 INT-1/2/3 之后，它们的测试文件也在扫描范围内。
-        """
-        doc = load_json(PKG / "gated_tests.json")
-        catalogued = [t["id"] for t in doc["tests"]]
-        seen: dict[str, set[str]] = {}
-        for path in sorted((REPO_ROOT / "tests").glob("test_*.py")):
-            if path.name != Path(__file__).name:  # 本文件的门控只在 RealStepTests，清单里按整类收录
-                seen.update(scan_gates(path))
-        missing = sorted(t for t in seen if t not in self.SEEN_BUT_NOT_GATED and not any(t == c or t.startswith(c + ".") for c in catalogued))
-        self.assertEqual(missing, [])
-        # 例外清单不留已经不存在的条目。只查测试文件在本 SHA 上的那些：INT-1 的测试文件合入之前不在
-        here = {t for t in self.SEEN_BUT_NOT_GATED | set(self.STAND_IN_BINARY) if (REPO_ROOT / "tests" / f"{t.split('.')[0]}.py").is_file()}
-        self.assertLessEqual(here, set(seen))
-        self.assertLessEqual(set(self.STAND_IN_BINARY), set(catalogued))
-        self.assertIn("test_int4_assembly.RealStepTests", catalogued)
-        # 不跳过却依赖二进制或符号链接的用例（静默门控），清单里必须标出 silent_gates
-        spec = {t["id"]: t for t in doc["tests"]}
-        for test_id, signs in sorted(seen.items()):
-            entry = spec.get(test_id)
-            if entry is None or test_id in self.SEEN_BUT_NOT_GATED:
-                continue
-            for sign in sorted(signs - {"skip"} - self.STAND_IN_BINARY.get(test_id, set())):
-                declared = set(entry.get("silent_gates", [])) | set(entry["gate"].split("+"))  # 几个条件用 + 连起来
-                self.assertIn(sign, declared, f"{test_id} touches {sign} but the catalogue entry does not declare it")
-        # 扫描器自身：对一个小样本给出预期结果
+    def test_scanner_reads_gate_signs_from_helpers_decorators_and_setup(self) -> None:
+        """扫描器自身：对一个小样本给出预期结果。"""
         sample = self.tmp / "test_scan_sample_int4.py"
         sample.write_text(
             "import os, unittest\n\n"
@@ -851,13 +719,64 @@ class StatusSemanticsTests(Base):
             "        \"\"\"提到 PM_MATH_CORE_BIN。\"\"\"\n"
             "        env = {k: v for k, v in os.environ.items() if k != 'PM_ATLAS_BIN'}\n",
             encoding="utf-8")
-        self.assertEqual(scan_gates(sample), {
+        self.assertEqual(gate_scan.scan_gates(sample), {
             "test_scan_sample_int4.A.test_skip": {"skip"}, "test_scan_sample_int4.A.test_silent": {"PM_MATH_CORE_BIN"},
             "test_scan_sample_int4.A.test_link": {"symlink"}, "test_scan_sample_int4.B.test_one": {"skip"},
             "test_scan_sample_int4.C.test_two": {"PM_ATLAS_BIN"},
             "test_scan_sample_int4.D.test_ambient": {"PM_ATLAS_BIN"}, "test_scan_sample_int4.D.test_ambient_by_variable": {"PM_ATLAS_BIN"},
             "test_scan_sample_int4.D.test_default_keeps_it": {"PM_PARITY_LAB_BIN"},
             "test_scan_sample_int4.D.test_unreadable_condition": {"PM_MATH_CORE_BIN"}})
+
+    def test_scanner_follows_base_class_fixtures_module_setup_and_module_level_names(self) -> None:
+        """同一个文件里：基类的 setUp / setUpClass / 装饰器，setUpModule，以及模块级的名字（常量、模块级算好的条件）。"""
+        sample = self.tmp / "test_scan_shared_int4.py"
+        sample.write_text(
+            "import os, shutil, unittest\n\n"
+            "ATLAS = os.environ.get('PM_ATLAS_BIN')\n"
+            "try:\n    PARITY = os.environ['PM_PARITY_LAB_BIN']\nexcept KeyError:\n    PARITY = None\n"
+            "UNUSED = os.environ.get('PM_MATH_CORE_BIN')\n\n"
+            "class Base(unittest.TestCase):\n"
+            "    def setUp(self):\n        if not os.environ.get('PM_ATLAS_BIN'):\n            self.skipTest('x')\n\n"
+            "class ClassLevel(unittest.TestCase):\n"
+            "    @classmethod\n    def setUpClass(cls):\n        os.symlink('a', 'b')\n\n"
+            "@unittest.skipUnless(shutil.which('lean'), 'no lean')\n"
+            "class Decorated(unittest.TestCase):\n    pass\n\n"
+            "class FromBase(Base):\n"
+            "    def test_one(self):\n        pass\n\n"
+            "class FromTwo(ClassLevel, Decorated):\n"
+            "    def test_two(self):\n        pass\n\n"
+            "class Deeper(FromBase):\n"
+            "    def test_three(self):\n        pass\n\n"
+            "class Plain(unittest.TestCase):\n"
+            "    def test_plain(self):\n        pass\n"
+            "    def test_constant(self):\n        if not ATLAS:\n            return\n"
+            "    def test_guarded_constant(self):\n        self.assertTrue(PARITY)\n\n"
+            "class Loop(Loop):\n"  # 自己继承自己：不死循环
+            "    def test_loop(self):\n        pass\n",
+            encoding="utf-8")
+        name = "test_scan_shared_int4"
+        self.assertEqual(gate_scan.scan_gates(sample), {
+            f"{name}.FromBase.test_one": {"PM_ATLAS_BIN", "skip"},
+            f"{name}.FromTwo.test_two": {"symlink", "skip"},
+            f"{name}.Deeper.test_three": {"PM_ATLAS_BIN", "skip"},
+            f"{name}.Plain.test_constant": {"PM_ATLAS_BIN"},
+            f"{name}.Plain.test_guarded_constant": {"PM_PARITY_LAB_BIN"}})
+        # setUpModule 里的条件算在这个文件的每一条用例上
+        module = self.tmp / "test_scan_module_int4.py"
+        module.write_text("import os, unittest\n\n"
+                          "def setUpModule():\n    if not os.environ.get('PM_MATH_CORE_BIN'):\n        raise unittest.SkipTest('x')\n\n"
+                          "class A(unittest.TestCase):\n    def test_a(self):\n        pass\n\n"
+                          "class B(unittest.TestCase):\n    def test_b(self):\n        os.symlink('a', 'b')\n", encoding="utf-8")
+        self.assertEqual(gate_scan.scan_gates(module), {"test_scan_module_int4.A.test_a": {"PM_MATH_CORE_BIN", "skip"},
+                                                        "test_scan_module_int4.B.test_b": {"PM_MATH_CORE_BIN", "skip", "symlink"}})
+        # 清单对照跟着走：这些用例不在清单里，就是清单外的带门控用例
+        doc = {"tests": [{"group": "g", "id": f"{name}.Plain.test_constant", "gate": "PM_ATLAS_BIN"}], "scan_exceptions": {}}
+        tree = self.tmp / "shared-tree"
+        tree.mkdir()
+        (tree / sample.name).write_text(sample.read_text(encoding="utf-8"), encoding="utf-8")
+        scan = gate_scan.check_catalogue(doc, tree)
+        self.assertEqual([x["id"] for x in scan["uncatalogued"]],
+                         [f"{name}.Deeper.test_three", f"{name}.FromBase.test_one", f"{name}.FromTwo.test_two", f"{name}.Plain.test_guarded_constant"])
 
     def test_changed_candidate_set_fails_and_reports_the_common_sample(self) -> None:
         rep = self.world(tweak={"drop_candidate": True}).report("run")
@@ -981,6 +900,43 @@ class StatusSemanticsTests(Base):
         got = self.assert_step(rep, "int2.score_without_freeze_pin", "failed", "unexpected_success")
         self.assertEqual(got["outputs"], {"refused": False, "report_written": False, "refusal_signature": None})
 
+    def test_int2_published_digests_are_pinned_and_checked_at_the_last_int2_step(self) -> None:
+        """INT-2 的 README 公布的 K、F、报告摘要钉在清单里，在第 22 步一起核对。值变了时前面几步照样执行并留下结论，
+        只有第 22 步失败并点名是哪一个；实际值照样写在输出里。"""
+        self.assertEqual(sorted(catalog.INT2_PINNED), ["frozen_sha256", "key_sha256", "report_sha256"])
+        self.assertTrue(all(steps.is_sha256(v) for v in catalog.INT2_PINNED.values()))
+        self.assertEqual(len(set(catalog.INT2_PINNED.values())), 3)
+        rep = self.world("ok").report("r")
+        got = self.assert_step(rep, "int2.verify", "passed")
+        self.assertEqual(got["outputs"], {"verified": True, "report_sha256": catalog.INT2_PINNED["report_sha256"],
+                                          "pins": {"key_sha256": catalog.INT2_PINNED["key_sha256"], "frozen_sha256": catalog.INT2_PINNED["frozen_sha256"]}})
+        self.assertEqual([(e["field"], e["ok"]) for e in got["expectations"]],
+                         [("verified", True), ("key_sha256", True), ("frozen_sha256", True), ("report_sha256", True)])
+        self.assertIn("K、F、报告摘要与清单钉住的三个值（INT-2 的 README 公布的，`catalog.INT2_PINNED`）：逐个相同", report.render_markdown(rep))
+        # 第 18、19 步自己不核对钉住的值：只要求打印的是一个摘要
+        self.assertEqual([self.step(rep, i)["expectations"] for i in ("int2.prepare", "int2.freeze")], [[], []])
+        other = {"K": "b" * 64, "F": "c" * 64, "R": "d" * 64}
+        for letter, field in (("K", "key_sha256"), ("F", "frozen_sha256"), ("R", "report_sha256")):
+            with self.subTest(changed=letter):
+                rep = self.world(letter, tweak={"int2_digests": {letter: other[letter]}}).report("r")
+                for step_id in ("int2.prepare", "int2.freeze", "int2.score_without_freeze_pin", "int2.score"):
+                    self.assert_step(rep, step_id, "passed")  # 冻结、拒绝、计分各自的结论不受影响
+                got = self.assert_step(rep, "int2.verify", "failed", f"expectation_mismatch:{field}")
+                self.assertEqual([e["field"] for e in got["expectations"] if not e["ok"]], [field])
+                seen = {**got["outputs"]["pins"], "report_sha256": got["outputs"]["report_sha256"]}
+                self.assertEqual(seen[field], other[letter])
+                self.assertEqual(report.exit_code_for(rep), 1)
+                self.assertIn(f"**对不上的有 `{field}`", report.render_markdown(rep))
+                sessions = decide.decide(rep, DecideTests.met(rep), None, DecideTests.DAY)["sessions"]
+                self.assertNotIn("go", {v["decision"] for v in sessions.values()})
+                self.assertIn("step_failed:int2.verify", {b["code"] for b in sessions["offline_single_round"]["blockers"]})
+        # 三个都变：原因代码取第一条对不上的；INT-2 不在本 SHA 上时这一项没有核对，报告照实说
+        rep = self.world("all", tweak={"int2_digests": other}).report("r")
+        got = self.assert_step(rep, "int2.verify", "failed", "expectation_mismatch:key_sha256")
+        self.assertEqual([e["field"] for e in got["expectations"] if not e["ok"]], ["key_sha256", "frozen_sha256", "report_sha256"])
+        absent = report.render_markdown(self.world("absent", modules={catalog.INT1, catalog.INT3}).report("r"))
+        self.assertIn("K、F、报告摘要与清单钉住的三个值：没有核对", absent)
+
     def test_int3_custody_verify_receives_the_digests_printed_by_the_run(self) -> None:
         rep = self.world().report("run")
         argv = self.step(rep, "int3.verify_custody")["argv"]
@@ -992,8 +948,8 @@ class StatusSemanticsTests(Base):
     def test_int3_anchor_state_and_skipped_custody_checks_are_recorded_next_to_executed_ones(self) -> None:
         rep = self.world().report("run")
         run, custody = self.step(rep, "int3.run")["outputs"], self.assert_step(rep, "int3.verify_custody", "passed")["outputs"]
-        self.assertEqual((run["verify_anchored"], run["verify_anchor_origin"], run["int2_validator"], run["int2_on_this_sha"]),
-                         (True, "same_process_one_command_run", catalog.INT3_VALIDATOR_WITH_INT2, True))
+        self.assertEqual((run["verify_anchored"], run["verify_anchor_origin"], run["int2_validator"]),
+                         (True, "same_process_one_command_run", catalog.INT3_VALIDATOR))
         self.assertEqual((custody["anchored"], custody["checks_executed"], custody["checks_skipped"]), (True, 11, INT3_SKIPPED))
         self.assertEqual({k: v["state"] for k, v in custody["anchors"].items()}, {"freeze_receipt_sha256": "matched", "release_sha256": "matched"})
         text = report.render_markdown(rep)
@@ -1008,35 +964,37 @@ class StatusSemanticsTests(Base):
         self.assertIn("INT-3 的输出没有给出检查的执行数与跳过数", text)
         self.assertNotIn("跳过 0 项", text)
 
-    def test_int3_validator_label_is_read_from_the_new_key_with_the_legacy_alias_as_fallback(self) -> None:
-        both = self.assert_step(self.world("both").report("r"), "int3.run", "passed")
-        self.assertEqual((both["outputs"]["int2_validator"], both["outputs"]["int2_validator_key"]), (catalog.INT3_VALIDATOR_WITH_INT2, "int2_validator"))
-        self.assertEqual({e["field"]: e["ok"] for e in both["expectations"] if e["field"].startswith("int2_validator")},
-                         {"int2_validator": True, "int2_validator_legacy_alias": True})
-        self.assertEqual(catalog.INT3_VALIDATOR_KEYS, ("int2_validator", "int2_validator_stdout_only"))
-        # INT-3 删掉旧别名之后：只有新键，照常通过，不再有别名这一条期望
-        new_only = self.world("new", tweak={"after": {INT3_CLI + " run": edits_stdout(lambda d: d.pop("int2_validator_stdout_only"))}}).report("r")
-        got = self.assert_step(new_only, "int3.run", "passed")
-        self.assertEqual((got["outputs"]["int2_validator"], got["outputs"]["int2_validator_key"]), (catalog.INT3_VALIDATOR_WITH_INT2, "int2_validator"))
-        self.assertNotIn("int2_validator_legacy_alias", [e["field"] for e in got["expectations"]])
-        self.assertIn("读自输出的 `int2_validator`", report.render_markdown(new_only))
-        # 更早的 INT-3 只有旧键：退回去读它，并在报告里写明读的是旧别名
-        old_only = self.world("old", tweak={"after": {INT3_CLI + " run": edits_stdout(lambda d: d.pop("int2_validator"))}}).report("r")
-        got = self.assert_step(old_only, "int3.run", "passed")
-        self.assertEqual((got["outputs"]["int2_validator"], got["outputs"]["int2_validator_key"]),
-                         (catalog.INT3_VALIDATOR_WITH_INT2, "int2_validator_stdout_only"))
-        self.assertIn("读自输出的 `int2_validator_stdout_only`", report.render_markdown(old_only))
-        # 新键在但值是空：不算读到，退回旧别名；两个都读不到时记 None，INT-2 在本 SHA 上就对不上
-        null_new = self.world("null", tweak={"after": {INT3_CLI + " run": edits_stdout(put("int2_validator", None))}}).report("r")
-        self.assertEqual(self.assert_step(null_new, "int3.run", "passed")["outputs"]["int2_validator_key"], "int2_validator_stdout_only")
-        neither = self.world("neither", tweak={"after": {INT3_CLI + " run": edits_stdout(
-            lambda d: (d.pop("int2_validator"), d.pop("int2_validator_stdout_only")))}}).report("r")
-        got = self.assert_step(neither, "int3.run", "failed", "expectation_mismatch:int2_validator")
-        self.assertEqual((got["outputs"]["int2_validator"], got["outputs"]["int2_validator_key"]), (None, None))
+    def test_int3_validator_label_must_be_the_one_pinned_literal(self) -> None:
+        """INT-3 只有一套结构校验（直接调用 INT-2 的 freeze），标签是一个固定的字面值；读到别的、读不到，这一步都不通过。"""
+        self.assertEqual(catalog.INT3_VALIDATOR, "research.ranked_replay.freeze")
+        got = self.assert_step(self.world("ok").report("r"), "int3.run", "passed")
+        self.assertEqual(got["outputs"]["int2_validator"], catalog.INT3_VALIDATOR)
+        self.assertEqual([e for e in got["expectations"] if e["field"].startswith("int2_validator")],
+                         [{"field": "int2_validator", "expected": catalog.INT3_VALIDATOR, "actual": catalog.INT3_VALIDATOR, "ok": True}])
+        # 旧别名、读的是哪个键、INT-2 在不在：这三样不再出现在这一步的输出里（在不在本 SHA 上记在 modules_present）
+        for gone in ("int2_validator_key", "int2_on_this_sha", "int2_validator_stdout_only"):
+            self.assertNotIn(gone, got["outputs"])
+        self.assertFalse(hasattr(catalog, "INT3_VALIDATOR_KEYS"))
+        text = report.render_markdown(self.world("md").report("r"))
+        self.assertIn(f"INT-2 结构校验：`{catalog.INT3_VALIDATOR}`（INT-3 输出的 `int2_validator`；", text)
+        self.assertNotIn("镜像", text)
+        # 别的标签（例如删镜像之前的那个）、空值、整个键不在：都对不上，原因代码相同；读到什么就记什么
+        for name, change, seen in (("other", put("int2_validator", INT3_OTHER_LABEL), INT3_OTHER_LABEL),
+                                   ("null", put("int2_validator", None), None),
+                                   ("absent", lambda d: d.pop("int2_validator"), None)):
+            with self.subTest(label=name):
+                rep = self.world(name, tweak={"after": {INT3_CLI + " run": edits_stdout(change)}}).report("r")
+                got = self.assert_step(rep, "int3.run", "failed", "expectation_mismatch:int2_validator")
+                self.assertEqual(got["outputs"]["int2_validator"], seen)
+                self.assert_step(rep, "int3.verify_custody", "not_available", "dependency_not_passed:int3.run")
+        # 只有旧别名说的是钉住的值也不算：旧键已经不读了
+        legacy = self.world("legacy", tweak={"after": {INT3_CLI + " run": edits_stdout(
+            lambda d: d.update(int2_validator_stdout_only=d.pop("int2_validator")))}}).report("r")
+        self.assert_step(legacy, "int3.run", "failed", "expectation_mismatch:int2_validator")
         # 保管端复算自己报的标签也转录；带 --no-write 时 INT-3 不写环境记录，原因照它说的记
         custody = self.step(self.world("c").report("r"), "int3.verify_custody")["outputs"]
         self.assertEqual((custody["int2_validator"], custody["environment_record"]["written"], custody["environment_record"]["reason"]),
-                         (catalog.INT3_VALIDATOR_WITH_INT2, False, "no_write_requested"))
+                         (catalog.INT3_VALIDATOR, False, "no_write_requested"))
 
     def test_int3_environment_records_are_transcribed_and_never_decide_anything(self) -> None:
         """INT-3 的环境记录不进任何摘要、没有摘要保护：报告按它写的内容转录，但任何一步的结论都不看它。"""
@@ -1045,18 +1003,18 @@ class StatusSemanticsTests(Base):
         files = run["outputs"]["environment_record_files"]
         self.assertEqual(sorted(files), sorted(INT3_ENV_RECORDS))
         self.assertEqual({rel: (f["content"]["stage"], f["content"]["int2_validator"], f["content"]["int2_structural_check_calls"]) for rel, f in files.items()},
-                         {rel: (Path(rel).stem, catalog.INT3_VALIDATOR_WITH_INT2, {"local_mirror": 3, "research_ranked_replay_freeze": 3})
+                         {rel: (Path(rel).stem, catalog.INT3_VALIDATOR, {"research_ranked_replay_freeze": 3})
                           for rel in INT3_ENV_RECORDS})
         self.assertEqual([r["path"] for r in run["outputs"]["environment_records"]], list(INT3_ENV_RECORDS))
         self.assertNotIn("environment", " ".join(e["field"] for e in run["expectations"]))
         text = report.render_markdown(rep)
         self.assertIn("**不是证据**；这里只转录，任何一步的结论都不看它", text)
-        self.assertIn(f"`environment/freeze.json`：`{catalog.INT3_VALIDATOR_WITH_INT2}`，local_mirror 3 次、research_ranked_replay_freeze 3 次", text)
+        self.assertIn(f"`environment/freeze.json`：`{catalog.INT3_VALIDATOR}`，research_ranked_replay_freeze 3 次", text)
         # 固定值核对的只是 INT-3 报出的标签；报告把这一点写明。记录与标签一致、也记到了调用时，没有“留意”
         proof = "**不是 INT-2 的校验真的被调用过的证明**"
         self.assertIn(proof, text)
         self.assertNotIn("留意", text)
-        self.assertEqual(catalog.INT3_REAL_CHECK_CALLS_KEY, "research_ranked_replay_freeze")
+        self.assertEqual(catalog.INT3_CHECK_CALLS_KEY, "research_ranked_replay_freeze")
 
         def rewrite(change):
             """INT-3 跑完之后把运行目录里的环境记录改掉；命令自己的输出不动。"""
@@ -1065,13 +1023,13 @@ class StatusSemanticsTests(Base):
                 return code, out, err
             return {"after": {INT3_CLI + " run": hook}}
 
-        def claims_the_mirror(env: Path) -> None:
+        def claims_another_validator(env: Path) -> None:
             for path in env.glob("*.json"):
-                write_json(path, dict(load_json(path), int2_validator=INT3_MIRROR_ONLY, authenticated=True, verdict="passed, anchored"))
+                write_json(path, dict(load_json(path), int2_validator=INT3_OTHER_LABEL, authenticated=True, verdict="passed, anchored"))
 
         def says_no_real_call(env: Path) -> None:
             for path in env.glob("*.json"):
-                write_json(path, dict(load_json(path), int2_structural_check_calls={"local_mirror": 3, "research_ranked_replay_freeze": 0}))
+                write_json(path, dict(load_json(path), int2_structural_check_calls={"research_ranked_replay_freeze": 0}))
 
         def removes_them(env: Path) -> None:
             for path in env.glob("*.json"):
@@ -1084,20 +1042,20 @@ class StatusSemanticsTests(Base):
             (env / "verify.json").mkdir()
 
         # 记录被改成另一套校验、还写上“已通过”：转录出来的就是改过的内容，这一步和后面的步骤结论不变
-        tampered = self.world("t", tweak=rewrite(claims_the_mirror)).report("r")
+        tampered = self.world("t", tweak=rewrite(claims_another_validator)).report("r")
         got = self.assert_step(tampered, "int3.run", "passed")
-        self.assertEqual({f["content"]["int2_validator"] for f in got["outputs"]["environment_record_files"].values()}, {INT3_MIRROR_ONLY})
-        self.assertEqual((got["outputs"]["int2_validator"], got["expectations"]), (catalog.INT3_VALIDATOR_WITH_INT2, run["expectations"]))
+        self.assertEqual({f["content"]["int2_validator"] for f in got["outputs"]["environment_record_files"].values()}, {INT3_OTHER_LABEL})
+        self.assertEqual((got["outputs"]["int2_validator"], got["expectations"]), (catalog.INT3_VALIDATOR, run["expectations"]))
         self.assert_step(tampered, "int3.verify_custody", "passed")
         self.assertEqual({s["status"] for s in tampered["deterministic"]["steps"]}, {"passed"})
         self.assertEqual(tampered["deterministic"]["totals"]["module_unmet_items"], rep["deterministic"]["totals"]["module_unmet_items"])
         text = report.render_markdown(tampered)
-        self.assertIn(f"**留意（不改变任何一步的状态）：`environment/freeze.json` 写的标签是 `{INT3_MIRROR_ONLY}`，"
-                      f"与 `run` 报出的 `{catalog.INT3_VALIDATOR_WITH_INT2}` 不一致", text)
-        # 记录说 INT-2 的真实校验一次也没有调用，或者 INT-3 说写成了的记录根本不在：标签照样对得上固定值，26 步照样全过。
+        self.assertIn(f"**留意（不改变任何一步的状态）：`environment/freeze.json` 写的标签是 `{INT3_OTHER_LABEL}`，"
+                      f"与 `run` 报出的 `{catalog.INT3_VALIDATOR}` 不一致", text)
+        # 记录说 INT-2 的校验一次也没有调用，或者 INT-3 说写成了的记录根本不在：标签照样对得上固定值，26 步照样全过。
         # 这正是“标签不是调用的证明”：工具不改判，只在报告里点出来
         for name, change, remark in (
-                ("zero", says_no_real_call, "`environment/freeze.json` 没有记到 INT-2 真实校验的调用（`research_ranked_replay_freeze` = `0`）"),
+                ("zero", says_no_real_call, "`environment/freeze.json` 没有记到 INT-2 结构校验的调用（`research_ranked_replay_freeze` = `0`）"),
                 ("gone", removes_them, "`environment/freeze.json` 没有读到；`environment/score.json` 没有读到；`environment/verify.json` 没有读到")):
             with self.subTest(records=name):
                 quiet = self.world(name, tweak=rewrite(change)).report("r")
@@ -1132,20 +1090,96 @@ class StatusSemanticsTests(Base):
         self.assertIsNone(self.assert_step(older, "int3.run", "passed")["outputs"]["environment_record_files"])
         self.assertIn("INT-3 的输出没有点名已写成的环境记录，没有转录", report.render_markdown(older))
         self.assertIn("留意（不改变任何一步的状态）：没有可转录的环境记录", report.render_markdown(older))
-        # INT-2 不在本 SHA 上时本来就只有镜像，不拿环境记录去比
-        mirror = report.render_markdown(self.world("m", modules={catalog.INT1, catalog.INT3}).report("r"))
-        self.assertIn(proof, mirror)
-        self.assertNotIn("留意", mirror)
 
-    def test_int3_without_int2_on_this_sha_is_recorded_as_mirror_only(self) -> None:
-        rep = self.world(modules={catalog.INT1, catalog.INT3}).report("run")
-        got = self.assert_step(rep, "int3.run", "passed")
-        self.assertEqual((got["outputs"]["int2_validator"], got["outputs"]["int2_on_this_sha"]), (INT3_MIRROR_ONLY, False))
-        self.assertNotIn("int2_validator", [e["field"] for e in got["expectations"]])
-        self.assert_step(rep, "int2.prepare", "not_available", "module_not_on_this_sha:" + catalog.INT2)
+    def test_int3_steps_are_not_available_when_int2_is_not_on_this_sha(self) -> None:
+        """INT-3 直接调用 INT-2 的 freeze。INT-2 不在本 SHA 上时它的两条命令以 3 退出（`int2_interface_drift`）：
+        那是这个 SHA 上缺前置模块。两步都不启动命令，记 not_available 并点名缺的是 INT-2；不是通过，也不是 INT-3 的失败。"""
+        world = self.world(modules={catalog.INT1, catalog.INT3})
+        rep = world.report("run")
+        self.assertEqual(rep["deterministic"]["modules_present"], {catalog.INT1: True, catalog.INT2: False, catalog.INT3: True})
+        needs_int2 = "module_not_on_this_sha:" + catalog.INT2
+        for step_id in ("int3.run", "int3.verify_custody"):
+            got = self.assert_step(rep, step_id, "not_available", needs_int2)
+            self.assertEqual((got["exit_code"], got["outputs"], got["expectations"]), (None, {}, []))
+            self.assertIn(catalog.INT2, got["reason"])
+        self.assertFalse([c for c in world.calls if INT3_CLI in " ".join(c)])  # 命令没有启动：不靠 INT-3 的退出码来判断
+        self.assert_step(rep, "int2.prepare", "not_available", needs_int2)
+        self.assertEqual(report.exit_code_for(rep), 3)
+        # INT-3 的测试文件导入时就要 INT-2：探针对它的每条用例报同一句导入错误，记 not_available，不记失败，也不退回 INT-3
+        gated = [t for t in self.step(rep, "tests.gated")["outputs"]["tests"] if t["id"].startswith("test_int3_blind_three_arm.")]
+        self.assertEqual(len(gated), 6)
+        self.assertEqual({(t["unittest_outcome"], t["status"], t["reason_code"]) for t in gated}, {("error", "not_available", needs_int2)})
+        self.assertEqual(self.step(rep, "tests.gated")["status"], "skipped")
+        matrix = self.step(rep, "matrix.public_cases")["outputs"]
+        row = next(r for r in matrix["rows"] if r["row"] == "int3:test_empty_answer_is_zero_hit_not_unmeasurable")
+        self.assertEqual((row["outcome"], row["reason_code"], row["return_to"]), ("not_available", needs_int2, None))
+        self.assertEqual((matrix["counts"]["deviates"], matrix["return_to"]), (0, []))
+        self.assertEqual({s["status"] for s in rep["deterministic"]["steps"]} & {"failed"}, set())
+        # 报告与判定都照实说：没有执行，原因是缺 INT-2；没有“镜像”这种说法，也没有 INT-3 自报的未过项
         text = report.render_markdown(rep)
-        self.assertIn("INT-2 不在本 SHA 上，INT-3 只用了自带的镜像校验，没有调用 INT-2 的真实校验", text)
-        self.assertIn(f"`int2.prepare` not_available（`module_not_on_this_sha:{catalog.INT2}`）：K —", text)
+        self.assertIn(f"- `int3.run` not_available（`{needs_int2}`）：没有执行（INT-3 直接调用 INT-2 的 `research.ranked_replay.freeze`", text)
+        self.assertIn(f"- `int3.verify_custody` not_available（`{needs_int2}`）：没有执行（INT-3 直接调用", text)
+        self.assertIn("**这不是通过，也不是 INT-3 在这个 SHA 上的失败**", text)
+        self.assertIn(f"`int2.prepare` not_available（`{needs_int2}`）：K —", text)
+        self.assertNotIn("镜像", text)
+        self.assertEqual([i for i in rep["deterministic"]["totals"]["module_unmet_items"] if i["module"] == "int3"], [])
+        sessions = decide.decide(rep, DecideTests.met(rep), None, DecideTests.DAY)["sessions"]
+        self.assertNotIn("go", {v["decision"] for v in sessions.values()})
+        codes = {b["code"] for b in sessions["offline_single_round"]["blockers"]}
+        self.assertLessEqual({"step_not_available:int3.run", "step_not_available:int3.verify_custody"}, codes)
+        self.assertNotIn("step_failed:int3.run", codes)
+        # INT-3 自己不在本 SHA 上时先点名它（顺序固定：先查 INT-3，再查 INT-2）
+        neither = self.world("neither", modules={catalog.INT1}).report("r")
+        for step_id in ("int3.run", "int3.verify_custody"):
+            self.assert_step(neither, step_id, "not_available", "module_not_on_this_sha:" + catalog.INT3)
+        self.assertEqual([s.modules for s in steps.build_steps() if s.id.startswith("int3.")], [(catalog.INT3, catalog.INT2)] * 2)
+        # 单独选这两步时也一样：不因为没选 INT-2 的步骤而去启动 INT-3
+        only = self.world("only", modules={catalog.INT1, catalog.INT3}).report("r", only=["int3.run", "int3.verify_custody"])
+        self.assert_step(only, "int3.run", "not_available", needs_int2)
+        self.assert_step(only, "int3.verify_custody", "not_available", needs_int2)
+
+    def test_int3_reporting_interface_drift_while_int2_is_on_this_sha_is_a_failure(self) -> None:
+        """INT-2 在本 SHA 上而 INT-3 仍以 3 退出、报接口变了：这是这个 SHA 上两个模块对不上，照实记失败，不归为缺模块。"""
+        drift = prints(3, json.dumps(INT3_DRIFT))
+        rep = self.world(tweak={"after": {INT3_CLI + " run": drift}}).report("r")
+        got = self.assert_step(rep, "int3.run", "failed", "nonzero_exit:3")
+        self.assertEqual((got["exit_code"], got["outputs"]["error_code"], got["outputs"]["ok"], got["outputs"]["int2_validator"]),
+                         (3, "int2_interface_drift", False, None))
+        self.assertIn("int2_validator", [e["field"] for e in got["expectations"] if not e["ok"]])
+        self.assert_step(rep, "int3.verify_custody", "not_available", "dependency_not_passed:int3.run")
+        self.assertEqual(report.exit_code_for(rep), 1)
+        custody = self.world("c", tweak={"after": {INT3_CLI + " verify": drift}}).report("r")
+        got = self.assert_step(custody, "int3.verify_custody", "failed", "nonzero_exit:3")
+        self.assertEqual(got["outputs"]["error_code"], "int2_interface_drift")
+
+    def test_tests_that_cannot_import_int2_are_only_excused_when_int2_is_really_absent(self) -> None:
+        """只认探针的那一句原文、只认清单点名的测试文件、只在 INT-2 确实不在本 SHA 上时认；别的情形照旧是失败。"""
+        int3_test = "test_int3_blind_three_arm.TestUsageAndOutcomes.test_empty_answer_is_zero_hit_not_unmeasurable"
+        error = {"outcome": "error", "id": int3_test, "message": f"ModuleNotFoundError: {catalog.INT2}"}
+        absent, present = {catalog.INT2: False, catalog.INT3: True}, {catalog.INT2: True, catalog.INT3: True}
+        self.assertEqual(catalog.INT2_DEPENDENT_TEST_MODULES, ("test_int3_blind_three_arm",))
+        self.assertEqual(steps.classify_test(error, {}, (3, 13), absent), ("not_available", "module_not_on_this_sha:" + catalog.INT2))
+        self.assertEqual(steps.classify_test(error, {}, (3, 9), absent), ("not_available", "module_not_on_this_sha:" + catalog.INT2))
+        failures = [(error, present),  # INT-2 在本 SHA 上还导入不了：真失败
+                    (error, None), (error, {}),  # 没给、或读不出 INT-2 在不在：不猜
+                    ({**error, "message": "ModuleNotFoundError: research.ranked_replay.freeze"}, absent),
+                    ({**error, "message": "ModuleNotFoundError: research.blind_three_arm"}, absent),
+                    ({**error, "message": f"ImportError while importing {catalog.INT2}"}, absent),
+                    ({**error, "message": error["message"] + " (and more)"}, absent),
+                    ({**error, "id": "test_blind_set_36.TestFreezeScoreVerify.test_example_verdicts_are_distinguished"}, absent),
+                    ({**error, "id": "test_int1_multi_premise.CliTests.test_live_run_exits_0_and_matches_committed_files"}, absent),
+                    ({**error, "outcome": "failure"}, absent)]
+        for result, modules in failures:
+            with self.subTest(message=result["message"], test=result["id"], outcome=result["outcome"], modules=modules):
+                self.assertEqual(steps.classify_test(result, {}, (3, 13), modules)[0], "failed")
+        # 走完整流程：INT-2 在本 SHA 上而探针报这句导入错误，第 11、25 步失败，矩阵那一行偏离并退回 INT-3
+        broken = {t["id"]: {"outcome": "error", "message": error["message"]} for t in load_json(PKG / "gated_tests.json")["tests"]
+                  if t["id"].startswith("test_int3_blind_three_arm.")}
+        broken[int3_test] = {"outcome": "error", "message": error["message"]}
+        rep = self.world(tweak={"test_outcomes": broken}).report("r")
+        self.assert_step(rep, "tests.gated", "failed", "tests_failed:6")
+        self.assert_step(rep, "tests.matrix", "failed", "tests_failed:1")
+        self.assertEqual(self.step(rep, "matrix.public_cases")["outputs"]["return_to"], [catalog.RESPONSIBLE["int3"]])
 
     def test_recheck_receipt_parts_that_did_not_run_are_listed_not_folded_into_passed(self) -> None:
         rep = self.world().report("run")
@@ -1542,6 +1576,586 @@ class StatusSemanticsTests(Base):
         self.assertNotIn("tokens_used", json.dumps(rep["deterministic"]["totals"]))
 
 
+SYNTHETIC = "test_synthetic_int4"
+# 合成的测试文件：一条普通用例，一条缺 pm-atlas 时跳过，一条要建符号链接。不会被导入或执行，只给扫描读。
+SYNTHETIC_SOURCE = ("import os, unittest\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_plain(self):\n        pass\n"
+                    "    def test_needs_binary(self):\n"
+                    "        if not os.environ.get('PM_ATLAS_BIN'):\n            self.skipTest('PM_ATLAS_BIN 未设置')\n"
+                    "    def test_link(self):\n        os.symlink('a', 'b')\n")
+NEEDS_BINARY, LINK = f"{SYNTHETIC}.T.test_needs_binary", f"{SYNTHETIC}.T.test_link"
+
+
+def synthetic_module(module: str, bodies: dict[str, str] | None = None) -> str:
+    """按本单的清单为一个测试模块合成源码：清单里它的每个编号都有同名的类和方法。
+
+    方法体默认只有一句 skipTest（扫描只看到 skip，不需要清单声明什么）；`bodies` 给 {编号: 方法体} 时用给的那一句。
+    这样合成的树相对真实清单是完整的，再按用例的需要改掉一处。
+    """
+    classes: dict[str, list[str]] = {}
+    for entry in load_json(PKG / "gated_tests.json")["tests"]:
+        parts = entry["id"].split(".")
+        if parts[0] == module:
+            classes.setdefault(parts[1], []).append(parts[2] if len(parts) == 3 else "test_whole_class")
+    lines = ["import os, unittest", ""]
+    for name, methods in classes.items():
+        lines.append(f"class {name}(unittest.TestCase):")
+        for method in methods:
+            body = (bodies or {}).get(f"{module}.{name}.{method}", "self.skipTest('synthetic')")
+            lines += [f"    def {method}(self):", f"        {body}"]
+        lines.append("")
+    return "\n".join(lines)
+
+
+class CatalogueCompletenessTests(Base):
+    """门控清单是否完整，是总装时对着被总装的检出核对的事，不是仓库 CI 的不变量。
+
+    这里的用例都在合成的测试树上跑：扫描与对照（`gate_scan`）、第 11 步的状态、报告、对齐、判定和 `check-catalogue`。
+    仓库里别人的测试文件增删、改名带门控的用例，不会让这些用例变红；它会让下一次总装的第 11 步失败并点名。
+    """
+
+    def tree(self, files: dict[str, str], name: str = "tree") -> Path:
+        root = self.tmp / name
+        root.mkdir()
+        for file, source in files.items():
+            (root / file).write_text(source, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def catalogue(*tests: dict, **exceptions) -> dict:
+        return {"tests": [{"group": "g", **t} for t in tests], "scan_exceptions": exceptions}
+
+    @staticmethod
+    def lone_entry() -> dict:
+        """真实清单里独占一个测试模块、按方法收录、没有声明符号链接的第一条：给它合成一个文件不会牵动别的条目。"""
+        tests = load_json(PKG / "gated_tests.json")["tests"]
+        modules = [t["id"].split(".")[0] for t in tests]
+        return next(t for t in tests if modules.count(t["id"].split(".")[0]) == 1 and t["id"].count(".") == 2
+                    and "symlink" not in t["gate"].split("+") + t.get("silent_gates", []))
+
+    # ---- 扫描与对照（纯函数，清单也是合成的）
+
+    def test_scan_is_complete_when_every_gated_test_seen_is_catalogued_with_what_it_touches(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE, "helper.py": "import os\nos.symlink\n", "test_plain_int4.py": "x = 1\n"})
+        complete = [
+            self.catalogue({"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink"}),
+            self.catalogue({"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink+hardlink"}),  # 几个条件用 + 连起来
+            self.catalogue({"id": NEEDS_BINARY, "gate": "none", "silent_gates": ["PM_ATLAS_BIN"]}, {"id": LINK, "gate": "none", "silent_gates": ["symlink"]}),
+            self.catalogue({"id": f"{SYNTHETIC}.T", "gate": "lean"}),  # 整类收录：类里的用例都算在清单里，不逐条核对门控
+        ]
+        for number, doc in enumerate(complete):
+            with self.subTest(catalogue=number):
+                scan = gate_scan.check_catalogue(doc, tree)
+                self.assertIs(scan["complete"], True)
+                self.assertEqual([scan[k] for k in ("uncatalogued", "undeclared_signs", "ids_not_found", "unreadable_files", "stale_exceptions")],
+                                 [[], [], [], [], []])
+                self.assertEqual((scan["files_scanned"], scan["gated_tests_seen"], scan["catalogue_entries"]), (2, 2, len(doc["tests"])))
+                self.assertEqual((gate_scan.gap_count(scan), gate_scan.scan_gaps(scan)), (0, []))
+        self.assertEqual(scan["schema"], "pm725.assembly.gate-scan/v1")
+        self.assertEqual(scan["scanned"], "tests/test_*.py")  # 只扫 test_*.py：helper.py 不在范围内
+
+    def test_a_gated_test_that_is_not_catalogued_makes_the_catalogue_incomplete_and_is_named(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE})
+        scan = gate_scan.check_catalogue(self.catalogue({"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}), tree)
+        self.assertIs(scan["complete"], False)
+        self.assertEqual(scan["uncatalogued"], [{"id": LINK, "signs": ["symlink"]}])
+        self.assertEqual((scan["undeclared_signs"], gate_scan.gap_count(scan)), ([], 1))
+        self.assertEqual([code for code, _ in gate_scan.scan_gaps(scan)], [f"gated_test_uncatalogued:{LINK}"])
+        nothing = gate_scan.check_catalogue(self.catalogue(), tree)
+        self.assertEqual(nothing["uncatalogued"], [{"id": LINK, "signs": ["symlink"]}, {"id": NEEDS_BINARY, "signs": ["PM_ATLAS_BIN", "skip"]}])
+        self.assertIn(f"UNCATALOGUED {LINK}  signs: symlink", gate_scan.render_text(nothing))
+        self.assertIn("VERDICT incomplete: 门控清单有 2 处不完整", gate_scan.render_text(nothing))
+
+    def test_a_catalogued_test_must_declare_the_binary_or_symlink_it_touches(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE})
+        # 跳过本身不用声明；碰到的二进制和符号链接必须写在 gate 或 silent_gates 里
+        scan = gate_scan.check_catalogue(self.catalogue({"id": NEEDS_BINARY, "gate": "lean"}, {"id": LINK, "gate": "hardlink", "silent_gates": ["PM_MATH_CORE_BIN"]}), tree)
+        self.assertIs(scan["complete"], False)
+        self.assertEqual(scan["undeclared_signs"], [{"id": LINK, "signs": ["symlink"], "declared": ["PM_MATH_CORE_BIN", "hardlink"]},
+                                                    {"id": NEEDS_BINARY, "signs": ["PM_ATLAS_BIN"], "declared": ["lean"]}])
+        self.assertEqual(scan["uncatalogued"], [])
+        self.assertEqual([code for code, _ in gate_scan.scan_gaps(scan)], [f"gated_sign_undeclared:{LINK}", f"gated_sign_undeclared:{NEEDS_BINARY}"])
+        self.assertIn(f"UNDECLARED {NEEDS_BINARY}  signs: PM_ATLAS_BIN  declared: lean", gate_scan.render_text(scan))
+
+    def test_catalogued_ids_that_a_present_test_file_does_not_define_are_listed(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE})
+        entries = [{"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink"},
+                   {"id": f"{SYNTHETIC}.T.test_renamed", "gate": "lean"}, {"id": f"{SYNTHETIC}.Gone", "gate": "lean"},
+                   {"id": "test_not_merged_yet_int4.T.test_x", "gate": "lean"}]  # 测试文件不在：模块还没合入，不算找不到
+        scan = gate_scan.check_catalogue(self.catalogue(*entries), tree)
+        self.assertEqual(scan["ids_not_found"], [f"{SYNTHETIC}.Gone", f"{SYNTHETIC}.T.test_renamed"])
+        self.assertIs(scan["complete"], False)
+        self.assertEqual([code for code, _ in gate_scan.scan_gaps(scan)],
+                         [f"gated_catalogue_id_not_found:{SYNTHETIC}.Gone", f"gated_catalogue_id_not_found:{SYNTHETIC}.T.test_renamed"])
+        self.assertIn(f"ID-NOT-FOUND {SYNTHETIC}.T.test_renamed", gate_scan.render_text(scan))
+        # 方法定义在同一个文件的基类里：算在
+        inherited = self.tree({f"{SYNTHETIC}.py": "import unittest\n\nclass Shared:\n    def test_shared(self):\n        pass\n\n"
+                                                  "class T(Shared, unittest.TestCase):\n    pass\n"}, "inherited")
+        self.assertEqual(gate_scan.check_catalogue(self.catalogue({"id": f"{SYNTHETIC}.T.test_shared", "gate": "lean"}), inherited)["ids_not_found"], [])
+
+    def test_exceptions_are_data_with_reasons_and_stale_ones_are_reported_without_changing_the_verdict(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE, "test_fakes_int4.py": SYNTHETIC_SOURCE})
+        why = "合成例外：断言与有没有二进制无关"
+        entries = [{"id": NEEDS_BINARY, "gate": "platform:posix"}]
+        doc = self.catalogue(*entries, excluded_files=[{"file": "test_fakes_int4.py", "reason": why}],
+                             seen_but_not_gated=[{"id": LINK, "reason": why}],
+                             stand_in_binary=[{"id": NEEDS_BINARY, "signs": ["PM_ATLAS_BIN"], "reason": why}])
+        scan = gate_scan.check_catalogue(doc, tree)
+        self.assertEqual((scan["complete"], scan["stale_exceptions"], scan["files_scanned"], scan["files_excluded"], scan["gated_tests_seen"]),
+                         (True, [], 1, ["test_fakes_int4.py"], 2))
+        self.assertEqual(scan["exceptions"], {"excluded_files": 1, "seen_but_not_gated": 1, "stand_in_binary": 1})
+        # 没有例外时，同一棵树不完整：两个文件各一条清单外的用例，另有一处没有声明的二进制
+        bare = gate_scan.check_catalogue(self.catalogue(*entries), tree)
+        self.assertEqual(([x["id"] for x in bare["uncatalogued"]], [x["id"] for x in bare["undeclared_signs"]]),
+                         ([f"test_fakes_int4.T.test_link", f"test_fakes_int4.T.test_needs_binary", LINK], [NEEDS_BINARY]))
+        # 对不上的例外条目：只记录，结论不变
+        stale = self.catalogue(*entries, {"id": LINK, "gate": "symlink"},
+                               seen_but_not_gated=[{"id": f"{SYNTHETIC}.T.test_plain", "reason": why},      # 文件在，扫描在它上面看不到迹象
+                                                   {"id": f"{SYNTHETIC}.T.test_gone", "reason": why},       # 文件在，用例已经没有了
+                                                   {"id": "test_not_merged_yet_int4.T.test_x", "reason": why}],  # 文件不在：不算过期
+                               stand_in_binary=[{"id": NEEDS_BINARY, "signs": ["PM_ATLAS_BIN", "PM_MATH_CORE_BIN"], "reason": why},
+                                                {"id": f"{SYNTHETIC}.T.test_elsewhere", "signs": ["PM_ATLAS_BIN"], "reason": why}],
+                               excluded_files=[{"file": "test_fakes_int4.py", "reason": why}])
+        got = gate_scan.check_catalogue(stale, tree)
+        self.assertIs(got["complete"], True)
+        self.assertEqual(got["stale_exceptions"], [
+            {"id": f"{SYNTHETIC}.T.test_gone", "list": "seen_but_not_gated", "problem": "not_seen_by_scan"},
+            {"id": f"{SYNTHETIC}.T.test_plain", "list": "seen_but_not_gated", "problem": "not_seen_by_scan"},
+            {"id": f"{SYNTHETIC}.T.test_elsewhere", "list": "stand_in_binary", "problem": "not_in_catalogue"},
+            {"id": f"{SYNTHETIC}.T.test_elsewhere", "list": "stand_in_binary", "problem": "not_seen_by_scan"},
+            {"id": NEEDS_BINARY, "list": "stand_in_binary", "problem": "sign_not_seen_by_scan"}])
+        self.assertEqual((gate_scan.gap_count(got), gate_scan.scan_gaps(got)), (0, []))
+        text = gate_scan.render_text(got)
+        self.assertIn(f"STALE-EXCEPTION seen_but_not_gated {SYNTHETIC}.T.test_gone: not_seen_by_scan", text)
+        self.assertIn("只提示，不影响结论", text)
+        self.assertIn("VERDICT complete", text)
+        # 例外必须成形并带理由；写坏了是错误，不当成“没有例外”
+        broken = [{"seen_but_not_gated": [{"id": LINK}]}, {"seen_but_not_gated": [{"id": LINK, "reason": "  "}]},
+                  {"seen_but_not_gated": [LINK]}, {"seen_but_not_gated": {LINK: why}},
+                  {"seen_but_not_gated": [{"id": LINK, "reason": why}, {"id": LINK, "reason": why}]},
+                  {"excluded_files": [{"id": "test_fakes_int4.py", "reason": why}]},
+                  {"stand_in_binary": [{"id": NEEDS_BINARY, "reason": why}]},
+                  {"stand_in_binary": [{"id": NEEDS_BINARY, "signs": ["symlink"], "reason": why}]}]
+        for number, exceptions in enumerate(broken):
+            with self.subTest(broken=number):
+                with self.assertRaises(ValueError):
+                    gate_scan.check_catalogue(self.catalogue(*entries, **exceptions), tree)
+        with self.assertRaises(ValueError):
+            gate_scan.check_catalogue({"tests": [], "scan_exceptions": []}, tree)
+        self.assertEqual(gate_scan.scan_exceptions({"tests": []}), ({}, {}, {}))  # 没有这一块：没有例外
+
+    def test_a_not_gated_exception_covers_only_the_signs_it_names(self) -> None:
+        """`seen_but_not_gated` 写了 `signs` 的条目只豁免那几项：这条用例后来多出跳过或符号链接，多出的照样报出来。"""
+        why = "合成例外：断言与有没有二进制无关"
+        source = SYNTHETIC_SOURCE + "    def test_placeholder(self):\n        os.environ.get('PM_ATLAS_BIN')\n"
+        placeholder = f"{SYNTHETIC}.T.test_placeholder"
+        entries = [{"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink"}]
+        bound = self.catalogue(*entries, seen_but_not_gated=[{"id": placeholder, "signs": ["PM_ATLAS_BIN"], "reason": why}])
+        before = gate_scan.check_catalogue(bound, self.tree({f"{SYNTHETIC}.py": source}, "before"))
+        self.assertEqual((before["complete"], before["uncatalogued"], before["stale_exceptions"]), (True, [], []))
+        # 这条用例后来加了一句真的跳过，又开始建符号链接：多出的两项迹象不在豁免里
+        grown = source.replace("os.environ.get('PM_ATLAS_BIN')\n", "if not os.environ.get('PM_ATLAS_BIN'):\n            self.skipTest('x')\n        os.symlink('a', 'b')\n")
+        after_tree = self.tree({f"{SYNTHETIC}.py": grown}, "after")
+        after = gate_scan.check_catalogue(bound, after_tree)
+        self.assertIs(after["complete"], False)
+        self.assertEqual(after["uncatalogued"], [{"id": placeholder, "signs": ["skip", "symlink"]}])
+        self.assertEqual([code for code, _ in gate_scan.scan_gaps(after)], [f"gated_test_uncatalogued:{placeholder}"])
+        self.assertIn(f"UNCATALOGUED {placeholder}  signs: skip, symlink", gate_scan.render_text(after))
+        # 不写 signs 的条目照旧整条豁免（旧写法）：同一处改动它看不出来
+        unbound = self.catalogue(*entries, seen_but_not_gated=[{"id": placeholder, "reason": why}])
+        self.assertEqual(gate_scan.check_catalogue(unbound, after_tree)["uncatalogued"], [])
+        self.assertEqual(gate_scan.excused_signs(unbound), {placeholder: None})
+        self.assertEqual(gate_scan.excused_signs(bound), {placeholder: {"PM_ATLAS_BIN"}})
+        # 豁免的迹象扫描已经看不到（用例不再碰这个变量）：例外过期，只提示
+        gone = self.tree({f"{SYNTHETIC}.py": source.replace("os.environ.get('PM_ATLAS_BIN')\n", "self.skipTest('x')\n")}, "gone")
+        stale = gate_scan.check_catalogue(bound, gone)
+        self.assertEqual(stale["stale_exceptions"], [{"id": placeholder, "list": "seen_but_not_gated", "problem": "sign_not_seen_by_scan"}])
+        self.assertEqual(stale["uncatalogued"], [{"id": placeholder, "signs": ["skip"]}])  # 剩下的那句跳过不在豁免里
+        # 用例同时在清单里：豁免之外的迹象按清单的声明核对
+        listed = self.catalogue(*entries, {"id": placeholder, "gate": "hardlink"},
+                                seen_but_not_gated=[{"id": placeholder, "signs": ["PM_ATLAS_BIN"], "reason": why}])
+        got = gate_scan.check_catalogue(listed, after_tree)
+        self.assertEqual((got["uncatalogued"], got["undeclared_signs"]),
+                         ([], [{"id": placeholder, "signs": ["symlink"], "declared": ["hardlink"]}]))
+        # signs 写坏了是错误
+        for number, signs in enumerate(([], "PM_ATLAS_BIN", ["lean"], ["PM_ATLAS_BIN", "PM_ATLAS_BIN"], [1], {"PM_ATLAS_BIN": True})):
+            with self.subTest(broken=number):
+                with self.assertRaises(ValueError):
+                    gate_scan.check_catalogue(self.catalogue(*entries, seen_but_not_gated=[{"id": placeholder, "signs": signs, "reason": why}]), after_tree)
+        # 本单自己的清单：每一条都写了 signs（没有整条豁免的）
+        shipped = gate_scan.excused_signs(load_json(PKG / "gated_tests.json"))
+        self.assertEqual(len(shipped), 4)
+        self.assertTrue(all(signs == {"PM_ATLAS_BIN"} for signs in shipped.values()), shipped)
+
+    def test_catalogue_ids_whose_test_file_is_absent_are_listed_and_an_empty_scan_is_not_proof(self) -> None:
+        """`check-catalogue` 只做扫描，没有探针兜着：没有东西可对时不报“完整”，退出码不是 0。"""
+        entries = [{"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink"}]
+        absent = [{"id": "test_not_here_int4.T.test_x", "gate": "lean"}, {"id": "test_also_not_here_int4.Whole", "gate": "lean"}]
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE})
+        full = gate_scan.check_catalogue(self.catalogue(*entries), tree)
+        self.assertEqual((full["ids_without_test_file"], full["complete"], gate_scan.confirmed_complete(full)), ([], True, True))
+        # 清单里有编号所在的文件不在：complete 不变（总装时由探针逐条记 test_not_on_this_sha），但单凭扫描不算核对过
+        partial = gate_scan.check_catalogue(self.catalogue(*entries, *absent), tree)
+        self.assertEqual(partial["ids_without_test_file"], ["test_also_not_here_int4.Whole", "test_not_here_int4.T.test_x"])
+        self.assertEqual((partial["complete"], partial["ids_not_found"], gate_scan.scan_gaps(partial)), (True, [], []))
+        self.assertIs(gate_scan.confirmed_complete(partial), False)
+        text = gate_scan.render_text(partial)
+        self.assertIn("NO-TEST-FILE test_not_here_int4.T.test_x", text)
+        self.assertIn("VERDICT incomplete: 清单里有 2 个编号所在的测试文件不在扫描的目录里", text)
+        self.assertNotIn("VERDICT complete", text)
+        # 读不了的文件是“在”的：它已经按读不了报过，不再算成文件不在
+        unreadable = self.tree({f"{SYNTHETIC}.py": "def broken(:\n"}, "unreadable")
+        got = gate_scan.check_catalogue(self.catalogue(*entries), unreadable)
+        self.assertEqual((got["ids_without_test_file"], got["unreadable_files"], got["complete"]), ([], [f"{SYNTHETIC}.py"], False))
+        # 空目录、没有 test_*.py 的目录、文件全在不扫描名单里：一个文件都没有扫描到
+        empty = self.tree({}, "empty")
+        unrelated = self.tree({"helper.py": "x = 1\n", "notes.md": "x\n"}, "unrelated")
+        excluded_only = self.catalogue(excluded_files=[{"file": f"{SYNTHETIC}.py", "reason": "合成例外：整个文件不扫描"}])
+        for name, doc, where in (("empty", self.catalogue(*entries), empty), ("unrelated", self.catalogue(*entries), unrelated),
+                                 ("no_entries", self.catalogue(), empty), ("all_excluded", excluded_only, tree)):
+            with self.subTest(tree=name):
+                scan = gate_scan.check_catalogue(doc, where)
+                self.assertEqual((scan["files_scanned"], scan["complete"], gate_scan.confirmed_complete(scan)), (0, True, False))
+                text = gate_scan.render_text(scan)
+                self.assertNotIn("VERDICT complete", text)
+                if not scan["ids_without_test_file"]:
+                    self.assertIn("VERDICT incomplete: 一个测试文件都没有扫描到", text)
+        # 命令行：退出码 1，文字里写明扫描的是哪个目录；--json 仍是那一块，不含路径
+        both, listed = self.tmp / "both.json", self.tmp / "listed.json"
+        write_json(both, self.catalogue(*entries))
+        write_json(listed, self.catalogue(*entries, *absent))
+        for name, argv, sentence in (("empty", ["--tests-dir", str(empty), "--catalogue", str(both)], "一个测试文件都没有扫描到"),
+                                     ("unrelated", ["--tests-dir", str(unrelated), "--catalogue", str(both)], "一个测试文件都没有扫描到"),
+                                     ("absent_file", ["--tests-dir", str(tree), "--catalogue", str(listed)], "2 个编号所在的测试文件不在扫描的目录里")):
+            with self.subTest(cli=name):
+                code, out, err = self.check(*argv)
+                self.assertEqual((code, err), (1, ""))
+                self.assertIn(f"VERDICT incomplete: ", out)
+                self.assertIn(sentence, out)
+                self.assertNotIn("VERDICT complete", out)
+                self.assertEqual(out.splitlines()[0], f"tests dir: {argv[1]}")
+                code, out, _ = self.check(*argv, "--json")
+                self.assertEqual(code, 1)
+                self.assertNotIn(str(self.tmp), out)
+                self.assertEqual(json.loads(out), gate_scan.check_catalogue(load_json(Path(argv[3])), Path(argv[1])))
+        code, out, _ = self.check("--tests-dir", str(tree), "--catalogue", str(both))
+        self.assertEqual((code, out.splitlines()[0]), (0, f"tests dir: {tree}"))
+        # 没有这一项的旧扫描结果仍然读得了（按没有这样的编号读）
+        old = {k: v for k, v in full.items() if k != "ids_without_test_file"}
+        self.assertEqual((gate_scan.scan_gaps(old), gate_scan.confirmed_complete(old)), ([], True))
+        self.assertIn("VERDICT complete", gate_scan.render_text(old))
+
+    def test_a_test_file_that_cannot_be_read_is_never_taken_as_having_no_gated_tests(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE, "test_broken_int4.py": "class T(:\n    pass\n"})
+        (tree / "test_binary_int4.py").write_bytes(b"x = '\xff\xfe'\n")
+        doc = self.catalogue({"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink"},
+                             {"id": "test_broken_int4.T.test_x", "gate": "lean"})
+        scan = gate_scan.check_catalogue(doc, tree)
+        self.assertEqual((scan["complete"], scan["unreadable_files"], scan["files_scanned"]), (False, ["test_binary_int4.py", "test_broken_int4.py"], 1))
+        self.assertEqual(scan["ids_not_found"], [])  # 读不了的文件里有没有那个编号，不知道；已经按读不了记了一次
+        self.assertEqual([code for code, _ in gate_scan.scan_gaps(scan)],
+                         ["gated_scan_file_unreadable:test_binary_int4.py", "gated_scan_file_unreadable:test_broken_int4.py"])
+        self.assertIn("UNREADABLE test_broken_int4.py", gate_scan.render_text(scan))
+        with self.assertRaises(OSError):
+            gate_scan.check_catalogue(doc, tree / "no-such-directory")
+
+    def test_scan_output_is_sorted_path_free_and_changes_when_the_tree_changes(self) -> None:
+        names = ["test_b_int4.py", "test_a_int4.py", "test_c_int4.py"]
+        one = self.tree({name: SYNTHETIC_SOURCE for name in names}, "one")
+        two = self.tree({name: SYNTHETIC_SOURCE for name in reversed(names)}, "two")
+        first, second = gate_scan.check_catalogue(self.catalogue(), one), gate_scan.check_catalogue(self.catalogue(), two)
+        self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+        ids = [x["id"] for x in first["uncatalogued"]]
+        self.assertEqual((ids, len(ids)), (sorted(ids), 6))
+        self.assertTrue(all(x["signs"] == sorted(x["signs"]) for x in first["uncatalogued"]))
+        text = json.dumps(first, ensure_ascii=False)
+        for needle in (str(self.tmp), self.tmp.as_posix(), "one"):
+            self.assertNotIn(needle, text)
+        # 同样的三份清单、不同的测试树：摘要不同，两份报告因此对不上
+        (two / "test_c_int4.py").write_text(SYNTHETIC_SOURCE.replace("os.symlink('a', 'b')", "os.environ['PM_PARITY_LAB_BIN']"), encoding="utf-8")
+        changed = gate_scan.check_catalogue(self.catalogue(), two)
+        self.assertNotEqual(changed["seen_sha256"], first["seen_sha256"])
+        self.assertEqual(changed["gated_tests_seen"], first["gated_tests_seen"])
+
+    def test_scan_results_that_are_missing_or_inconsistent_are_unreadable_not_complete(self) -> None:
+        good = gate_scan.check_catalogue(self.catalogue(), self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}))
+        self.assertEqual(len(gate_scan.scan_gaps(good)), 2)
+        cases = [None, {}, [], "complete", {**good, "schema": "other"}, {**good, "complete": True}, {**good, "complete": "no"},
+                 {k: v for k, v in good.items() if k != "ids_not_found"}, {**good, "uncatalogued": None}, {**good, "uncatalogued": ["x"]},
+                 {**good, "uncatalogued": [{"id": "x"}]}, {**good, "unreadable_files": [1]}, {**good, "uncatalogued": [], "complete": False},
+                 {k: v for k, v in good.items() if k != "stale_exceptions"}]
+        for number, scan in enumerate(cases):
+            with self.subTest(case=number):
+                self.assertIsNone(gate_scan.scan_gaps(scan))
+
+    # ---- 第 11 步、报告、对齐、判定（假进程；测试树是合成的，清单是本单自己的那一份）
+
+    def decisions(self, rep: dict, rerun: dict | None = None) -> dict:
+        got = decide.decide(rep, DecideTests.met(rep, rerun), rerun, DecideTests.DAY, today=DecideTests.DAY)
+        return {name: (s["decision"], [b["code"] for b in s["blockers"]]) for name, s in got["sessions"].items()}
+
+    def test_a_complete_catalogue_is_recorded_in_the_report_and_the_step_passes(self) -> None:
+        lone = self.lone_entry()
+        module = lone["id"].split(".")[0]
+        for name, tests in (("empty", {}), ("consistent", {f"{module}.py": synthetic_module(module), "test_plain_int4.py": "x = 1\n"})):
+            with self.subTest(tree=name):
+                rep = self.world(name, tests=tests).report("r")
+                got = self.assert_step(rep, "tests.gated", "passed")
+                scan = got["outputs"]["catalogue_scan"]
+                self.assertEqual((scan["complete"], scan["files_scanned"], scan["gated_tests_seen"]), (True, len(tests), 1 if tests else 0))
+                self.assertEqual(gate_scan.scan_gaps(scan), [])
+                self.assertEqual(rep["deterministic"]["totals"]["gated_catalogue_scan"],
+                                 {"complete": True, "files_scanned": len(tests), "gated_tests_seen": 1 if tests else 0, "uncatalogued": 0,
+                                  "undeclared_signs": 0, "ids_not_found": 0, "unreadable_files": 0, "stale_exceptions": 0})
+                self.assertEqual(report.exit_code_for(rep), 0)
+                # 0.8.0 起报告多了扫描这一块；0.9.0 改的是 INT-2、INT-3 的步骤；0.10.0 起扫描结果多了 ids_without_test_file；
+                # 0.11.0 起跳过的次数与被跳过的用例数分开报，探针一条用例只写一条结果；
+                # 0.12.0 起文档字符串那一行不当开头行读，旧写法里接在同一行的开头行认得出，INT-3 一条用例的 gate 多了硬链接
+                self.assertEqual(rep["deterministic"]["tool_version"], "pm725-assembly/0.12.0")
+                # 合成的树里只有一个测试模块：清单里别的编号所在的文件都不在。这不改“完整”，报告逐条写明
+                absent = scan["ids_without_test_file"]
+                self.assertEqual(len(absent), len(load_json(PKG / "gated_tests.json")["tests"]) - (1 if tests else 0))
+                self.assertNotIn(lone["id"], absent if tests else [])
+                self.assertIs(gate_scan.confirmed_complete(scan), False)  # 只凭这一遍扫描不能说完整；这一步通过靠的是探针逐条的结果
+                text = report.render_markdown(rep)
+                self.assertIn("门控清单完整性扫描（静态读 `tests/test_*.py`，不执行测试）", text)
+                self.assertIn("清单完整性扫描（`tests/test_*.py`，按清单不扫描：无）：完整。", text)
+                self.assertNotIn("不完整", text)
+                self.assertEqual("一个测试文件都没有扫描到：没有东西可对" in text, not tests)  # 空树上的“完整”在报告里注明是空的
+                self.assertIn(f"清单里的编号所在的测试文件不在本检出（不改上面的结论；逐条见上表的 `test_not_on_this_sha`）`{absent[0]}`", text)
+        self.assertEqual(self.decisions(rep, self.world("again", tests=tests).report("r", role="rerunner"))["offline_single_round"], ("go", []))
+
+    def test_an_uncatalogued_gated_test_fails_the_step_even_when_every_catalogued_test_passed(self) -> None:
+        rep = self.world(tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}).report("r")
+        got = self.assert_step(rep, "tests.gated", "failed", "gated_catalogue_incomplete:2")
+        self.assertIn("门控测试清单不完整", got["reason"])
+        self.assertIn("2 处", got["reason"])
+        counts = got["outputs"]["counts"]
+        self.assertEqual((counts["failed"], counts["skipped"], counts["not_available"], counts["passed"]), (0, 0, 0, counts["total"]))
+        self.assertEqual(got["outputs"]["catalogue_scan"]["uncatalogued"],
+                         [{"id": LINK, "signs": ["symlink"]}, {"id": NEEDS_BINARY, "signs": ["PM_ATLAS_BIN", "skip"]}])
+        self.assertEqual(rep["deterministic"]["totals"]["gated_catalogue_scan"]["uncatalogued"], 2)
+        self.assertIs(rep["deterministic"]["totals"]["gated_catalogue_scan"]["complete"], False)
+        self.assertEqual(report.exit_code_for(rep), 1)
+        self.assertEqual([s["id"] for s in rep["deterministic"]["steps"] if s["status"] != "passed"], ["tests.gated"])
+        text = report.render_markdown(rep)
+        self.assertIn(f"- **清单外的带门控用例** `{LINK}`：扫描看到 `symlink`", text)
+        self.assertIn("**不完整，共 2 处", text)
+        self.assertIn("**不完整**：清单外的带门控用例 2 条", text)
+        # 判定：步骤失败是负面事实，另把每一条点名；有没有复跑报告、门禁怎么填，都到不了 go
+        rerun = self.world("b", tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}).report("r", role="rerunner")
+        for name, (decision, codes) in self.decisions(rep, rerun).items():
+            with self.subTest(session=name):
+                self.assertEqual(decision, "no_go")
+                self.assertEqual(codes, ["step_failed:tests.gated", f"gated_test_uncatalogued:{LINK}", f"gated_test_uncatalogued:{NEEDS_BINARY}",
+                                         "rerun_comparison_has_gaps"])  # 复跑一方同样失败：字段一致，但这一步两边都没有通过
+        # 清单里的用例另有没跑的：原因代码仍是清单不完整（失败压过“没跑”），没跑的照样逐条在 outputs 里
+        first = load_json(PKG / "gated_tests.json")["tests"][0]["id"]
+        both = self.world("both", tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE},
+                          tweak={"test_outcomes": {first: {"outcome": "skipped", "message": "PM_ATLAS_BIN 未设置"}}}).report("r")
+        self.assertEqual(self.assert_step(both, "tests.gated", "failed", "gated_catalogue_incomplete:2")["outputs"]["counts"]["skipped"], 1)
+
+    def test_an_undeclared_sign_on_a_catalogued_test_fails_the_step(self) -> None:
+        lone = self.lone_entry()
+        module = lone["id"].split(".")[0]
+        source = synthetic_module(module, {lone["id"]: "os.symlink('a', 'b')"})
+        rep = self.world(tests={f"{module}.py": source}).report("r")
+        got = self.assert_step(rep, "tests.gated", "failed", "gated_catalogue_incomplete:1")
+        declared = sorted(set(lone["gate"].split("+")) | set(lone.get("silent_gates", [])))
+        self.assertEqual(got["outputs"]["catalogue_scan"]["undeclared_signs"], [{"id": lone["id"], "signs": ["symlink"], "declared": declared}])
+        self.assertEqual(rep["deterministic"]["totals"]["gated_catalogue_scan"]["undeclared_signs"], 1)
+        self.assertIn(f"- **清单没有声明的门控** `{lone['id']}`：碰到 `symlink`", report.render_markdown(rep))
+        self.assertEqual(self.decisions(rep)["paid_three_arm"][0], "no_go")
+        self.assertIn(f"gated_sign_undeclared:{lone['id']}", self.decisions(rep)["paid_three_arm"][1])
+
+    def test_a_catalogued_id_missing_from_its_file_keeps_test_id_not_found_and_is_also_listed_by_the_scan(self) -> None:
+        lone = self.lone_entry()
+        module = lone["id"].split(".")[0]
+        tests = {f"{module}.py": "import unittest\n\nclass Other(unittest.TestCase):\n    def test_x(self):\n        pass\n"}
+        # 探针如实报 id_not_found：原因代码照旧是 tests_failed，扫描结果一并写在输出里
+        probed = self.world("probed", tests=tests, tweak={"test_outcomes": {lone["id"]: {"outcome": "id_not_found", "message": "no such test"}}}).report("r")
+        got = self.assert_step(probed, "tests.gated", "failed", "tests_failed:1")
+        self.assertEqual(next(t for t in got["outputs"]["tests"] if t["id"] == lone["id"])["reason_code"], "test_id_not_found")
+        self.assertEqual(got["outputs"]["catalogue_scan"]["ids_not_found"], [lone["id"]])
+        codes = self.decisions(probed)["two_round"][1]
+        self.assertLess({"step_failed:tests.gated", f"gated_catalogue_id_not_found:{lone['id']}"}, set(codes))
+        # 探针若没有报（这里的假探针默认报 ok），静态扫描仍然让这一步失败
+        static = self.world("static", tests=tests).report("r")
+        self.assert_step(static, "tests.gated", "failed", "gated_catalogue_incomplete:1")
+        self.assertIn(f"- **文件里找不到的清单编号** `{lone['id']}`", report.render_markdown(static))
+
+    def test_stale_exceptions_are_recorded_and_shown_but_do_not_fail_the_step_or_block_a_decision(self) -> None:
+        excused = next(iter(gate_scan.scan_exceptions(load_json(PKG / "gated_tests.json"))[1]))
+        module = excused.split(".")[0]
+        tests = {f"{module}.py": synthetic_module(module)}  # 清单里这个模块的编号都在，例外清单点名的那条用例不在
+        rep = self.world("a", tests=tests).report("r")
+        got = self.assert_step(rep, "tests.gated", "passed")
+        scan = got["outputs"]["catalogue_scan"]
+        self.assertIs(scan["complete"], True)
+        self.assertIn({"id": excused, "list": "seen_but_not_gated", "problem": "not_seen_by_scan"}, scan["stale_exceptions"])
+        self.assertEqual(rep["deterministic"]["totals"]["gated_catalogue_scan"]["stale_exceptions"], len(scan["stale_exceptions"]))
+        self.assertEqual(report.exit_code_for(rep), 0)
+        text = report.render_markdown(rep)
+        self.assertIn(f"- 例外清单里对不上的条目（只提示，不改状态）`{excused}`（`seen_but_not_gated`）", text)
+        self.assertIn(f"例外清单里对不上的条目 {len(scan['stale_exceptions'])} 条（只提示）", text)
+        rerun = self.world("b", tests=tests).report("r", role="rerunner")
+        self.assertEqual(self.decisions(rep, rerun)["offline_single_round"], ("go", []))
+        # 只提示不等于看不见：另一份报告没有这几条时，两份对不上
+        clean = self.world("c").report("r", role="rerunner")
+        got = compare.compare_reports(rep, clean)
+        self.assertEqual(got["verdict"], "mismatch")
+        self.assertIn("totals.gated_catalogue_scan.stale_exceptions", {m["path"] for m in got["mismatches"]})
+
+    def test_the_scan_is_recorded_when_the_probe_itself_breaks_and_absent_when_the_step_does_not_run(self) -> None:
+        broken = self.world("broken", tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE},
+                            tweak={"after": {"gated-tests.json": exits(1)}}).report("r")
+        got = self.assert_step(broken, "tests.gated", "failed", "nonzero_exit:1")
+        self.assertEqual(list(got["outputs"]), ["catalogue_scan"])
+        self.assertEqual(broken["deterministic"]["totals"]["gated_catalogue_scan"]["uncatalogued"], 2)
+        self.assertIn(f"gated_test_uncatalogued:{LINK}", self.decisions(broken)["offline_single_round"][1])
+        # 扫描自己做不了（测试目录不在）：这一步失败，不当成“清单完整”
+        world = self.world("nodir")
+        world.tests_dir.rmdir()
+        missing = world.report("r")
+        self.assert_step(missing, "tests.gated", "failed", "output_unparseable")
+        self.assertIsNone(missing["deterministic"]["totals"]["gated_catalogue_scan"])
+        self.assertIn("gated_catalogue_scan_unreadable", self.decisions(missing)["offline_single_round"][1])
+        # 报告不把它写成“第 11 步没有执行”：这一步执行了并且失败，扫描没有做成，原文在本机段
+        text = report.render_markdown(missing)
+        self.assertIn("门控清单完整性扫描：**没有做成**（第 11 步执行了，状态 failed，`output_unparseable`", text)
+        self.assertIn("没有逐条结果：这一步执行了，状态 failed", text)
+        self.assertNotIn("未运行（第 11 步没有执行）", text)
+        self.assertNotIn("未执行：failed", text)
+        self.assertIn("tests", missing["local"]["steps"]["tests.gated"]["parse_error"])
+        # 第 11 步没有执行（嵌套运行、--only）：没有扫描结果，报告写明没有核对
+        for name, kwargs in (("nested", {"nested": True}), ("only", {"only": ["atlas.index"]})):
+            with self.subTest(run=name):
+                rep = self.world(name, tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}).report("r", **kwargs)
+                self.assertEqual(self.step(rep, "tests.gated")["status"], "skipped")
+                self.assertEqual(self.step(rep, "tests.gated")["outputs"], {})
+                self.assertIsNone(rep["deterministic"]["totals"]["gated_catalogue_scan"])
+                self.assertIn("门控清单完整性扫描：未运行（第 11 步没有执行）；清单是否完整没有核对", report.render_markdown(rep))
+                codes = self.decisions(rep)["offline_single_round"][1]
+                self.assertIn("step_skipped:tests.gated", codes)
+                self.assertNotIn("gated_catalogue_scan_unreadable", codes)  # 已有步骤自己的阻塞项
+
+    def test_reports_with_different_scan_results_do_not_compare_as_matching(self) -> None:
+        complete = self.world("a").report("r")
+        incomplete = self.world("b", tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}).report("r", role="rerunner")
+        got = compare.compare_reports(complete, incomplete)
+        self.assertEqual(got["verdict"], "mismatch")
+        paths = {m["path"]: (m["a"], m["b"]) for m in got["mismatches"]}
+        self.assertEqual(paths["steps[tests.gated].outputs.catalogue_scan.complete"], (True, False))
+        self.assertEqual(paths["steps[tests.gated].status"], ("passed", "failed"))
+        self.assertEqual(paths["totals.gated_catalogue_scan.uncatalogued"], (0, 2))
+        self.assertEqual(paths[f"steps[tests.gated].outputs.catalogue_scan.uncatalogued[{LINK}].id"], ("<absent>", LINK))
+        # 两边都不完整、缺的是同一批：字段一致，但这一步两边都失败，是带缺口的一致，不是 match
+        same = compare.compare_reports(self.world("c", tests={f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}).report("r"), incomplete)
+        self.assertEqual((same["verdict"], [g["step"] for g in same["gaps"]]), ("match_with_gaps", ["tests.gated"]))
+        # 两边都完整，但测试树不同（一边多一个文件，里面没有带门控的用例）：计数不同，同样对不上
+        lone = self.lone_entry()
+        module = lone["id"].split(".")[0]
+        other = self.world("d", tests={f"{module}.py": synthetic_module(module)}).report("r", role="rerunner")
+        self.assert_step(other, "tests.gated", "passed")
+        got = compare.compare_reports(complete, other)
+        self.assertEqual(got["verdict"], "mismatch")
+        self.assertLessEqual({"steps[tests.gated].outputs.catalogue_scan.seen_sha256", "steps[tests.gated].outputs.catalogue_scan.files_scanned"},
+                             {m["path"] for m in got["mismatches"]})
+
+    def test_decide_never_reads_a_missing_or_doctored_scan_as_a_complete_catalogue(self) -> None:
+        def doctored(name: str, change, **world) -> dict:
+            rep = self.world(name, **world).report("r")
+            change(self.step(rep, "tests.gated"))
+            return reseal(rep)
+
+        # 0.8.0 之前的工具出的报告没有这一块：第 11 步通过也不算核对过
+        old = doctored("old", lambda step: step["outputs"].pop("catalogue_scan"))
+        self.assertEqual(self.decisions(old)["offline_single_round"], ("conditional", ["gated_catalogue_scan_unreadable", "no_independent_rerun_report"]))
+        rerun = copy.deepcopy(old)
+        rerun["role"] = "rerunner"
+        rerun["local"]["steps"]["tests.gated"]["duration_ms"] += 1  # 不是同一次运行的副本
+        self.assertEqual(self.decisions(old, reseal(rerun))["offline_single_round"], ("conditional", ["gated_catalogue_scan_unreadable"]))
+        # 扫描说不完整、步骤却写成通过（改完重算的报告）：每一条照样挡住
+        tests = {f"{SYNTHETIC}.py": SYNTHETIC_SOURCE}
+        passed = doctored("passed", lambda step: step.update(status="passed", reason_code=None, reason=None), tests=tests)
+        decision, codes = self.decisions(passed)["public_network"]
+        self.assertEqual(decision, "conditional")
+        self.assertLess({f"gated_test_uncatalogued:{LINK}", f"gated_test_uncatalogued:{NEEDS_BINARY}"}, set(codes))
+        # 只把 complete 改成 true、清单还留着：对不上，按读不出处理
+        flipped = doctored("flipped", lambda step: (step.update(status="passed", reason_code=None, reason=None),
+                                                   step["outputs"]["catalogue_scan"].update(complete=True)), tests=tests)
+        self.assertIn("gated_catalogue_scan_unreadable", self.decisions(flipped)["public_network"][1])
+        text = decide.render_markdown(decide.decide(old, DecideTests.met(old), None, DecideTests.DAY))
+        self.assertIn("gated_catalogue_scan_unreadable", text)
+
+    # ---- check-catalogue（真实的命令行入口，合成的测试树与清单）
+
+    def check(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["check-catalogue", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_check_catalogue_exits_0_when_complete_1_when_incomplete_and_2_on_unusable_input(self) -> None:
+        tree = self.tree({f"{SYNTHETIC}.py": SYNTHETIC_SOURCE})
+        complete, partial, stale = self.tmp / "complete.json", self.tmp / "partial.json", self.tmp / "stale.json"
+        entries = [{"id": NEEDS_BINARY, "gate": "PM_ATLAS_BIN"}, {"id": LINK, "gate": "symlink"}]
+        write_json(complete, self.catalogue(*entries))
+        write_json(partial, self.catalogue(entries[0]))
+        write_json(stale, self.catalogue(*entries, seen_but_not_gated=[{"id": f"{SYNTHETIC}.T.test_gone", "reason": "合成例外：用例已经没有了"}]))
+        code, out, err = self.check("--tests-dir", str(tree), "--catalogue", str(complete))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("VERDICT complete", out)
+        self.assertIn("没有执行任何测试", out)
+        code, out, _ = self.check("--tests-dir", str(tree), "--catalogue", str(partial))
+        self.assertEqual(code, 1)
+        self.assertIn(f"UNCATALOGUED {LINK}  signs: symlink", out)
+        self.assertIn("VERDICT incomplete: 门控清单有 1 处不完整", out)
+        # 对不上的例外只打印，不改退出码
+        code, out, _ = self.check("--tests-dir", str(tree), "--catalogue", str(stale))
+        self.assertEqual(code, 0)
+        self.assertIn(f"STALE-EXCEPTION seen_but_not_gated {SYNTHETIC}.T.test_gone", out)
+        # --json 打印的就是第 11 步写进报告的那一块
+        code, out, _ = self.check("--tests-dir", str(tree), "--catalogue", str(partial), "--json")
+        self.assertEqual((code, json.loads(out)), (1, gate_scan.check_catalogue(load_json(partial), tree)))
+        self.assertNotIn(str(self.tmp), out)
+        # 用法或输入不可用：2
+        bad = self.tmp / "bad.json"
+        bad.write_text("{", encoding="utf-8")
+        shapeless, no_reason = self.tmp / "shapeless.json", self.tmp / "no-reason.json"
+        write_json(shapeless, {"tests": "x"})
+        write_json(no_reason, self.catalogue(*entries, seen_but_not_gated=[{"id": LINK}]))
+        for argv in (["--tests-dir", str(tree / "missing"), "--catalogue", str(complete)], ["--tests-dir", str(tree), "--catalogue", str(bad)],
+                     ["--tests-dir", str(tree), "--catalogue", str(self.tmp / "absent.json")], ["--tests-dir", str(tree), "--catalogue", str(shapeless)],
+                     ["--tests-dir", str(tree), "--catalogue", str(no_reason)]):
+            with self.subTest(argv=argv[1::2]):
+                code, out, err = self.check(*argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("USAGE ERROR", err)
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["check-catalogue", "--no-such-option"])
+        self.assertEqual(stop.exception.code, 2)
+
+    def test_check_catalogue_reads_source_only_and_never_imports_or_runs_a_test(self) -> None:
+        marker = self.tmp / "imported.marker"
+        source = (f"import pathlib\npathlib.Path({str(marker)!r}).write_text('imported')\n" + SYNTHETIC_SOURCE
+                  + "    def test_marks(self):\n        raise SystemExit('executed')\n")
+        tree = self.tree({f"{SYNTHETIC}.py": source})
+        catalogue = self.tmp / "c.json"
+        write_json(catalogue, self.catalogue())
+        before = sorted(p.name for p in tree.iterdir())
+        code, out, _ = self.check("--tests-dir", str(tree), "--catalogue", str(catalogue))
+        self.assertEqual(code, 1)
+        self.assertIn(f"UNCATALOGUED {NEEDS_BINARY}", out)
+        self.assertFalse(marker.exists())
+        self.assertNotIn(SYNTHETIC, sys.modules)
+        self.assertEqual(sorted(p.name for p in tree.iterdir()), before)  # 不往测试目录里写东西（没有 __pycache__）
+        with mock.patch.object(steps, "run_process", side_effect=AssertionError("check-catalogue must not start a process")), \
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("check-catalogue must not start a process")):
+            self.assertEqual(self.check("--tests-dir", str(tree), "--catalogue", str(catalogue))[0], 1)
+
+
 def exits(code: int):
     return lambda argv, c, out, err: (code, out, err)
 
@@ -1694,6 +2308,8 @@ class FailureDirectionTests(Base):
         ("int2.verify", INT2_CLI + " verify", prints(0, "junk\n"), "failed", "digest_missing:report_sha256"),
         ("int2.verify", INT2_CLI + " verify", prints(0, "verified not-a-digest\n"), "failed", "digest_missing:report_sha256"),
         ("int2.verify", INT2_CLI + " verify", prints(0, f"tampered {R}\n"), "failed", "expectation_mismatch:verified"),
+        # 复算通过，但报告摘要不是清单钉住的那个值（INT-2 的 README 公布的）
+        ("int2.verify", INT2_CLI + " verify", prints(0, f"verified {NINES}\n"), "failed", "expectation_mismatch:report_sha256"),
         ("int3.run", INT3_CLI + " run", exits(1), "failed", "nonzero_exit:1"),
         ("int3.run", INT3_CLI + " run", edits_stdout(put("ok", False)), "failed", "expectation_mismatch:ok"),
         ("int3.run", INT3_CLI + " run", edits_stdout(put("verify_ok", False)), "failed", "expectation_mismatch:verify_ok"),
@@ -1701,16 +2317,11 @@ class FailureDirectionTests(Base):
         ("int3.run", INT3_CLI + " run", edits_stdout(put("status", "real_run")), "failed", "expectation_mismatch:status"),
         ("int3.run", INT3_CLI + " run", edits_stdout(put("release_sha256", None)), "failed", "digest_missing:release_sha256"),
         ("int3.run", INT3_CLI + " run", edits_stdout(put("verify_anchored", False)), "failed", "expectation_mismatch:verify_anchored"),
-        # INT-2 在本 SHA 上，INT-3 却只用了自带的镜像（新旧两个键都这么说，或只有新键这么说）
-        ("int3.run", INT3_CLI + " run", edits_stdout(lambda d: d.update(int2_validator=INT3_MIRROR_ONLY, int2_validator_stdout_only=INT3_MIRROR_ONLY)),
-         "failed", "expectation_mismatch:int2_validator"),
-        ("int3.run", INT3_CLI + " run", edits_stdout(put("int2_validator", INT3_MIRROR_ONLY)), "failed", "expectation_mismatch:int2_validator"),
-        # 新键说用了真实校验，旧别名说的是另一套：说不清到底用了哪一套
-        ("int3.run", INT3_CLI + " run", edits_stdout(put("int2_validator_stdout_only", INT3_MIRROR_ONLY)), "failed",
-         "expectation_mismatch:int2_validator_legacy_alias"),
-        # 两个键都没有：读不到用了哪一套，不能当作用了真实校验
-        ("int3.run", INT3_CLI + " run", edits_stdout(lambda d: (d.pop("int2_validator"), d.pop("int2_validator_stdout_only"))),
-         "failed", "expectation_mismatch:int2_validator"),
+        # INT-3 报出的结构校验标签不是钉住的那个字面值，或者读不到
+        ("int3.run", INT3_CLI + " run", edits_stdout(put("int2_validator", INT3_OTHER_LABEL)), "failed", "expectation_mismatch:int2_validator"),
+        ("int3.run", INT3_CLI + " run", edits_stdout(lambda d: d.pop("int2_validator")), "failed", "expectation_mismatch:int2_validator"),
+        # INT-2 在本 SHA 上，INT-3 仍报接口变了（退出码 3）：真失败，不归为缺模块
+        ("int3.run", INT3_CLI + " run", prints(3, json.dumps(INT3_DRIFT)), "failed", "nonzero_exit:3"),
         # 两份问题清单必须在、并且是列表
         ("int3.run", INT3_CLI + " run", edits_stdout(put("integrity_issues", None)), "failed", "unmet_list_unreadable:integrity_issues"),
         ("int3.run", INT3_CLI + " run", edits_stdout(lambda d: d.pop("integrity_issues")), "failed", "unmet_list_unreadable:integrity_issues"),
@@ -1756,8 +2367,10 @@ class FailureDirectionTests(Base):
         # 标准输出上单独一行 OK，盖不掉标准错误上的 OK (skipped=3)；逐条只解析到 1 条，清单不可信，按失败记
         rep = self.world("a", tweak={"unittest": (0, "some tool says:\nOK\n", listed + "\nRan 5 tests in 1s\n\nOK (skipped=3)\n")}).report("r")
         got = self.assert_step(rep, "selfcheck.unittest", "failed", "unittest_summary_inconsistent")
+        # 清单不可信时不给“一次都没跳过的用例数”：5 - 1 与 5 - 3 都只是猜
         self.assertEqual((got["outputs"]["ran"], got["outputs"]["executed"], got["outputs"]["skipped"], got["outputs"]["skip_list_complete"]),
-                         (5, 2, 3, False))
+                         (5, None, 3, False))
+        self.assertEqual((got["outputs"]["skip_events_listed"], got["outputs"]["skipped_methods"]), (1, 1))
         # 清单齐全时，标准输出上的噪声不影响结论与计数
         rep = self.world("b", tweak={"unittest": (0, "OK\nFAILED (errors=9)\nRan 99 tests in 0s\n", listed + "\nRan 5 tests in 1s\n\nOK (skipped=1)\n")}).report("r")
         got = self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:1")
@@ -1768,7 +2381,7 @@ class FailureDirectionTests(Base):
         self.assertEqual((parsed["ran"], parsed["executed"], parsed["skipped"], parsed["skip_list_complete"]), (3, 2, 1, True))
         # 逐条解析到的跳过比汇总行多：取较大值，并标明不齐
         parsed = steps.parse_unittest_verbose(listed + "\nRan 2 tests in 1s\n\nOK\n")
-        self.assertEqual((parsed["skipped"], parsed["executed"], parsed["skip_list_complete"]), (1, 1, False))
+        self.assertEqual((parsed["skipped"], parsed["executed"], parsed["skip_list_complete"]), (1, None, False))
         rep = self.world("c", tweak={"unittest": (0, "", listed + "\nRan 2 tests in 1s\n\nOK\n")}).report("r")
         self.assert_step(rep, "selfcheck.unittest", "failed", "unittest_summary_inconsistent")
         # 汇总行说 FAILED 而退出码是 0：不通过
@@ -2006,6 +2619,48 @@ class FailureDirectionTests(Base):
         self.assertEqual(steps.classify_test({"outcome": "failure", "id": "test_ranked_replay.RankedReplayTests.test_positive", "message": "x"}, {}, (3, 9)),
                          ("failed", "test_failure"))
         self.assert_step(self.world("new", python=(3, 10)).report("r"), "relation_evidence.k3", "passed")
+
+    def test_a_test_that_calls_a_python_3_10_only_api_is_not_available_on_an_older_interpreter(self) -> None:
+        """`Path.hardlink_to` 是 3.10 才有的：3.9 上 #66 的硬链接用例报 AttributeError，那是解释器的原因，不是被测代码的失败。
+
+        只认这一句原文、只在低于 3.10 的解释器上认；同一个测试文件里别的报错照旧是失败。
+        """
+        hardlink = "test_swarm_review_packet.ReviewPacketTests.test_linked_copy_rejected"
+        message = "AttributeError: 'PosixPath' object has no attribute 'hardlink_to'"
+        error = {"outcome": "error", "id": hardlink, "message": message}
+        self.assertEqual(steps.classify_test(error, {}, (3, 9)), ("not_available", "python_too_old"))
+        self.assertEqual(steps.classify_test({**error, "message": message.replace("PosixPath", "WindowsPath")}, {}, (3, 8)), ("not_available", "python_too_old"))
+        self.assertIn("标准库接口", reason_text("python_too_old"))
+        failures = [(error, (3, 10)), (error, (3, 13)), (error, None),  # 够新的解释器上、或没给版本时，报错就是报错
+                    ({**error, "message": "AttributeError: 'PosixPath' object has no attribute 'is_junction'"}, (3, 9)),
+                    ({**error, "message": "AttributeError: 'NoneType' object has no attribute 'hardlink_to'"}, (3, 9)),
+                    ({**error, "message": "AttributeError: 'Packet' object has no attribute 'verify'"}, (3, 9)),
+                    ({**error, "message": message + " while exporting"}, (3, 9)),
+                    ({**error, "message": "ValueError: " + message}, (3, 9)),
+                    ({**error, "outcome": "failure"}, (3, 9))]
+        for result, version in failures:
+            with self.subTest(message=result["message"], version=version):
+                self.assertEqual(steps.classify_test(result, {}, version)[0], "failed")
+        self.assertNotIn("test_swarm_review_packet", catalog.MODERN_PYTHON_TEST_MODULES)  # 不按测试文件整个放过
+        # 只认清单点名的那条用例。别的用例报同一句话（多半是被测代码里调用了 hardlink_to），是那段代码在 3.9 上跑不了：失败。
+        self.assertEqual(catalog.PY310_STDLIB_API_TESTS, (hardlink,))
+        others = ["test_swarm_review_packet.ReviewPacketTests.test_packet_roundtrip", "test_swarm_review_packet.ReviewPacketTests",
+                  "test_int3_blind_three_arm.TestFreeze.test_x", hardlink + "_again", ""]
+        for other in others:
+            with self.subTest(other_id=other):
+                self.assertEqual(steps.classify_test({**error, "id": other}, {}, (3, 9)), ("failed", "test_error"))
+        self.assertEqual(steps.classify_test({"outcome": "error", "message": message}, {}, (3, 9)), ("failed", "test_error"))  # 没有编号
+        lone = CatalogueCompletenessTests.lone_entry()["id"]
+        blamed = self.world("old-other", python=(3, 9), tweak={"test_outcomes": {lone: {"outcome": "error", "message": message}}}).report("r")
+        got = self.assert_step(blamed, "tests.gated", "failed", "tests_failed:1")
+        entry = next(t for t in got["outputs"]["tests"] if t["id"] == lone)
+        self.assertEqual((entry["status"], entry["reason_code"]), ("failed", "test_error"))
+        old = self.world("old", python=(3, 9), tweak={"test_outcomes": {hardlink: {"outcome": "error", "message": message}}}).report("r")
+        got = self.assert_step(old, "tests.gated", "skipped", "tests_not_run:1")
+        entry = next(t for t in got["outputs"]["tests"] if t["id"] == hardlink)
+        self.assertEqual((entry["unittest_outcome"], entry["status"], entry["reason_code"]), ("error", "not_available", "python_too_old"))
+        new = self.world("new", tweak={"test_outcomes": {hardlink: {"outcome": "error", "message": message}}}).report("r")
+        self.assert_step(new, "tests.gated", "failed", "tests_failed:1")
 
     def test_a_leftover_directory_is_not_mistaken_for_a_module_on_this_sha(self) -> None:
         """切换分支后只剩 __pycache__ 的目录不算模块在本 SHA 上：要看的是检出里的入口源文件。"""
@@ -2371,6 +3026,28 @@ class DecideTests(Base):
     def codes(self, sessions: dict, name: str = "offline_single_round") -> set[str]:
         return {b["code"] for b in sessions[name]["blockers"]}
 
+    def test_a_report_written_by_another_tool_version_is_a_gap_not_a_go(self) -> None:
+        """判定用的是这一版的规则。别的版本写的报告，步骤、期望值、门控清单可能不是同一套：算缺项，重跑。"""
+        def versioned(rep: dict, version) -> dict:
+            out = copy.deepcopy(rep)
+            if version is ...:
+                del out["deterministic"]["tool_version"]
+            else:
+                out["deterministic"]["tool_version"] = version
+            return reseal(out)
+
+        self.assertEqual({s["decision"] for s in self.decisions().values()}, {"go"})
+        for version in ("pm725-assembly/0.9.0", "pm725-assembly/0.11.0", "pm725-assembly/0.13.0", "", None, 7, ...):
+            with self.subTest(version=version):
+                # 两份报告出自同一个旧版本、彼此逐字节一致：别的条件全部满足，只差这一条
+                rep, rerun = versioned(self.report, version), versioned(self.rerun, version)
+                got = decide.decide(rep, self.met(rep, rerun), rerun, self.DAY, today=self.DAY)
+                for name, session in got["sessions"].items():
+                    self.assertEqual((session["decision"], [(b["code"], b["class"]) for b in session["blockers"]]),
+                                     ("conditional", [("report_tool_version_differs", "missing")]), name)
+                    self.assertIn("'pm725-assembly/0.12.0'", session["blockers"][0]["detail"])
+                self.assertIn("report_tool_version_differs", decide.render_markdown(got))
+
     def test_go_needs_everything_at_once(self) -> None:
         got = decide.decide(self.report, self.gates, self.rerun, self.DAY, today=self.DAY)
         self.assertEqual({k: v["decision"] for k, v in got["sessions"].items()},
@@ -2660,8 +3337,16 @@ class DecideTests(Base):
     def test_shipped_gate_snapshot_is_dated_unconfirmed_and_blocks_every_session(self) -> None:
         shipped = load_json(PKG / "gates.json")
         self.assertEqual((shipped["snapshot"]["checked_on"], shipped["snapshot"]["confirmed"], shipped["snapshot"]["confirmed_on"]),
-                         ("2026-12-23", False, None))
-        self.assertIn("没有联网复核", shipped["snapshot"]["source"])
+                         ("2026-12-25", False, None))
+        # 快照写明是怎么读的、谁读的；读的不是维护者，所以仍是未确认
+        for phrase in ("只读的 gh 命令", "自动化会话", "不是维护者", "沿用 2026-12-23 快照的说法"):
+            self.assertIn(phrase, shipped["snapshot"]["source"])
+        merged = shipped["gates"]["int_modules_merged_same_sha"]
+        self.assertEqual(len(merged["delivered"]), 4)
+        for commit in ("3afc29f", "8e16c9b", "4b694d3", "84fbd75"):
+            self.assertIn(commit, " ".join(merged["delivered"]))
+        self.assertTrue(any("没有在合入后的同一个 dev SHA 上执行" in item for item in merged["missing"]))
+        self.assertFalse(any("还没有合入 dev" in item for item in merged["missing"]))
         self.assertEqual({g["status"] for g in shipped["gates"].values()}, {"not_met"})
         self.assertEqual((shipped["gates"]["int_modules_merged_same_sha"]["dev_sha"], shipped["gates"]["independent_rerunner"]["rerun_report_sha256"],
                           shipped["acknowledged_module_unmet_items"]), (None, None, []))
@@ -2670,7 +3355,7 @@ class DecideTests(Base):
         self.assertEqual({k: tuple(v["required_gates"]) for k, v in shipped["sessions"].items()}, decide.REQUIRED_BY_SESSION)
         self.assertEqual(tuple(shipped["common_required_gates"]), decide.REQUIRED_COMMON)
         # 即使步骤全过、复跑一致，按这份快照四个场次也都是 no_go，并且写明是哪几条
-        sessions = self.decisions(gates=shipped, day="2026-12-23")
+        sessions = self.decisions(gates=shipped, day="2026-12-25")
         self.assertEqual({v["decision"] for v in sessions.values()}, {"no_go"})
         self.assertIn("gate_snapshot_unconfirmed", self.codes(sessions))
         self.assertIn("gate_not_met:issue40_budget", self.codes(sessions, "paid_three_arm"))
@@ -2949,6 +3634,752 @@ class DecideTests(Base):
         self.assertEqual(run("--report", str(self.tmp / "rerun.json"), "--gates", str(PKG / "gates.json"), "--rerun-report", str(self.tmp / "gates-met.json"))[0], 2)
 
 
+# ---------------------------------------------------------------- 一条用例跳过不止一次（subTest）
+
+# 三棵合成的测试树。unittest 的跳过是按次数报的：一个方法里每个 subTest 各跳过一次，之后还可以整条再跳过一次。
+# 第一棵把各种形状放在一起：子测试全部跳过、只跳过一部分、先子测试后整条、普通的一条、带消息的子测试，
+# 另有一条通过的用例自己往标准错误上打了一行 `skipped '…'`（不是 unittest 打的，不能算）。
+SUBSKIP = "test_subskip_int4"
+SUBSKIP_SOURCE = (
+    'import sys\n'
+    'import unittest\n'
+    '\n'
+    '\n'
+    'class T(unittest.TestCase):\n'
+    '    def test_all_sub_skip(self):\n'
+    '        for shape in ("a", "b"):\n'
+    '            with self.subTest(shape=shape):\n'
+    '                self.skipTest(f"symlink creation not permitted: {shape}")\n'
+    '\n'
+    '    def test_mixed(self):\n'
+    '        """Only one of the two sub-tests skips."""\n'
+    '        for shape in ("a", "b"):\n'
+    '            with self.subTest(shape=shape):\n'
+    '                if shape == "a":\n'
+    '                    self.skipTest("no reason code in this one")\n'
+    '                self.assertEqual(shape, "b")\n'
+    '\n'
+    '    def test_sub_then_plain_skip(self):\n'
+    '        with self.subTest(shape="a"):\n'
+    '            self.skipTest("PM_ATLAS_BIN not set: a")\n'
+    '        self.skipTest("Lean slot unavailable: whole test")\n'
+    '\n'
+    '    def test_plain(self):\n'
+    '        self.skipTest("symlink creation not permitted")\n'
+    '\n'
+    '    def test_ok(self):\n'
+    '        pass\n'
+    '\n'
+    '    def test_noise(self):\n'
+    '        sys.stderr.write("\\nskipped \'printed by the test, not by unittest\'\\n")\n'
+    '\n'
+    '\n'
+    'class U(unittest.TestCase):\n'
+    '    def test_messages_agree(self):\n'
+    '        for shape in ("a", "b"):\n'
+    '            with self.subTest("with a message", shape=shape):\n'
+    '                self.skipTest(f"symlink creation not permitted: {shape}")\n'
+)
+# 第二棵：用例先往标准错误上打了换行、之后才跳过。两种写法都只剩一行不带用例名的 `skipped '…'`，归不到用例上。
+DETACHED = "test_detached_int4"
+DETACHED_SOURCE = (
+    'import sys\n'
+    'import unittest\n'
+    '\n'
+    '\n'
+    'class T(unittest.TestCase):\n'
+    '    def test_prints_then_skips(self):\n'
+    '        sys.stderr.write("\\n")\n'
+    '        self.skipTest("the header line is already closed")\n'
+    '\n'
+    '    def test_ok(self):\n'
+    '        pass\n'
+)
+# 第三棵：`setUpClass` 里跳过，整类的用例都没有运行。
+FIXTURE = "test_fixture_int4"
+FIXTURE_SOURCE = (
+    'import unittest\n'
+    '\n'
+    '\n'
+    'class Before(unittest.TestCase):\n'
+    '    def test_ok(self):\n'
+    '        pass\n'
+    '\n'
+    '    def test_skip(self):\n'
+    '        self.skipTest("symlink creation not permitted")\n'
+    '\n'
+    '\n'
+    'class G(unittest.TestCase):\n'
+    '    @classmethod\n'
+    '    def setUpClass(cls):\n'
+    '        raise unittest.SkipTest("Lean slot unavailable: whole class")\n'
+    '\n'
+    '    def test_a(self):\n'
+    '        pass\n'
+    '\n'
+    '    def test_b(self):\n'
+    '        pass\n'
+)
+# 第四棵：文档字符串的第一行写成 `词 (带点的名字)` 的样子。`-v` 把文档第一行单独打一行，跳过的结论接在它后面；
+# 这一行不是另一条用例的开头行。
+DOCLINE = "test_docline_int4"
+DOCLINE_SOURCE = (
+    'import unittest\n'
+    '\n'
+    '\n'
+    'class T(unittest.TestCase):\n'
+    '    def test_exact(self):\n'
+    '        """probe (some.other.module)"""\n'
+    '        self.skipTest("symlink creation not permitted")\n'
+    '\n'
+    '    def test_ok(self):\n'
+    '        """fine (research.assembly)"""\n'
+    '\n'
+    '    def test_real(self):\n'
+    '        """check (research.assembly) handles sub-tests."""\n'
+    '        for shape in ("a", "b"):\n'
+    '            with self.subTest(shape=shape):\n'
+    '                self.skipTest(f"symlink creation not permitted: {shape}")\n'
+    '\n'
+    '    def test_then_whole(self):\n'
+    '        """again (research.assembly)"""\n'
+    '        with self.subTest(shape="a"):\n'
+    '            self.skipTest("PM_ATLAS_BIN not set: a")\n'
+    '        self.skipTest("Lean slot unavailable: whole test")\n'
+)
+# 第五棵：有子测试失败的用例后面跟着被跳过的用例。3.10 及以前失败的子测试什么都不打，下一条用例的开头行接在同一行；
+# 3.11 起失败的子测试自己占一行。这棵树的运行以 1 退出。
+CHAIN = "test_chain_int4"
+CHAIN_SOURCE = (
+    'import unittest\n'
+    '\n'
+    '\n'
+    'class T(unittest.TestCase):\n'
+    '    def test_a_fails_in_a_sub_test(self):\n'
+    '        with self.subTest(shape="a"):\n'
+    '            self.fail("a failing sub-test")\n'
+    '\n'
+    '    def test_b_skips_twice(self):\n'
+    '        for shape in ("a", "b"):\n'
+    '            with self.subTest(shape=shape):\n'
+    '                self.skipTest(f"symlink creation not permitted: {shape}")\n'
+    '\n'
+    '    def test_c_fails_and_has_a_docstring(self):\n'
+    '        """The failing test has a docstring."""\n'
+    '        with self.subTest(shape="a"):\n'
+    '            self.fail("a failing sub-test")\n'
+    '\n'
+    '    def test_d_fails_too(self):\n'
+    '        with self.subTest(shape="a"):\n'
+    '            self.fail("a failing sub-test")\n'
+    '\n'
+    '    def test_e_skips_and_has_a_docstring(self):\n'
+    '        """The skipped test has a docstring."""\n'
+    '        self.skipTest("Lean slot unavailable")\n'
+    '\n'
+    '    def test_f_ok(self):\n'
+    '        pass\n'
+)
+# 第六棵：`setUpModule` 里跳过，整个模块的用例都没有运行。
+MODFIX = "test_modfixture_int4"
+MODFIX_SOURCE = (
+    'import unittest\n'
+    '\n'
+    '\n'
+    'def setUpModule():\n'
+    '    raise unittest.SkipTest("PM_ATLAS_BIN not set: whole module")\n'
+    '\n'
+    '\n'
+    'class M(unittest.TestCase):\n'
+    '    def test_a(self):\n'
+    '        pass\n'
+)
+# 下面是真实解释器对这六棵树打在标准错误上的原文（`python -m unittest discover -s <树> -p "test_*.py" -v`），一字未改：
+# CPython 3.13.18 与 3.9.25，Linux。3.11 起子测试各占一行、带完整编号；之前只有不带用例名的续行。
+# 两种写法各存一份；运行这些用例的解释器自己的那一种，另在用例里现场生成。
+# 只有一处不是原文：第五棵树的回溯里测试树所在的临时目录写成了 `<tree>`（原文是一个本机路径）。
+STORED_STDERR = {
+    (SUBSKIP, '3.13'): (
+        'test_all_sub_skip (test_subskip_int4.T.test_all_sub_skip) ... \n'
+        "  test_all_sub_skip (test_subskip_int4.T.test_all_sub_skip) (shape='a') ... skipped 'symlink creation not permitted: a'\n"
+        "  test_all_sub_skip (test_subskip_int4.T.test_all_sub_skip) (shape='b') ... skipped 'symlink creation not permitted: b'\n"
+        'test_mixed (test_subskip_int4.T.test_mixed)\n'
+        'Only one of the two sub-tests skips. ... \n'
+        "  test_mixed (test_subskip_int4.T.test_mixed) (shape='a')\n"
+        "Only one of the two sub-tests skips. ... skipped 'no reason code in this one'\n"
+        'test_noise (test_subskip_int4.T.test_noise) ... \n'
+        "skipped 'printed by the test, not by unittest'\n"
+        'ok\n'
+        'test_ok (test_subskip_int4.T.test_ok) ... ok\n'
+        "test_plain (test_subskip_int4.T.test_plain) ... skipped 'symlink creation not permitted'\n"
+        'test_sub_then_plain_skip (test_subskip_int4.T.test_sub_then_plain_skip) ... \n'
+        "  test_sub_then_plain_skip (test_subskip_int4.T.test_sub_then_plain_skip) (shape='a') ... skipped 'PM_ATLAS_BIN not set: a'\n"
+        "test_sub_then_plain_skip (test_subskip_int4.T.test_sub_then_plain_skip) ... skipped 'Lean slot unavailable: whole test'\n"
+        'test_messages_agree (test_subskip_int4.U.test_messages_agree) ... \n'
+        "  test_messages_agree (test_subskip_int4.U.test_messages_agree) [with a message] (shape='a') ... skipped 'symlink creation not permitted: a'\n"
+        "  test_messages_agree (test_subskip_int4.U.test_messages_agree) [with a message] (shape='b') ... skipped 'symlink creation not permitted: b'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 7 tests in 0.001s\n'
+        '\n'
+        'OK (skipped=8)\n'
+    ),
+    (SUBSKIP, '3.9'): (
+        "test_all_sub_skip (test_subskip_int4.T) ... skipped 'symlink creation not permitted: a'\n"
+        "skipped 'symlink creation not permitted: b'\n"
+        'test_mixed (test_subskip_int4.T)\n'
+        "Only one of the two sub-tests skips. ... skipped 'no reason code in this one'\n"
+        'test_noise (test_subskip_int4.T) ... \n'
+        "skipped 'printed by the test, not by unittest'\n"
+        'ok\n'
+        'test_ok (test_subskip_int4.T) ... ok\n'
+        "test_plain (test_subskip_int4.T) ... skipped 'symlink creation not permitted'\n"
+        "test_sub_then_plain_skip (test_subskip_int4.T) ... skipped 'PM_ATLAS_BIN not set: a'\n"
+        "skipped 'Lean slot unavailable: whole test'\n"
+        "test_messages_agree (test_subskip_int4.U) ... skipped 'symlink creation not permitted: a'\n"
+        "skipped 'symlink creation not permitted: b'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 7 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=8)\n'
+    ),
+    (DETACHED, '3.13'): (
+        'test_ok (test_detached_int4.T.test_ok) ... ok\n'
+        'test_prints_then_skips (test_detached_int4.T.test_prints_then_skips) ... \n'
+        "skipped 'the header line is already closed'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 2 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=1)\n'
+    ),
+    (DETACHED, '3.9'): (
+        'test_ok (test_detached_int4.T) ... ok\n'
+        'test_prints_then_skips (test_detached_int4.T) ... \n'
+        "skipped 'the header line is already closed'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 2 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=1)\n'
+    ),
+    (FIXTURE, '3.13'): (
+        'test_ok (test_fixture_int4.Before.test_ok) ... ok\n'
+        "test_skip (test_fixture_int4.Before.test_skip) ... skipped 'symlink creation not permitted'\n"
+        "setUpClass (test_fixture_int4.G) ... skipped 'Lean slot unavailable: whole class'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 2 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=2)\n'
+    ),
+    (FIXTURE, '3.9'): (
+        'test_ok (test_fixture_int4.Before) ... ok\n'
+        "test_skip (test_fixture_int4.Before) ... skipped 'symlink creation not permitted'\n"
+        "skipped 'Lean slot unavailable: whole class'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 2 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=2)\n'
+    ),
+    (DOCLINE, '3.13'): (
+        'test_exact (test_docline_int4.T.test_exact)\n'
+        "probe (some.other.module) ... skipped 'symlink creation not permitted'\n"
+        'test_ok (test_docline_int4.T.test_ok)\n'
+        'fine (research.assembly) ... ok\n'
+        'test_real (test_docline_int4.T.test_real)\n'
+        'check (research.assembly) handles sub-tests. ... \n'
+        "  test_real (test_docline_int4.T.test_real) (shape='a')\n"
+        "check (research.assembly) handles sub-tests. ... skipped 'symlink creation not permitted: a'\n"
+        "  test_real (test_docline_int4.T.test_real) (shape='b')\n"
+        "check (research.assembly) handles sub-tests. ... skipped 'symlink creation not permitted: b'\n"
+        'test_then_whole (test_docline_int4.T.test_then_whole)\n'
+        'again (research.assembly) ... \n'
+        "  test_then_whole (test_docline_int4.T.test_then_whole) (shape='a')\n"
+        "again (research.assembly) ... skipped 'PM_ATLAS_BIN not set: a'\n"
+        'test_then_whole (test_docline_int4.T.test_then_whole)\n'
+        "again (research.assembly) ... skipped 'Lean slot unavailable: whole test'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 4 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=5)\n'
+    ),
+    (DOCLINE, '3.9'): (
+        'test_exact (test_docline_int4.T)\n'
+        "probe (some.other.module) ... skipped 'symlink creation not permitted'\n"
+        'test_ok (test_docline_int4.T)\n'
+        'fine (research.assembly) ... ok\n'
+        'test_real (test_docline_int4.T)\n'
+        "check (research.assembly) handles sub-tests. ... skipped 'symlink creation not permitted: a'\n"
+        "skipped 'symlink creation not permitted: b'\n"
+        'test_then_whole (test_docline_int4.T)\n'
+        "again (research.assembly) ... skipped 'PM_ATLAS_BIN not set: a'\n"
+        "skipped 'Lean slot unavailable: whole test'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 4 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=5)\n'
+    ),
+    (CHAIN, '3.13'): (
+        'test_a_fails_in_a_sub_test (test_chain_int4.T.test_a_fails_in_a_sub_test) ... \n'
+        "  test_a_fails_in_a_sub_test (test_chain_int4.T.test_a_fails_in_a_sub_test) (shape='a') ... FAIL\n"
+        'test_b_skips_twice (test_chain_int4.T.test_b_skips_twice) ... \n'
+        "  test_b_skips_twice (test_chain_int4.T.test_b_skips_twice) (shape='a') ... skipped 'symlink creation not permitted: a'\n"
+        "  test_b_skips_twice (test_chain_int4.T.test_b_skips_twice) (shape='b') ... skipped 'symlink creation not permitted: b'\n"
+        'test_c_fails_and_has_a_docstring (test_chain_int4.T.test_c_fails_and_has_a_docstring)\n'
+        'The failing test has a docstring. ... \n'
+        "  test_c_fails_and_has_a_docstring (test_chain_int4.T.test_c_fails_and_has_a_docstring) (shape='a')\n"
+        'The failing test has a docstring. ... FAIL\n'
+        'test_d_fails_too (test_chain_int4.T.test_d_fails_too) ... \n'
+        "  test_d_fails_too (test_chain_int4.T.test_d_fails_too) (shape='a') ... FAIL\n"
+        'test_e_skips_and_has_a_docstring (test_chain_int4.T.test_e_skips_and_has_a_docstring)\n'
+        "The skipped test has a docstring. ... skipped 'Lean slot unavailable'\n"
+        'test_f_ok (test_chain_int4.T.test_f_ok) ... ok\n'
+        '\n'
+        '======================================================================\n'
+        "FAIL: test_a_fails_in_a_sub_test (test_chain_int4.T.test_a_fails_in_a_sub_test) (shape='a')\n"
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "<tree>/test_chain_int4.py", line 7, in test_a_fails_in_a_sub_test\n'
+        '    self.fail("a failing sub-test")\n'
+        '    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^\n'
+        'AssertionError: a failing sub-test\n'
+        '\n'
+        '======================================================================\n'
+        "FAIL: test_c_fails_and_has_a_docstring (test_chain_int4.T.test_c_fails_and_has_a_docstring) (shape='a')\n"
+        'The failing test has a docstring.\n'
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "<tree>/test_chain_int4.py", line 17, in test_c_fails_and_has_a_docstring\n'
+        '    self.fail("a failing sub-test")\n'
+        '    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^\n'
+        'AssertionError: a failing sub-test\n'
+        '\n'
+        '======================================================================\n'
+        "FAIL: test_d_fails_too (test_chain_int4.T.test_d_fails_too) (shape='a')\n"
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "<tree>/test_chain_int4.py", line 21, in test_d_fails_too\n'
+        '    self.fail("a failing sub-test")\n'
+        '    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^\n'
+        'AssertionError: a failing sub-test\n'
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 6 tests in 0.001s\n'
+        '\n'
+        'FAILED (failures=3, skipped=3)\n'
+    ),
+    (CHAIN, '3.9'): (
+        "test_a_fails_in_a_sub_test (test_chain_int4.T) ... test_b_skips_twice (test_chain_int4.T) ... skipped 'symlink creation not permitted: a'\n"
+        "skipped 'symlink creation not permitted: b'\n"
+        'test_c_fails_and_has_a_docstring (test_chain_int4.T)\n'
+        'The failing test has a docstring. ... test_d_fails_too (test_chain_int4.T) ... test_e_skips_and_has_a_docstring (test_chain_int4.T)\n'
+        "The skipped test has a docstring. ... skipped 'Lean slot unavailable'\n"
+        'test_f_ok (test_chain_int4.T) ... ok\n'
+        '\n'
+        '======================================================================\n'
+        "FAIL: test_a_fails_in_a_sub_test (test_chain_int4.T) (shape='a')\n"
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "<tree>/test_chain_int4.py", line 7, in test_a_fails_in_a_sub_test\n'
+        '    self.fail("a failing sub-test")\n'
+        'AssertionError: a failing sub-test\n'
+        '\n'
+        '======================================================================\n'
+        "FAIL: test_c_fails_and_has_a_docstring (test_chain_int4.T) (shape='a')\n"
+        'The failing test has a docstring.\n'
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "<tree>/test_chain_int4.py", line 17, in test_c_fails_and_has_a_docstring\n'
+        '    self.fail("a failing sub-test")\n'
+        'AssertionError: a failing sub-test\n'
+        '\n'
+        '======================================================================\n'
+        "FAIL: test_d_fails_too (test_chain_int4.T) (shape='a')\n"
+        '----------------------------------------------------------------------\n'
+        'Traceback (most recent call last):\n'
+        '  File "<tree>/test_chain_int4.py", line 21, in test_d_fails_too\n'
+        '    self.fail("a failing sub-test")\n'
+        'AssertionError: a failing sub-test\n'
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 6 tests in 0.001s\n'
+        '\n'
+        'FAILED (failures=3, skipped=3)\n'
+    ),
+    (MODFIX, '3.13'): (
+        "setUpModule (test_modfixture_int4) ... skipped 'PM_ATLAS_BIN not set: whole module'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 0 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=1)\n'
+    ),
+    (MODFIX, '3.9'): (
+        "skipped 'PM_ATLAS_BIN not set: whole module'\n"
+        '\n'
+        '----------------------------------------------------------------------\n'
+        'Ran 0 tests in 0.000s\n'
+        '\n'
+        'OK (skipped=1)\n'
+    ),
+}
+SUBSKIP_IDS = [f"{SUBSKIP}.T.{name}" for name in ("test_all_sub_skip", "test_mixed", "test_noise", "test_ok", "test_plain",
+                                                  "test_sub_then_plain_skip")] + [f"{SUBSKIP}.U.test_messages_agree"]
+SUBSKIP_MESSAGES = {
+    f"{SUBSKIP}.T.test_all_sub_skip": ["symlink creation not permitted: a", "symlink creation not permitted: b"],
+    f"{SUBSKIP}.T.test_mixed": ["no reason code in this one"],
+    f"{SUBSKIP}.T.test_plain": ["symlink creation not permitted"],
+    f"{SUBSKIP}.T.test_sub_then_plain_skip": ["PM_ATLAS_BIN not set: a", "Lean slot unavailable: whole test"],
+    f"{SUBSKIP}.U.test_messages_agree": ["symlink creation not permitted: a", "symlink creation not permitted: b"],
+}
+# 7 条用例，跳过 8 次，落在 5 条用例上；一次都没跳过的是 2 条。
+SUBSKIP_COUNTS = {"result": "OK", "ran": 7, "skipped": 8, "skip_events_listed": 8, "skipped_methods": 5, "executed": 2,
+                  "skip_list_complete": True, "failures": 0, "errors": 0, "skipped_tests": sorted(SUBSKIP_MESSAGES), "skipped_fixtures": [],
+                  "tests_with_several_skips": {k: 2 for k, v in SUBSKIP_MESSAGES.items() if len(v) == 2}}
+SUBSKIP_CODES = {  # 第 11 步按每一条原文归类：归到同一个代码就用它，归不到一起时全部写出来
+    f"{SUBSKIP}.T.test_all_sub_skip": "symlink_not_permitted",
+    f"{SUBSKIP}.T.test_mixed": "skip_reason_unclassified",
+    f"{SUBSKIP}.T.test_plain": "symlink_not_permitted",
+    f"{SUBSKIP}.T.test_sub_then_plain_skip": "skip_reasons_differ:binary_missing:PM_ATLAS_BIN+lean_unavailable",
+    f"{SUBSKIP}.U.test_messages_agree": "symlink_not_permitted",
+}
+
+
+class SkipEventTests(Base):
+    """一条用例跳过不止一次时，第 4 步和第 11 步数的是什么。
+
+    起因是 issue #62 上报告的一遍 Windows 总装（工具 `0.7.0`）：unittest 打的是 `OK (skipped=20)`，第 4 步却是
+    `unittest_summary_inconsistent`；第 11 步报了 89 条，清单展开只有 83 条。原因是工具按测试方法记跳过，而 unittest 按次数。
+    这里的文本都出自真实解释器：当前解释器的现场生成，另一种写法用上面存的原文。
+    """
+
+    def tree(self, name: str, module: str, source: str) -> Path:
+        root = self.tmp / name
+        root.mkdir()
+        (root / f"{module}.py").write_text(source, encoding="utf-8")
+        return root
+
+    def live_stderr(self, module: str, source: str, exit_code: int = 0) -> str:
+        """用运行本用例的解释器对合成的树真跑一遍 `unittest discover -v`，取标准错误。"""
+        root = self.tree(f"live-{module}", module, source)
+        done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(root), "-p", "test_*.py", "-v"], cwd=self.tmp,
+                              capture_output=True, encoding="utf-8", timeout=300, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(done.returncode, exit_code, done.stderr)
+        return done.stderr
+
+    def texts(self, module: str, source: str, exit_code: int = 0) -> dict[str, str]:
+        """同一棵树的三份输出：当前解释器现场打的，加上存下来的两种写法。"""
+        return {"live": self.live_stderr(module, source, exit_code), "stored 3.13": STORED_STDERR[module, "3.13"],
+                "stored 3.9": STORED_STDERR[module, "3.9"]}
+
+    def test_skip_events_and_skipped_methods_are_counted_separately_in_both_output_formats(self) -> None:
+        texts = self.texts(SUBSKIP, SUBSKIP_SOURCE)
+        self.assertIn("\n  test_all_sub_skip (test_subskip_int4.T.test_all_sub_skip) (shape='a') ... skipped", texts["stored 3.13"])
+        self.assertIn("(test_subskip_int4.T) ... skipped 'symlink creation not permitted: a'\nskipped 'symlink", texts["stored 3.9"])
+        for name, text in texts.items():
+            with self.subTest(output=name):
+                parsed = steps.parse_unittest_verbose(text)
+                self.assertEqual({k: parsed[k] for k in SUBSKIP_COUNTS}, SUBSKIP_COUNTS)
+                self.assertEqual(parsed["skip_messages"], SUBSKIP_MESSAGES)  # 每一次跳过的原文都在，先后不乱
+                self.assertEqual(sum(len(v) for v in parsed["skip_messages"].values()), parsed["skip_events_listed"])
+                # 通过的那条用例自己打的 `skipped '…'` 没有被算进去
+                self.assertNotIn(f"{SUBSKIP}.T.test_noise", parsed["skip_messages"])
+                self.assertGreaterEqual(parsed["executed"], 0)
+        # 续行的写法里，第二次及以后的跳过读自不带用例名的行；这只记在本机段，两种写法的其余读数逐项相同
+        self.assertEqual(steps.parse_unittest_verbose(texts["stored 3.9"])["skips_on_bare_lines"], {k: 1 for k in SUBSKIP_COUNTS["tests_with_several_skips"]})
+        self.assertEqual(steps.parse_unittest_verbose(texts["stored 3.13"])["skips_on_bare_lines"], {})
+
+    def test_step_4_reads_a_run_with_sub_test_skips_as_skipped_and_stays_failed_when_the_counts_disagree(self) -> None:
+        for number, (name, text) in enumerate(self.texts(SUBSKIP, SUBSKIP_SOURCE).items()):
+            with self.subTest(output=name):
+                rep = self.world(f"w{number}", tweak={"unittest": (0, "", text)}).report("r")
+                got = self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:8")  # 有跳过就不是 passed，也不是 failed
+                self.assertEqual({k: got["outputs"][k] for k in SUBSKIP_COUNTS}, SUBSKIP_COUNTS)
+                self.assertIn("8 次跳过", got["reason"])
+                self.assertEqual(rep["deterministic"]["totals"]["unittest_full"],
+                                 {"ran": 7, "executed": 2, "skipped": 8, "skipped_methods": 5, "skip_events_listed": 8, "failures": 0, "errors": 0,
+                                  "skip_list_complete": True})
+                self.assertEqual(rep["deterministic"]["totals"]["uncatalogued_skips"], sorted(SUBSKIP_MESSAGES))  # 按用例，不按次数
+                self.assertEqual(rep["local"]["steps"]["selfcheck.unittest"]["skip_messages"], SUBSKIP_MESSAGES)
+                self.assertNotIn("skip_messages", got["outputs"])
+                self.assertIn("- 全量单测：共 7 条，一次都没有跳过的 2 条，跳过 8 次（涉及 5 条用例），失败 0，报错 0", report.render_markdown(rep))
+        # 汇总行的次数与逐行读到的对不上，多了少了都还是 failed：这项核对没有放松
+        stored = STORED_STDERR[SUBSKIP, "3.13"]
+        dropped = stored.replace("  test_all_sub_skip (test_subskip_int4.T.test_all_sub_skip) (shape='b') ... skipped 'symlink creation not permitted: b'\n", "")
+        old_style_dropped = STORED_STDERR[SUBSKIP, "3.9"].replace("skipped 'Lean slot unavailable: whole test'\n", "")
+        self.assertEqual((dropped.count("skipped '"), old_style_dropped.count("skipped '")), (8, 8))  # 存的原文里是 9 处：8 次跳过加用例自己打的一行
+        broken = {"summary_says_more": stored.replace("OK (skipped=8)", "OK (skipped=9)"),
+                  "summary_says_fewer": stored.replace("OK (skipped=8)", "OK (skipped=7)"),
+                  "a_sub_test_line_is_missing": dropped, "a_continuation_line_is_missing": old_style_dropped}
+        for name, text in broken.items():
+            with self.subTest(broken=name):
+                rep = self.world(name, tweak={"unittest": (0, "", text)}).report("r")
+                got = self.assert_step(rep, "selfcheck.unittest", "failed", "unittest_summary_inconsistent")
+                self.assertEqual((got["outputs"]["skip_list_complete"], got["outputs"]["executed"]), (False, None))
+                self.assertIn("一次都没有跳过的 数不出来", report.render_markdown(rep))
+                self.assertIn("跳过清单不可信", report.render_markdown(rep))
+        # 只跳过了一部分子测试的那一条单独拿出来（真实输出里它的几行，汇总行照它改）：这一步是 skipped，不是 passed
+        lines = STORED_STDERR[SUBSKIP, "3.13"].splitlines(keepends=True)
+        mixed = "".join(lines[3:7]) + "\n" + "-" * 70 + "\nRan 1 test in 0.001s\n\nOK (skipped=1)\n"
+        self.assertTrue(mixed.startswith("test_mixed (") and mixed.count(" ... skipped 'no reason code in this one'\n") == 1, mixed)
+        rep = self.world("mixed", tweak={"unittest": (0, "", mixed)}).report("r")
+        got = self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:1")
+        self.assertEqual((got["outputs"]["ran"], got["outputs"]["executed"], got["outputs"]["skipped_methods"]), (1, 0, 1))
+
+    def test_a_skip_line_that_cannot_be_tied_to_a_test_keeps_step_4_failed(self) -> None:
+        """用例先往标准错误上打了换行再跳过：真实输出里只剩一行不带用例名的 `skipped '…'`。认不出来，就不认。"""
+        for number, (name, text) in enumerate(self.texts(DETACHED, DETACHED_SOURCE).items()):
+            with self.subTest(output=name):
+                self.assertIn("\nskipped 'the header line is already closed'\n", text)
+                parsed = steps.parse_unittest_verbose(text)
+                self.assertEqual((parsed["ran"], parsed["skipped"], parsed["skip_events_listed"], parsed["skipped_methods"], parsed["executed"],
+                                  parsed["skip_list_complete"], parsed["skip_messages"]), (2, 1, 0, 0, None, False, {}))
+                rep = self.world(f"w{number}", tweak={"unittest": (0, "", text)}).report("r")
+                self.assert_step(rep, "selfcheck.unittest", "failed", "unittest_summary_inconsistent")
+
+    def test_a_class_level_skip_is_a_skip_event_but_not_a_skipped_test_method(self) -> None:
+        """`setUpClass` 里跳过：3.11 起有自己的一行，记成夹具；之前的写法只有不带名字的一行，归属分不清，另外标出来。"""
+        new = steps.parse_unittest_verbose(STORED_STDERR[FIXTURE, "3.13"])
+        self.assertEqual((new["ran"], new["skipped"], new["skipped_methods"], new["executed"], new["skip_list_complete"]), (2, 2, 1, 1, True))
+        self.assertEqual((new["skipped_tests"], new["skipped_fixtures"]), ([f"{FIXTURE}.Before.test_skip"], [f"{FIXTURE}.G.setUpClass"]))
+        self.assertEqual(new["skip_messages"][f"{FIXTURE}.G.setUpClass"], ["Lean slot unavailable: whole class"])
+        rep = self.world("new", tweak={"unittest": (0, "", STORED_STDERR[FIXTURE, "3.13"])}).report("r")
+        self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:2")
+        self.assertEqual(rep["deterministic"]["totals"]["uncatalogued_skips"], [f"{FIXTURE}.Before.test_skip", f"{FIXTURE}.G.setUpClass"])
+        # 旧写法：次数对得上，但那一行被记在前一条用例名下。工具不装作分得清：本机段标出来，Markdown 里提一句
+        old = steps.parse_unittest_verbose(STORED_STDERR[FIXTURE, "3.9"])
+        self.assertEqual((old["skipped"], old["skip_events_listed"], old["skipped_methods"], old["skipped_fixtures"], old["skip_list_complete"]),
+                         (2, 2, 1, [], True))
+        self.assertEqual(old["skips_on_bare_lines"], {f"{FIXTURE}.Before.test_skip": 1})
+        rep = self.world("old", tweak={"unittest": (0, "", STORED_STDERR[FIXTURE, "3.9"])}).report("r")
+        self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:2")
+        self.assertEqual(rep["local"]["steps"]["selfcheck.unittest"]["skips_on_bare_lines"], {f"{FIXTURE}.Before.test_skip": 1})
+        self.assertIn("其中 1 次读自这个解释器不带用例名的跳过行", report.render_markdown(rep))
+        # 当前解释器现场打的那一份，读数与它那种写法存下来的一份相同
+        live = steps.parse_unittest_verbose(self.live_stderr(FIXTURE, FIXTURE_SOURCE))
+        self.assertIn(live, (new, old))
+
+    def test_which_of_a_test_s_own_stderr_lines_are_read_as_skips_and_which_are_not(self) -> None:
+        ok = "\n" + "-" * 70 + "\nRan 1 test in 0.001s\n\nOK\n"
+        # 有一种是 0.11.0 起多认的：用例照 unittest 的格式打出带自己编号的子测试行。它与真的子测试行一字不差，分不出来；
+        # 多认出来的次数比汇总行多，这一步按对不上处理（failed），不会因此读成通过或读成“跳过 1 次”。
+        forged = ("test_a (test_x.T.test_a) ... \n  test_a (test_x.T.test_a) (i=0) ... skipped 'real'\n"
+                  "  test_a (test_x.T.test_a) (i=1) ... skipped 'printed by the test'\n")
+        parsed = steps.parse_unittest_verbose(forged + ok.replace("OK", "OK (skipped=1)"))
+        self.assertEqual((parsed["skipped"], parsed["skip_events_listed"], parsed["skip_list_complete"], parsed["executed"]), (2, 2, False, None))
+        rep = self.world("forged", tweak={"unittest": (0, "", forged + ok.replace("OK", "OK (skipped=1)"))}).report("r")
+        self.assert_step(rep, "selfcheck.unittest", "failed", "unittest_summary_inconsistent")
+        noise = [
+            # 3.11 起的写法里，不带用例名的 `skipped '…'` 从来不是 unittest 打的：子测试跳过之后跟着这样一行也不认
+            "test_a (test_x.T.test_a) ... \n  test_a (test_x.T.test_a) (i=0) ... skipped 'real'\nskipped 'printed by the test'\n",
+            # 别的用例的子测试行不认
+            "test_a (test_x.T.test_a) ... \n  test_a (test_x.T.test_a) (i=0) ... skipped 'real'\n  test_b (test_x.T.test_b) (i=0) ... skipped 'x'\n",
+            # 旧写法的续行必须紧跟着上一行跳过、后半句是字符串字面量：隔了一行、不是字面量都不认
+            "test_a (test_x.T) ... skipped 'real'\nsome other line\nskipped 'printed later'\n",
+            "test_a (test_x.T) ... skipped 'real'\nskipped because of something\n",
+            "test_a (test_x.T) ... skipped 'real'\nskipped 3\n",
+        ]
+        for number, listing in enumerate(noise):
+            with self.subTest(noise=number):
+                parsed = steps.parse_unittest_verbose(listing + ok.replace("OK", "OK (skipped=1)"))
+                self.assertEqual((parsed["skip_events_listed"], parsed["skip_list_complete"]), (1, True))
+                self.assertEqual(list(parsed["skip_messages"].values()), [["real"]])
+        # 没有跳过的用例自己打的字，两种写法都读不出跳过
+        for listing in ("test_a (test_x.T.test_a) ... \nskipped 'x'\nok\n", "test_a (test_x.T) ... \nskipped 'x'\nok\n"):
+            parsed = steps.parse_unittest_verbose(listing + ok)
+            self.assertEqual((parsed["skipped"], parsed["skip_list_complete"], parsed["executed"]), (0, True, 1))
+
+    def test_a_docstring_line_shaped_like_a_test_header_is_not_read_as_another_test(self) -> None:
+        """文档字符串的第一行写成 `词 (带点的名字)`：`-v` 把它单独打一行，跳过的结论接在它后面。它不是另一条用例的开头行。"""
+        messages = {f"{DOCLINE}.T.test_exact": ["symlink creation not permitted"],
+                    f"{DOCLINE}.T.test_real": ["symlink creation not permitted: a", "symlink creation not permitted: b"],
+                    f"{DOCLINE}.T.test_then_whole": ["PM_ATLAS_BIN not set: a", "Lean slot unavailable: whole test"]}
+        texts = self.texts(DOCLINE, DOCLINE_SOURCE)
+        self.assertIn("  test_real (test_docline_int4.T.test_real) (shape='a')\ncheck (research.assembly) handles sub-tests. ... skipped '", texts["stored 3.13"])
+        self.assertIn("test_exact (test_docline_int4.T)\nprobe (some.other.module) ... skipped 'symlink creation not permitted'\n", texts["stored 3.9"])
+        outputs = {}
+        for number, (name, text) in enumerate(texts.items()):
+            with self.subTest(output=name):
+                parsed = steps.parse_unittest_verbose(text)
+                self.assertEqual(parsed["skip_messages"], messages)  # 没有 `research.assembly.check`、`some.other.module.probe` 这样的编号
+                self.assertEqual((parsed["ran"], parsed["skipped"], parsed["skip_events_listed"], parsed["skipped_methods"], parsed["executed"],
+                                  parsed["skip_list_complete"]), (4, 5, 5, 3, 1, True))
+                rep = self.world(f"w{number}", tweak={"unittest": (0, "", text)}).report("r")
+                got = self.assert_step(rep, "selfcheck.unittest", "skipped", "tests_skipped:5")
+                self.assertEqual(got["outputs"]["skipped_tests"], sorted(messages))
+                self.assertEqual(got["outputs"]["tests_with_several_skips"], {f"{DOCLINE}.T.test_real": 2, f"{DOCLINE}.T.test_then_whole": 2})
+                self.assertEqual(rep["deterministic"]["totals"]["uncatalogued_skips"], sorted(messages))  # 判定点的是真的那条用例
+                outputs[name] = got["outputs"]
+        self.assertEqual(outputs.get("stored 3.13"), outputs.get("stored 3.9"))  # 两种写法读出来逐项相同
+        # 续行只记在本机段：带文档的用例照样认得出它的续行
+        self.assertEqual(steps.parse_unittest_verbose(texts["stored 3.9"])["skips_on_bare_lines"],
+                         {f"{DOCLINE}.T.test_real": 1, f"{DOCLINE}.T.test_then_whole": 1})
+
+    def test_in_the_old_format_a_header_that_follows_a_test_without_a_result_on_the_same_line_is_read(self) -> None:
+        """3.10 及以前：有子测试失败的用例什么结论都不打，也不换行，下一条用例的开头行接在同一行。跳过记在跳过的那条名下。"""
+        messages = {f"{CHAIN}.T.test_b_skips_twice": ["symlink creation not permitted: a", "symlink creation not permitted: b"],
+                    f"{CHAIN}.T.test_e_skips_and_has_a_docstring": ["Lean slot unavailable"]}
+        failed = [f"{CHAIN}.T.{name}" for name in ("test_a_fails_in_a_sub_test", "test_c_fails_and_has_a_docstring", "test_d_fails_too")]
+        texts = self.texts(CHAIN, CHAIN_SOURCE, exit_code=1)
+        old = texts["stored 3.9"]
+        self.assertIn("test_a_fails_in_a_sub_test (test_chain_int4.T) ... test_b_skips_twice (test_chain_int4.T) ... skipped '", old)
+        self.assertIn("\nThe failing test has a docstring. ... test_d_fails_too (test_chain_int4.T) ... test_e_skips_and_has_a_docstring (test_chain_int4.T)\n"
+                      "The skipped test has a docstring. ... skipped 'Lean slot unavailable'\n", old)
+        self.assertNotIn("/", "".join(line for line in old.splitlines() if "File " in line).replace("<tree>/test_chain_int4.py", ""))  # 回溯里没有留本机路径
+        outputs = {}
+        for number, (name, text) in enumerate(texts.items()):
+            with self.subTest(output=name):
+                parsed = steps.parse_unittest_verbose(text)
+                self.assertEqual((parsed["skip_messages"], parsed["failed_tests"]), (messages, failed))
+                self.assertEqual((parsed["ran"], parsed["skipped"], parsed["skip_events_listed"], parsed["skipped_methods"], parsed["skip_list_complete"]),
+                                 (6, 3, 3, 2, True))
+                rep = self.world(f"w{number}", tweak={"unittest": (1, "", text)}).report("r")
+                got = self.assert_step(rep, "selfcheck.unittest", "failed", "tests_failed:3")  # 有失败，这一步本来就是 failed
+                self.assertEqual((got["outputs"]["skipped_tests"], got["outputs"]["tests_with_several_skips"]),
+                                 (sorted(messages), {f"{CHAIN}.T.test_b_skips_twice": 2}))
+                self.assertEqual(rep["deterministic"]["totals"]["uncatalogued_skips"], sorted(messages))
+                outputs[name] = got["outputs"]
+        self.assertEqual(outputs.get("stored 3.13"), outputs.get("stored 3.9"))
+        # 认接在同一行的开头行只换“当前是哪条用例”，不多给来由：下面每一种都只读到 1 次跳过，记在所写的编号名下。
+        tail = "\n" + "-" * 70 + "\nRan 2 tests in 0.001s\n\nOK (skipped=1)\n"
+        one_line = {
+            "test_a (test_x.T) ... test_b (test_x.T) ... skipped 'x'\n": "test_x.T.test_b",
+            # 这条用例已经打过结论（来由用掉了），结论后面的字不认
+            "test_a (test_x.T) ... skipped 'x' ... test_b (test_x.T) ... skipped 'y'\n": "test_x.T.test_a",
+            # 3.11 起的写法里，失败的子测试自己占一行，开头行不会接在别的开头行后面：不认
+            "test_a (test_x.T.test_a) ... test_b (test_x.T) ... skipped 'x'\n": "test_x.T.test_a",
+            # 后面既不是 ` ... ` 也不是行尾：不认
+            "test_a (test_x.T) ... test_b (test_x.T) said something ... skipped 'x'\n": "test_x.T.test_a",
+            # 仍然分不清的一种（清单第 6 节写明）：失败的那条自己打了不带换行的字，下一条的开头行就不紧跟在 ` ... ` 后面
+            "test_a (test_x.T) ... noise from the testtest_b (test_x.T) ... skipped 'x'\n": "test_x.T.test_a",
+        }
+        for number, (listing, owner) in enumerate(one_line.items()):
+            with self.subTest(line=number):
+                parsed = steps.parse_unittest_verbose(listing + tail)
+                self.assertEqual((parsed["skip_events_listed"], parsed["skip_list_complete"], parsed["skipped_tests"]), (1, True, [owner]))
+
+    def test_a_fixture_level_skip_stays_uncatalogued_unless_the_whole_class_is_listed(self) -> None:
+        """守着一处写明的局限（清单第 6 节），不是修复：`setUpClass` 里的跳过要整类收录才算在清单内，`setUpModule` 里的怎么收都不算。
+
+        输出里看不到被夹具跳过的是哪几条用例，工具没法确认它们是不是都在清单里；宁可多报一条缺项，不放过。
+        """
+        def uncatalogued(name: str, text: str, *ids: str) -> list:
+            catalogue = {"tests": [{"group": "g", "gate": "lean", "id": ident} for ident in ids], "scan_exceptions": {}}
+            with mock.patch.object(report, "gated_catalogue", return_value=catalogue):
+                rep = self.world(name, tweak={"unittest": (0, "", text)}).report("r")
+            self.assertEqual(self.step(rep, "selfcheck.unittest")["status"], "skipped")
+            return rep["deterministic"]["totals"]["uncatalogued_skips"]
+
+        by_class = STORED_STDERR[FIXTURE, "3.13"]
+        skip = f"{FIXTURE}.Before.test_skip"
+        self.assertEqual(uncatalogued("c1", by_class, skip, f"{FIXTURE}.G.test_a", f"{FIXTURE}.G.test_b"), [f"{FIXTURE}.G.setUpClass"])  # 逐条收全了也不算
+        self.assertEqual(uncatalogued("c2", by_class, skip, f"{FIXTURE}.G"), [])
+        by_module = STORED_STDERR[MODFIX, "3.13"]
+        new = steps.parse_unittest_verbose(by_module)
+        self.assertEqual((new["ran"], new["skipped"], new["skipped_methods"], new["skipped_fixtures"], new["skip_list_complete"]),
+                         (0, 1, 0, [f"{MODFIX}.setUpModule"], True))
+        self.assertEqual(uncatalogued("m1", by_module, f"{MODFIX}.M"), [f"{MODFIX}.setUpModule"])
+        self.assertEqual(uncatalogued("m2", by_module, f"{MODFIX}.M.test_a"), [f"{MODFIX}.setUpModule"])
+        # 旧写法：模块级的跳过只有一行不带名字的 `skipped '…'`，前面没有用例，认不出来；这一步是 failed，不是 skipped
+        old = steps.parse_unittest_verbose(STORED_STDERR[MODFIX, "3.9"])
+        self.assertEqual((old["skipped"], old["skip_events_listed"], old["skipped_fixtures"], old["skip_list_complete"]), (1, 0, [], False))
+        rep = self.world("m-old", tweak={"unittest": (0, "", STORED_STDERR[MODFIX, "3.9"])}).report("r")
+        self.assert_step(rep, "selfcheck.unittest", "failed", "unittest_summary_inconsistent")
+        self.assertIn(steps.parse_unittest_verbose(self.live_stderr(MODFIX, MODFIX_SOURCE)), (new, old))
+
+    def run_probe(self, tree: Path, *ids: str) -> dict:
+        out = self.tmp / f"probe-{tree.name}.json"
+        done = subprocess.run([sys.executable, "-m", "research.assembly.unittest_probe", "--start-dir", str(tree), "--json-out", str(out), *ids],
+                              cwd=REPO_ROOT, capture_output=True, encoding="utf-8", timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return load_json(out)
+
+    def test_probe_writes_one_result_per_test_method_however_many_times_it_skips(self) -> None:
+        doc = self.run_probe(self.tree("sub", SUBSKIP, SUBSKIP_SOURCE), f"{SUBSKIP}.T", f"{SUBSKIP}.U.test_messages_agree")
+        self.assertEqual(doc["schema"], "pm725.assembly.unittest-probe/v2")
+        self.assertEqual([t["id"] for t in doc["tests"]], SUBSKIP_IDS)  # 7 条用例 7 条结果，没有 `方法 (参数)` 这样的子测试编号
+        got = {t["id"]: t for t in doc["tests"]}
+        self.assertEqual({k: v["outcome"] for k, v in got.items()},
+                         {**{k: "skipped" for k in SUBSKIP_MESSAGES}, f"{SUBSKIP}.T.test_noise": "ok", f"{SUBSKIP}.T.test_ok": "ok"})
+        self.assertEqual({k: got[k]["skip_messages"] for k in SUBSKIP_MESSAGES}, SUBSKIP_MESSAGES)
+        self.assertEqual({k: (got[k]["skip_events"], got[k]["message"]) for k in SUBSKIP_MESSAGES},
+                         {k: (len(v), v[0]) for k, v in SUBSKIP_MESSAGES.items()})
+        self.assertNotIn("skip_messages", got[f"{SUBSKIP}.T.test_ok"])
+        self.assertEqual({t["requested"] for t in doc["tests"]}, {f"{SUBSKIP}.T", f"{SUBSKIP}.U.test_messages_agree"})
+        # setUpClass 里跳过：它管的两条用例各记一条，不是只记夹具的一条
+        doc = self.run_probe(self.tree("fix", FIXTURE, FIXTURE_SOURCE), f"{FIXTURE}.G", f"{FIXTURE}.Before")
+        self.assertEqual([(t["id"], t["outcome"], t.get("skip_messages")) for t in doc["tests"]],
+                         [(f"{FIXTURE}.G.test_a", "skipped", ["Lean slot unavailable: whole class"]),
+                          (f"{FIXTURE}.G.test_b", "skipped", ["Lean slot unavailable: whole class"]),
+                          (f"{FIXTURE}.Before.test_ok", "ok", None), (f"{FIXTURE}.Before.test_skip", "skipped", ["symlink creation not permitted"])])
+
+    def test_several_skip_messages_on_one_test_are_all_classified(self) -> None:
+        def classify(*messages: str) -> tuple:
+            return steps.classify_test({"outcome": "skipped", "message": messages[0], "skip_messages": list(messages)}, {})
+
+        self.assertEqual(classify("PM_ATLAS_BIN not set", "pm-atlas is missing"), ("skipped", "binary_missing:PM_ATLAS_BIN"))
+        self.assertEqual(classify("PM_ATLAS_BIN not set", "Lean slot unavailable"), ("skipped", "skip_reasons_differ:binary_missing:PM_ATLAS_BIN+lean_unavailable"))
+        self.assertEqual(classify("Lean slot unavailable", "PM_ATLAS_BIN not set"), classify("PM_ATLAS_BIN not set", "Lean slot unavailable"))
+        self.assertEqual(classify("symlink creation not permitted", "something else")[1], "skip_reasons_differ:skip_reason_unclassified+symlink_not_permitted")
+        self.assertEqual(steps.classify_test({"outcome": "skipped", "message": "Lean slot unavailable"}, {}), ("skipped", "lean_unavailable"))
+        text = reason_text("skip_reasons_differ:binary_missing:PM_ATLAS_BIN+lean_unavailable")
+        self.assertIn("binary_missing:PM_ATLAS_BIN+lean_unavailable", text)
+        self.assertIn("不止一次", text)
+        # 矩阵的一行取不到实际值时，原因取自这条用例的归类：几条原文归不到一起，就照实写
+        row_test = catalog.matrix_test_ids()[0]
+        record = {"outcome": "skipped", "message": "PM_ATLAS_BIN not set", "skip_messages": ["PM_ATLAS_BIN not set", "Lean slot unavailable"],
+                  "skip_events": 2}
+        rep = self.world("m", tweak={"test_outcomes": {row_test: record}}).report("r")
+        got = {t["id"]: t for t in self.assert_step(rep, "tests.matrix", "skipped", "tests_not_run:1")["outputs"]["tests"]}
+        self.assertEqual((got[row_test]["reason_code"], got[row_test]["skip_events"]),
+                         ("skip_reasons_differ:binary_missing:PM_ATLAS_BIN+lean_unavailable", 2))
+        self.assertEqual(rep["local"]["steps"]["tests.matrix"]["messages"][row_test], "PM_ATLAS_BIN not set | Lean slot unavailable")
+        rows = [r for r in self.step(rep, "matrix.public_cases")["outputs"]["rows"] if r["source"]["ref"] == row_test]
+        self.assertTrue(rows)
+        self.assertEqual({(r["outcome"], r["reason_code"]) for r in rows},
+                         {("not_available", "skip_reasons_differ:binary_missing:PM_ATLAS_BIN+lean_unavailable")})
+
+    def test_step_11_counts_catalogue_tests_not_skip_events(self) -> None:
+        """整步：真的起探针，对着第一棵树跑。清单 2 项展开 7 条用例，跳过 8 次；合计必须是 7 条。"""
+        catalogue = {"tests": [{"group": "g", "gate": "symlink", "id": f"{SUBSKIP}.T"},
+                               {"group": "g", "gate": "symlink", "id": f"{SUBSKIP}.U.test_messages_agree"}], "scan_exceptions": {}}
+        with mock.patch.object(steps, "gated_catalogue", return_value=catalogue), mock.patch.object(report, "gated_catalogue", return_value=catalogue):
+            rep = self.world(tests={f"{SUBSKIP}.py": SUBSKIP_SOURCE}, tweak={"real_probe": True}).report("r")
+        got = self.assert_step(rep, "tests.gated", "skipped", "tests_not_run:5")
+        tests = got["outputs"]["tests"]
+        self.assertEqual([t["id"] for t in tests], SUBSKIP_IDS)
+        counts = {"total": 7, "executed": 2, "passed": 2, "failed": 0, "skipped": 5, "not_available": 0}
+        self.assertEqual((got["outputs"]["counts"], rep["deterministic"]["totals"]["gated_tests"], got["outputs"]["by_group"]),
+                         (counts, counts, {"g": counts}))
+        self.assertIs(got["outputs"]["catalogue_scan"]["complete"], True)
+        by_id = {t["id"]: t for t in tests}
+        self.assertEqual({k: by_id[k]["reason_code"] for k in SUBSKIP_CODES}, SUBSKIP_CODES)
+        self.assertEqual({k: by_id[k]["skip_events"] for k in SUBSKIP_IDS}, {k: len(SUBSKIP_MESSAGES.get(k, [])) for k in SUBSKIP_IDS})
+        self.assertEqual({t["status"] for t in tests if t["id"] in SUBSKIP_MESSAGES}, {"skipped"})  # 只跳过一部分子测试的那条也不算通过
+        self.assertEqual(rep["local"]["steps"]["tests.gated"]["messages"], {k: " | ".join(v) for k, v in SUBSKIP_MESSAGES.items()})
+        text = report.render_markdown(rep)
+        self.assertIn("- 门控测试（按用例数，一条用例跳过几次都只算一条）：共 7，执行 2（通过 2，失败 0），跳过 5，不可用 0", text)
+        self.assertIn(f"| g | `{SUBSKIP}.T.test_sub_then_plain_skip` | skipped（2 次） | skipped | "
+                      "`skip_reasons_differ:binary_missing:PM_ATLAS_BIN+lean_unavailable` | PM_ATLAS_BIN not set: a \\| Lean slot unavailable: whole test |", text)
+
+    def test_two_reports_of_the_same_skips_agree_whichever_output_format_they_were_read_from(self) -> None:
+        """对齐：一边读的是 3.13 的输出，一边是 3.9 的。确定性段不带写法的痕迹，两份只在本机段不同。"""
+        new = self.world("new", tweak={"unittest": (0, "", STORED_STDERR[SUBSKIP, "3.13"])}).report("r")
+        old = self.world("old", tweak={"unittest": (0, "", STORED_STDERR[SUBSKIP, "3.9"])}).report("r", role="rerunner")
+        self.assertEqual(new["deterministic_sha256"], old["deterministic_sha256"])
+        got = compare.compare_reports(new, old)
+        self.assertEqual((got["verdict"], got["mismatches"]), ("match_with_gaps", []))
+        self.assertEqual([(g["step"], g["same_on_both_sides"], g["a"]["reason_code"]) for g in got["gaps"]],
+                         [("selfcheck.unittest", True, "tests_skipped:8")])
+        self.assertNotEqual(new["local"]["steps"]["selfcheck.unittest"]["skips_on_bare_lines"],
+                            old["local"]["steps"]["selfcheck.unittest"]["skips_on_bare_lines"])
+
+
 class CliAndProbeTests(Base):
     def test_list_prints_the_26_steps_without_running_anything(self) -> None:
         buffer = io.StringIO()
@@ -3169,6 +4600,28 @@ class RealStepTests(Base):
             self.skipTest("python_too_old：这条用例调用的仓内命令（relation_evidence、export_candidates 或 INT-2）用到 Python 3.10 才有的写法，"
                           "总装工具在本解释器上把对应步骤记为 not_available")
 
+    def test_real_tree_catalogue_check_runs_and_its_exit_code_agrees_with_what_it_prints(self) -> None:
+        """对真实的 `tests/` 跑一遍 `check-catalogue`：跑得通、两遍输出相同、退出码与打印的结论一致。
+
+        这里**不断言清单是完整的**：完整与否取决于别人的测试文件，是总装第 11 步的结论（不完整时那一步失败并点名），
+        不是单测的结论。这条用例只守住命令本身在真实的树上可用，所以不需要二进制或 Lean，也不跳过。
+        """
+        runs = [subprocess.run([sys.executable, "-m", "research.assembly.cli", "check-catalogue", "--json"], cwd=REPO_ROOT,
+                               capture_output=True, encoding="utf-8", timeout=300) for _ in range(2)]
+        self.assertIn(runs[0].returncode, (0, 1), runs[0].stderr)
+        self.assertEqual((runs[0].returncode, runs[0].stdout), (runs[1].returncode, runs[1].stdout))
+        scan = json.loads(runs[0].stdout)
+        # 退出码 0 = 完整，并且确实有东西可对（扫描到了文件、清单里每个编号所在的测试文件都在）
+        self.assertEqual(gate_scan.confirmed_complete(scan), runs[0].returncode == 0)
+        self.assertTrue(scan["complete"] or runs[0].returncode == 1)
+        gaps = gate_scan.scan_gaps(scan)
+        self.assertIsNotNone(gaps)
+        self.assertEqual(len(gaps), gate_scan.gap_count(scan))
+        self.assertEqual(scan["files_excluded"], [Path(__file__).name])
+        self.assertGreater(scan["files_scanned"], 0)
+        self.assertNotIn("test_int4_assembly.RealStepTests", scan["ids_not_found"])
+        self.assertNotIn(str(REPO_ROOT), runs[0].stdout)
+
     def test_real_pm_atlas_index_graph_and_23_case_115_candidate_replay(self) -> None:
         self.need(atlas=True)
         rep = self.run_steps("atlas.index", "atlas.graph", "replay.real_atlas")
@@ -3236,16 +4689,30 @@ class RealStepTests(Base):
     def test_real_int2_freeze_before_score(self) -> None:
         self.need(module=catalog.INT2, modern_python=True)
         rep = self.run_steps("int2.prepare", "int2.freeze", "int2.score_without_freeze_pin", "int2.score", "int2.verify")
-        for step_id in ("int2.prepare", "int2.freeze", "int2.score_without_freeze_pin", "int2.score", "int2.verify"):
+        for step_id in ("int2.prepare", "int2.freeze", "int2.score_without_freeze_pin", "int2.score"):
             self.assert_step(rep, step_id, "passed")
         frozen = self.step(rep, "int2.freeze")["outputs"]["printed_sha256"]
         self.assertEqual(self.step(rep, "int2.score")["outputs"]["pins"]["frozen_sha256"], frozen)
         self.assertEqual(self.step(rep, "int2.score_without_freeze_pin")["outputs"],
                          {"refused": True, "report_written": False, "refusal_signature": catalog.INT2_REFUSAL["stderr_contains"]})
         self.assertEqual(self.step(rep, "int2.score")["outputs"]["primary"]["denominator"], 3)
+        # 第 22 步：复算本身必须通过；它转录的 K、F 就是第 18、19 步打印的两个值。
+        verify = self.step(rep, "int2.verify")
+        read = {**verify["outputs"]["pins"], "report_sha256": verify["outputs"]["report_sha256"]}
+        self.assertIs(verify["outputs"]["verified"], True)
+        self.assertEqual((read["key_sha256"], read["frozen_sha256"]), (self.step(rep, "int2.prepare")["outputs"]["printed_sha256"], frozen))
+        self.assertTrue(all(steps.is_sha256(v) for v in read.values()))
+        # 这里**不断言钉住的三个值在这个检出上仍然成立**，只断言这一步的结论与“读到的值等不等于钉住的值”一致。
+        # F 与报告摘要随 `research/amplifier/` 下四个文件和 INT-2 生成器的原始字节变化：别人给那些文件改一行注释，
+        # 不应当让仓库的单测变红；值过期是总装第 22 步的结论（那时这一步 failed 并点名），然后以单独提交重新钉住。
+        drifted = [name for name in ("key_sha256", "frozen_sha256", "report_sha256") if read[name] != catalog.INT2_PINNED[name]]
+        self.assertEqual((verify["status"], verify["reason_code"]),
+                         ("failed", f"expectation_mismatch:{drifted[0]}") if drifted else ("passed", None))
+        self.assertEqual([e["field"] for e in verify["expectations"] if not e["ok"]], drifted)
 
     def test_real_int3_run_and_custody_verify(self) -> None:
         self.need(module=catalog.INT3)
+        self.need(module=catalog.INT2)  # INT-3 直接调用 INT-2 的 freeze；INT-2 不在本 SHA 上时这两步是 not_available
         rep = self.run_steps("int3.run", "int3.verify_custody")
         self.assert_step(rep, "int3.run", "passed")
         custody = self.assert_step(rep, "int3.verify_custody", "passed")["outputs"]
@@ -3257,20 +4724,20 @@ class RealStepTests(Base):
         self.assertEqual({v["state"] for v in custody["anchors"].values()}, {"matched"})
         self.assertGreater(custody["checks_executed"], 0)
         self.assertTrue(all(item["check"] and item["reason"] for item in custody["checks_skipped"]))
-        self.assertEqual(run["int2_on_this_sha"], steps.default_module_available(catalog.INT2))
-        if run["int2_on_this_sha"]:
-            self.assertEqual(run["int2_validator"], catalog.INT3_VALIDATOR_WITH_INT2)
-        else:
-            self.assertNotEqual(run["int2_validator"], catalog.INT3_VALIDATOR_WITH_INT2)
-            self.assertTrue(run["int2_validator"])
-        self.assertIn(run["int2_validator_key"], catalog.INT3_VALIDATOR_KEYS)
+        self.assertEqual(run["int2_validator"], catalog.INT3_VALIDATOR)
         self.assertEqual(custody["int2_validator"], run["int2_validator"])
+        self.assertTrue(run["matches_committed_sample"])
+        self.assertEqual((run["integrity_issues"], run["verify_issues"]), ([], []))
+        self.assertTrue(all(steps.is_sha256(run[k]) for k in ("release_sha256", "freeze_receipt_sha256", "report_sha256", "tree_sha256")))
+        self.assertEqual(custody["anchors"]["freeze_receipt_sha256"]["expected"], run["freeze_receipt_sha256"])
+        self.assertEqual(custody["anchors"]["release_sha256"]["expected"], run["release_sha256"])
         # 环境记录：INT-3 的输出点名写成了哪些，就转录哪些；内容是它自报的，这里只看转录到了
         written = [r["path"] for r in run["environment_records"] if r["written"] is True]
         self.assertTrue(written)
         self.assertEqual(sorted(run["environment_record_files"]), sorted(written))
         for record in run["environment_record_files"].values():
             self.assertEqual(record["content"]["int2_validator"], run["int2_validator"])
+            self.assertGreater(record["content"]["int2_structural_check_calls"][catalog.INT3_CHECK_CALLS_KEY], 0)
 
 
 if __name__ == "__main__":

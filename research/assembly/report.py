@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import TOOL_VERSION, catalog
+from . import TOOL_VERSION, catalog, gate_scan
 from .common import (BINARY_ENVS, DEFAULT_GIT_BASE, FROZEN_CANDIDATES, KIT_DIR, SLOT_JSON, digest, environment_summary, host_needles,
                      load_json, scrub, sha256_file)
 from .steps import (IMPORT_PATH_ENVS, INT1_UNMET_FIELDS, INT3_UNMET_FIELDS, ROOT_PACKAGE, Context, build_steps, child_import_roots, execute,
@@ -155,7 +155,7 @@ def recheck_receipt_item(step: dict[str, Any] | None) -> dict[str, Any] | None:
     """固定源复核回执不是整体通过时，判定要逐条挡住的那一项；回执整体通过、或第 14 步没有通过时返回 None。
 
     第 14 步 `passed` 而回执状态不是 `passed`，说明回执里还有没执行或不适用的子项（报告里写的是“不是整体通过”）。
-    INT-1 `4f24c2e` 会为此在自己的 `unmet_items` 里报一条，但那是它另一条命令的另一个字段；判定若只看那份清单，
+    INT-1（dev 上 `3afc29f`）会为此在自己的 `unmet_items` 里报一条，但那是它另一条命令的另一个字段；判定若只看那份清单，
     清单是空的而回执照旧时就会放行。所以这一项直接取自报告里第 14 步转录的回执状态，不看那份清单说没说。
     只读报告里已有的字段，不重做任何核对；编号带回执摘要、状态与逐项读到的未过子项的摘要，换一份回执就要重新签认。
     第 14 步没有通过（`failed`、`not_available`、`skipped`）时不产生这一项：那时已有步骤自己的阻塞项，而且签认不了。
@@ -180,19 +180,25 @@ def totals(ctx: Context, steps: list[dict[str, Any]]) -> dict[str, Any]:
     full, gated, matrix = ctx.outputs("selfcheck.unittest"), ctx.outputs("tests.gated"), ctx.outputs("matrix.public_cases")
     catalogued = [t["id"] for t in gated_catalogue()["tests"]]
     uncatalogued = None
-    if "skipped_tests" in full:
-        uncatalogued = sorted(t for t in full["skipped_tests"] if not any(t == c or t.startswith(c + ".") for c in catalogued))
+    if "skipped_tests" in full:  # 按编号，不按次数；类级、模块级夹具里的跳过同样要有清单里的条目管着
+        skipped_ids = set(full["skipped_tests"]) | set(full.get("skipped_fixtures", []))
+        uncatalogued = sorted(t for t in skipped_ids if not any(t == c or t.startswith(c + ".") for c in catalogued))
     groups = gated.get("by_group", {})
+    scan = gated.get("catalogue_scan")
     unmet, unmet_unreadable = module_unmet_items(ctx)
     return {
         "steps": {"total": len(steps), **count, "executed": count["passed"] + count["failed"],
                   "not_executed": count["skipped"] + count["not_available"],
                   "not_passed": [{"id": x["id"], "status": x["status"], "reason_code": x["reason_code"]} for x in steps if x["status"] != "passed"]},
-        "unittest_full": {k: full[k] for k in ("ran", "executed", "skipped", "failures", "errors", "skip_list_complete")} if "ran" in full else None,
+        # `skipped` 是跳过次数（unittest 汇总行的口径），`skipped_methods` 是被跳过的测试方法数，`executed` 是一次都没跳过的方法数。
+        "unittest_full": {k: full[k] for k in ("ran", "executed", "skipped", "skipped_methods", "skip_events_listed", "failures", "errors",
+                                               "skip_list_complete")} if "ran" in full else None,
         "gated_tests": gated.get("counts"),
         "issue62_inferred_6_plus_1": {"pm_atlas_6": groups.get("issue62_pm_atlas_6"), "symlink_1": groups.get("issue62_symlink_1"),
                                       "note": "6 + 1 的对应关系是推断，待维护者确认"},
         "uncatalogued_skips": uncatalogued,
+        # 门控清单完整性扫描的几个数（逐条在第 11 步的 outputs.catalogue_scan）；第 11 步没有执行时是 None，不是“完整”。
+        "gated_catalogue_scan": gate_scan.summarize_scan(scan) if scan else None,
         "matrix": matrix.get("counts"),
         "module_unmet_items": unmet,
         "module_unmet_items_unreadable": unmet_unreadable,
@@ -319,13 +325,12 @@ def _receipt_lines(recheck: dict[str, Any]) -> list[str]:
 
 
 def _record_remarks(o: dict[str, Any]) -> str:
-    """INT-2 在本 SHA 上时，把环境记录里与 `run` 报出的标签对不上的地方、以及没有记到真实校验调用的地方点出来。
+    """把环境记录里与 `run` 报出的标签对不上的地方、以及没有记到 INT-2 校验调用的地方点出来。
 
-    只是给读报告的人的提示：环境记录是自报内容，任何一步的状态都不因此改变。INT-2 不在本 SHA 上时不比，那时本来就只有镜像。
+    只是给读报告的人的提示：环境记录是自报内容，任何一步的状态都不因此改变。
+    `int3.run` 留下了输出才会走到这里，那时 INT-2 一定在本 SHA 上（它不在时这一步不执行）。
     """
-    if not o.get("int2_on_this_sha"):
-        return ""
-    label, key = o.get("int2_validator"), catalog.INT3_REAL_CHECK_CALLS_KEY
+    label, key = o.get("int2_validator"), catalog.INT3_CHECK_CALLS_KEY
     records = o.get("environment_record_files") or {}
     remarks = []
     for rel, record in sorted(records.items()):
@@ -338,7 +343,7 @@ def _record_remarks(o: dict[str, Any]) -> str:
         calls = content.get("int2_structural_check_calls")
         count = calls.get(key) if isinstance(calls, dict) else None
         if not (isinstance(count, int) and not isinstance(count, bool) and count > 0):
-            remarks.append(f"`{rel}` 没有记到 INT-2 真实校验的调用（`{key}` = `{count}`）")
+            remarks.append(f"`{rel}` 没有记到 INT-2 结构校验的调用（`{key}` = `{count}`）")
     if not records:
         remarks.append("没有可转录的环境记录")
     if not remarks:
@@ -364,14 +369,26 @@ def _freeze_lines(steps: dict[str, dict[str, Any]]) -> list[str]:
                  f"首轮固定分母 {primary.get('denominator')}，Top-1 命中 {primary.get('top_1_hits')}，Top-k 命中 {primary.get('top_k_hits')}，"
                  f"假接受 {primary.get('false_accepts')}（公开合成题）")
                  + f"；`int2.verify` {state('int2.verify')}：报告摘要 {_digest_or_dash(ver['outputs'].get('report_sha256'))}")
+    pinned = {e["field"]: e["ok"] for e in ver["expectations"] if e["field"] in catalog.INT2_PINNED}
+    if len(pinned) == len(catalog.INT2_PINNED):
+        drifted = [name for name in catalog.INT2_PINNED if not pinned[name]]
+        lines.append("  - K、F、报告摘要与清单钉住的三个值（INT-2 的 README 公布的，`catalog.INT2_PINNED`）："
+                     + ("逐个相同" if not drifted else "**对不上的有 " + "、".join(f"`{name}`" for name in drifted)
+                        + "；INT-2 或它的版本摘要覆盖的源文件变了，先以单独提交重新钉住并复核**"))
+    else:
+        lines.append("  - K、F、报告摘要与清单钉住的三个值：没有核对（`int2.verify` 没有走到这一项）")
     run, cust = steps["int3.run"], steps["int3.verify_custody"]
     o = run["outputs"]
+    # INT-3 直接调用 INT-2 的 freeze：INT-2 不在本 SHA 上时第 23、24 步不执行。那是缺前置模块，不是 INT-3 的通过或失败。
+    needs_int2 = f"module_not_on_this_sha:{catalog.INT2}"
+    no_int2 = ("（INT-3 直接调用 INT-2 的 `research.ranked_replay.freeze`，没有自带的第二套校验；INT-2 不在本 SHA 上，这一步没有启动。"
+               "**这不是通过，也不是 INT-3 在这个 SHA 上的失败**）")
     if o:
-        where = "INT-2 在本 SHA 上" if o.get("int2_on_this_sha") else "**INT-2 不在本 SHA 上，INT-3 只用了自带的镜像校验，没有调用 INT-2 的真实校验**"
         lines.append(f"- `int3.run` {state('int3.run')}：`status = {o.get('status')}`；发布 {_digest_or_dash(o.get('release_sha256'))}，"
                      f"冻结回执 {_digest_or_dash(o.get('freeze_receipt_sha256'))}，报告 {_digest_or_dash(o.get('report_sha256'))}，目录树 {_digest_or_dash(o.get('tree_sha256'))}"
                      f"（{o.get('file_count')} 个文件）；与已提交样例{'一致' if o.get('matches_committed_sample') else '**不一致**'}")
-        lines.append(f"  - INT-2 结构校验：`{o.get('int2_validator')}`（读自输出的 `{o.get('int2_validator_key')}`；{where}）")
+        lines.append(f"  - INT-2 结构校验：`{o.get('int2_validator')}`（INT-3 输出的 `int2_validator`；"
+                     f"清单钉住的值是 `{catalog.INT3_VALIDATOR}`，INT-3 只有这一套，直接调用 INT-2）")
         records = o.get("environment_record_files")
         if records:
             shown = []
@@ -387,12 +404,12 @@ def _freeze_lines(steps: dict[str, dict[str, Any]]) -> list[str]:
                          + "；".join(shown))
         else:
             lines.append("  - 环境记录：INT-3 的输出没有点名已写成的环境记录，没有转录")
-        lines.append("  - 这个标签是 INT-3 自己报的“这个环境里选哪一套”，**不是 INT-2 的校验真的被调用过的证明**；"
+        lines.append("  - 这个标签是 INT-3 自己报的，**不是 INT-2 的校验真的被调用过的证明**；"
                      "调用次数只写在环境记录里，而环境记录不是证据。" + _record_remarks(o))
         lines.append(f"  - `run` 内部复算的锚：`verify_anchored = {o.get('verify_anchored')}`，来源 `{o.get('verify_anchor_origin')}`"
                      f"（同一进程刚算出的值，只说明核对这条线是通的），结论 `{o.get('verify_conclusion')}`")
     else:
-        lines.append(f"- `int3.run` {state('int3.run')}：没有执行")
+        lines.append(f"- `int3.run` {state('int3.run')}：没有执行" + (no_int2 if run["reason_code"] == needs_int2 else ""))
     c = cust["outputs"]
     if c:
         skipped = c.get("checks_skipped")
@@ -409,8 +426,46 @@ def _freeze_lines(steps: dict[str, dict[str, Any]]) -> list[str]:
                      + ("已写" if record.get("written") else f"没有写（`{record.get('reason')}`）" if record else missing))
         lines.append("  - 两个外部摘要取自第 23 步的输出，由总装工具保存后传入；单机上这只证明摘要绑定，不证明冻结当时另有人留存。")
     else:
-        lines.append(f"- `int3.verify_custody` {state('int3.verify_custody')}：没有执行")
+        lines.append(f"- `int3.verify_custody` {state('int3.verify_custody')}：没有执行" + (no_int2 if cust["reason_code"] == needs_int2 else ""))
     return lines + [""]
+
+
+def _catalogue_scan_lines(scan: Any) -> list[str]:
+    """门控清单完整性扫描的逐条结果：清单外的用例、没有声明的门控、文件里找不到的编号、读不了的文件、对不上的例外。"""
+    if not isinstance(scan, dict):
+        return []
+    lines = [f"清单完整性扫描（`{scan['scanned']}`，按清单不扫描：{_names(scan['files_excluded'])}）："
+             + ("完整。" if scan["complete"] else f"**不完整，共 {gate_scan.gap_count(scan)} 处；补进 `research/assembly/gated_tests.json` 之后重新总装。**"), ""]
+    lines += [f"- **清单外的带门控用例** `{x['id']}`：扫描看到 {_names(x['signs'])}" for x in scan["uncatalogued"]]
+    lines += [f"- **清单没有声明的门控** `{x['id']}`：碰到 {_names(x['signs'])}，清单声明的是 {_names(x['declared'])}" for x in scan["undeclared_signs"]]
+    lines += [f"- **文件里找不到的清单编号** `{name}`：测试文件在，里面没有这个类名或方法名" for name in scan["ids_not_found"]]
+    lines += [f"- **读不了的测试文件** `{name}`：里面有没有带门控的用例不知道" for name in scan["unreadable_files"]]
+    lines += [f"- 例外清单里对不上的条目（只提示，不改状态）`{x['id']}`（`{x['list']}`）：{gate_scan.stale_text(x['problem'])}" for x in scan["stale_exceptions"]]
+    # 0.10.0 之前的报告没有这一项。它不改“完整”与否：这样的用例在上面的表里逐条是 `test_not_on_this_sha`，这一步因此不会通过。
+    lines += [f"- 清单里的编号所在的测试文件不在本检出（不改上面的结论；逐条见上表的 `test_not_on_this_sha`）`{name}`"
+              for name in scan.get("ids_without_test_file", [])]
+    return lines + ([""] if len(lines) > 2 else [])
+
+
+def _full_suite_line(full: dict[str, Any], bare_lines: Any = None) -> str:
+    """合计里全量单测的一行。跳过的次数与被跳过的用例数分开写；`executed` 是一次都没跳过的用例数，清单不可信时没有这个数。
+
+    `bare_lines` 是本机段里的 `skips_on_bare_lines`：3.10 及以前的解释器把同一条用例第二次及以后的跳过打成光秃秃的一行，
+    类级、模块级夹具里的跳过也是同样的一行，分不开；有这样的行时在这里提一句。
+    """
+    methods, executed = full.get("skipped_methods"), full.get("executed")
+    skipped = f"跳过 {full['skipped']} 次" + ("" if methods is None else f"（涉及 {methods} 条用例）")
+    bare = sum(bare_lines.values()) if isinstance(bare_lines, dict) else 0
+    return (f"- 全量单测：共 {full['ran']} 条，一次都没有跳过的 {'数不出来' if executed is None else f'{executed} 条'}，{skipped}，"
+            f"失败 {full['failures']}，报错 {full['errors']}"
+            + ("" if full["skip_list_complete"] else "（逐行读到的跳过与汇总行对不上，跳过清单不可信）")
+            + (f"（其中 {bare} 次读自这个解释器不带用例名的跳过行，记在前一条用例名下；它们也可能是类级或模块级夹具里的跳过）" if bare else ""))
+
+
+def _skip_count_text(test: dict[str, Any]) -> str:
+    """门控测试表里“unittest 结论”一栏的后缀：一条用例跳过不止一次时写明次数（各次的原文在“原文”一栏，用 ` | ` 隔开）。"""
+    events = test.get("skip_events")
+    return f"（{events} 次）" if isinstance(events, int) and events > 1 else ""
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -446,17 +501,32 @@ def render_markdown(report: dict[str, Any]) -> str:
               f"未执行 {c['not_executed']}（跳过 {c['skipped']}，不可用 {c['not_available']}）"]
     full = tot["unittest_full"]
     lines.append("- 全量单测：未运行" if full is None else
-                 f"- 全量单测：共 {full['ran']}，执行 {full['executed']}，跳过 {full['skipped']}，失败 {full['failures']}，报错 {full['errors']}"
-                 + ("" if full["skip_list_complete"] else "（逐条跳过原因未能全部解析）"))
+                 _full_suite_line(full, local["steps"].get("selfcheck.unittest", {}).get("skips_on_bare_lines")))
     gated = tot["gated_tests"]
     lines.append("- 门控测试：未运行" if gated is None else
-                 f"- 门控测试：共 {gated['total']}，执行 {gated['executed']}（通过 {gated['passed']}，失败 {gated['failed']}），"
-                 f"跳过 {gated['skipped']}，不可用 {gated['not_available']}")
+                 f"- 门控测试（按用例数，一条用例跳过几次都只算一条）：共 {gated['total']}，执行 {gated['executed']}"
+                 f"（通过 {gated['passed']}，失败 {gated['failed']}），跳过 {gated['skipped']}，不可用 {gated['not_available']}")
     six, one = tot["issue62_inferred_6_plus_1"]["pm_atlas_6"], tot["issue62_inferred_6_plus_1"]["symlink_1"]
     if six and one:
         lines.append(f"- 推断的 6 + 1（待维护者确认）：pm-atlas 6 条通过 {six['passed']}/{six['total']}；符号链接 1 条通过 {one['passed']}/{one['total']}")
     if tot["uncatalogued_skips"]:
-        lines.append(f"- 全量单测里有 {len(tot['uncatalogued_skips'])} 条跳过不在门控清单内：" + "、".join(f"`{t}`" for t in tot["uncatalogued_skips"]))
+        lines.append(f"- 全量单测里有 {len(tot['uncatalogued_skips'])} 条被跳过的用例不在门控清单内：" + "、".join(f"`{t}`" for t in tot["uncatalogued_skips"]))
+    scanned = tot.get("gated_catalogue_scan")
+    gated_step = steps["tests.gated"]
+    if scanned is None and gated_step["status"] in ("passed", "failed"):
+        # 第 11 步执行了，报告里却没有扫描结果：扫描自己没做成（清单的例外写坏了、测试目录不在）。不能写成“没有执行”。
+        lines.append(f"- 门控清单完整性扫描：**没有做成**（第 11 步执行了，状态 {gated_step['status']}，`{gated_step['reason_code']}`；"
+                     "扫描在读清单或测试目录时出错，原文在本机段 `local.steps[tests.gated].parse_error`）；清单是否完整没有核对")
+    elif scanned is None:
+        lines.append("- 门控清单完整性扫描：未运行（第 11 步没有执行）；清单是否完整没有核对")
+    else:
+        verdict = ("完整" if scanned["complete"] else
+                   f"**不完整**：清单外的带门控用例 {scanned['uncatalogued']} 条，清单没有声明的门控 {scanned['undeclared_signs']} 条，"
+                   f"文件里找不到的清单编号 {scanned['ids_not_found']} 条，读不了的测试文件 {scanned['unreadable_files']} 个（逐条见“门控测试”一节）")
+        stale = f"；例外清单里对不上的条目 {scanned['stale_exceptions']} 条（只提示）" if scanned["stale_exceptions"] else ""
+        empty = "（一个测试文件都没有扫描到：没有东西可对，这个“完整”是空的）" if scanned["complete"] and not scanned["files_scanned"] else ""
+        lines.append(f"- 门控清单完整性扫描（静态读 `tests/test_*.py`，不执行测试）：扫描 {scanned['files_scanned']} 个文件，"
+                     f"看到带门控迹象的用例 {scanned['gated_tests_seen']} 条；{verdict}{empty}{stale}")
     m = tot["matrix"]
     if m:
         lines.append(f"- 矩阵：共 {m['rows']} 行，符合预期 {m['as_expected']}，偏离 {m['deviates']}，取不到实际值 {m['not_available']}")
@@ -524,10 +594,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     if tests:
         messages = local["steps"].get("tests.gated", {}).get("messages", {})
         lines += _table(["分组", "测试", "unittest 结论", "状态", "原因代码", "原文"],
-                        [[t["group"], f"`{t['id']}`", t["unittest_outcome"], t["status"], f"`{t['reason_code']}`" if t["reason_code"] else "",
+                        [[t["group"], f"`{t['id']}`", t["unittest_outcome"] + _skip_count_text(t), t["status"],
+                          f"`{t['reason_code']}`" if t["reason_code"] else "",
                           messages.get(t["id"], "") if t["unittest_outcome"] != "ok" else ""] for t in tests])
+    elif gated_step["status"] in ("passed", "failed"):
+        lines += [f"没有逐条结果：这一步执行了，状态 {gated_step['status']}，{gated_step['reason']}", ""]
     else:
-        lines += [f"未执行：{steps['tests.gated']['status']}，{steps['tests.gated']['reason']}", ""]
+        lines += [f"未执行：{gated_step['status']}，{gated_step['reason']}", ""]
+    lines += _catalogue_scan_lines(gated_step["outputs"].get("catalogue_scan"))
 
     chain = steps["chain.candidate"]
     lines += ["## 候选 ID 证据链", ""]

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import catalog
+from . import catalog, gate_scan
 from .common import (BINARY_ENVS, DEFAULT_GIT_BASE, FROZEN_CANDIDATES, KIT_DIR, NESTED_ENV, PKG, REPO_ROOT, SLOT_ID, AssemblyError,
                      Completed, digest, is_sha256, json_from_stdout, load_json, reason_text, run_process, sha256_file, write_text)
 
@@ -132,8 +132,10 @@ class Context:
                  module_available: Callable[[str], bool] | None = None,
                  lean_probe: Callable[[], tuple[bool, str]] = default_lean_probe,
                  symlink_probe: Callable[[Path], bool] = default_symlink_probe,
-                 python_version: tuple[int, int] | None = None) -> None:
+                 python_version: tuple[int, int] | None = None, tests_dir: Path | None = None) -> None:
         self.repo_root, self.out_dir = repo_root, out_dir
+        # 门控清单完整性扫描读的测试目录：就是检出里的 tests/（第 4、11、25 步跑的也是它）。参数只供测试换成合成的目录。
+        self.tests_dir = repo_root / "tests" if tests_dir is None else tests_dir
         self.env = dict(os.environ if env is None else env)
         self.timeout, self.only = timeout, only
         self.runner, self.lean_probe = runner, lean_probe
@@ -233,21 +235,127 @@ def settle(outputs: dict[str, Any], expectations: list[dict[str, Any]], local: d
 # ---------------------------------------------------------------- 可单独测试的纯函数
 
 _HEADER = re.compile(r"^(\w+) \(([\w.]+)\)")
+_SUBTEST = re.compile(r"^  (\w+) \(([\w.]+)\) [\[(]")  # 3.11 起：子测试的结果各占一行，缩进两格，后面跟 `[消息]` 或 `(参数)`
+# 3.10 及以前：有子测试失败或报错的用例什么结论都不打，下一条用例的开头行直接接在同一行的 ` ... ` 后面
+_INLINE_HEADER = re.compile(r"(?<= \.\.\. )(\w+) \(([\w.]+)\)(?= \.\.\. |$)")
 _SKIP = re.compile(r" \.\.\. skipped (.*)$")
+_BARE_SKIP = re.compile(r"^skipped (.+)$")  # 3.10 及以前：同一条用例的第二次及以后的跳过，只有这半句，另起一行
 _RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
 _VERDICT = re.compile(r"^(OK|FAILED)(?: \((.*)\))?\s*$", re.M)
 _BAD = re.compile(r"^(ERROR|FAIL): (\w+) \(([\w.]+)\)", re.M)
+_FIXTURE_NAMES = ("setUpClass", "setUpModule", "tearDownClass", "tearDownModule")  # 类级、模块级夹具：不是用例，不在 `Ran N` 里
 
 
 def _test_id(name: str, where: str) -> str:
     return where if where.endswith("." + name) else f"{where}.{name}"  # 3.11 起括号里是完整编号，之前只到类
 
 
+def _skip_reason(raw: str) -> str:
+    try:
+        return str(ast.literal_eval(raw))
+    except (ValueError, SyntaxError):
+        return raw
+
+
+def unittest_skip_events(listing: str) -> list[tuple[str, str, bool, bool]]:
+    """从 `-v` 的逐条输出里读出每一次跳过：（编号，原文，是不是类级或模块级夹具，是不是读自光秃秃的一行），按出现的先后。
+
+    unittest 的跳过是按次数报的，汇总行的 `skipped=N` 数的也是次数：一个测试方法里每个 `subTest` 各跳过一次，
+    之后还可以整条再跳过一次。两种输出各认各的写法：
+
+    - 3.11 及以后：`方法 (模块.类.方法) ... ` 一行开头，子测试各占一行 `  方法 (模块.类.方法) (参数) ... skipped '原因'`；
+      子测试之后整条再跳过时，开头那一行重新打一遍，后面接 `skipped '原因'`。
+    - 3.10 及以前：`方法 (模块.类) ... skipped '原因'`，同一条用例其余的跳过各是紧接着的一行 `skipped '原因'`。
+      有子测试失败或报错的用例什么结论都不打，也不换行：下一条用例的开头行接在同一行的 ` ... ` 后面。
+    - 两种写法里，用例有文档字符串时，开头行（和 3.11 起的子测试行）到括号为止就换行，下一行是文档字符串的第一行，
+      ` ... ` 和结论接在文档后面。
+
+    认一行跳过要有来由，一个来由只认一次：用例的开头行（含重打的那一行）、编号与当前用例相同的子测试行，
+    各认它后面第一行以 ` ... skipped <原文>` 结尾的；旧写法的光秃秃的一行 `skipped '原因'` 只在紧跟着同一条用例的
+    上一行跳过时才认，并且后半句必须是一个字符串字面量。`0.11.0` 之前是一个开头行只认一次、认完就不再认这条用例的；
+    子测试行重新给一次来由、续行接着认，都是 `0.11.0` 加的。
+
+    认开头行同样要有来由（`0.12.0` 起）：
+
+    - 文档那一行不当开头行读，也不当子测试行读。它的位置是定的：括号后面什么都没有的开头行的下一行，
+      以及带文档的用例的子测试行的下一行。文档第一行写成 `词 (带点的名字)` 的样子，不会再被认成另一条用例。
+    - 旧写法里接在同一行的开头行只在这三条都成立时才认：当前用例是旧写法的；它的来由还没用掉（它还没有打过结论）；
+      那段字紧跟在 ` ... ` 后面，后面是 ` ... ` 或行尾。认了只换“当前是哪条用例”，不多给来由，所以读到的次数不因此变化。
+
+    分不清的情形（次数上的都靠调用方拿读到的次数与汇总行核对来兜底，一多一少正好抵消时核对也看不出；
+    归属上的核对兜不住）：
+
+    - 用例自己往标准错误上打的一行，若正好以 ` ... skipped <字>` 结尾并且排在它的结果之前，会被认成它的跳过（一直如此）；
+      文档字符串的第一行里有这样的字，也一样。
+    - 用例自己打的、照 unittest 的格式带自己编号的子测试行，会重新给一次来由（`0.11.0` 起；之前认过一次跳过就不再认）。
+      多认出来的次数比汇总行多，调用方按对不上处理。
+    - 用例自己另起一行打的 `词 (带点的名字)`，会被认成另一条用例的开头行，它之后的跳过记在那个不存在的编号名下（一直如此）。
+    - 旧写法里，紧跟在一条用例的跳过行后面的 `skipped '原因'`，也可能是下一个类的 `setUpClass` 或下一个模块的 `setUpModule` 里的跳过：
+      旧写法不给这种跳过打开头行，两者一字不差。这里记在前一条用例名下，次数对，归属可能不对；所以读自这种行的跳过另外标出来。
+      这种跳过若排在一条没有跳过的用例后面，就认不出来，读到的次数比汇总行少，调用方按对不上处理。
+    - 用例先往标准错误上打了换行、之后才跳过时，两种写法都只剩一行 `skipped '原因'`，认不出来，同样按对不上处理（一直如此）。
+    - 一条用例只跳过了一部分子测试，和它的子测试全部跳过，输出是一样的：通过的子测试什么都不打。
+    - 旧写法里，有子测试失败的用例若还往标准错误上打了不带换行的字，下一条用例的开头行就不紧跟在 ` ... ` 后面，认不出来：
+      下一条用例的跳过记在失败的那条名下，次数对，归属不对。这时这一步因为有失败本来就是 `failed`。
+    """
+    events: list[tuple[str, str, bool, bool]] = []
+    current: str | None = None
+    full_id = fixture = armed = chained = has_doc = doc_follows = False
+    for line in listing.splitlines():
+        is_doc, doc_follows = doc_follows, False  # 这一行是不是文档字符串那一行：是的话不在行首找开头行、子测试行
+        header = None if is_doc else _HEADER.match(line)
+        if header:
+            name, where = header.groups()
+            current, full_id = _test_id(name, where), where.endswith("." + name)
+            fixture, armed = (name in _FIXTURE_NAMES and not full_id), True
+            has_doc = doc_follows = header.end() == len(line)
+        elif current and full_id and not is_doc:
+            sub = _SUBTEST.match(line)
+            if sub and _test_id(*sub.groups()) == current:
+                armed, doc_follows = True, has_doc
+        skip = _SKIP.search(line)
+        if current and armed and not full_id:
+            for later in _INLINE_HEADER.finditer(line):
+                name, where = later.groups()
+                if where.endswith("." + name) or later.end() > (skip.start() if skip else len(line)):
+                    break
+                current, fixture = _test_id(name, where), name in _FIXTURE_NAMES
+                has_doc = doc_follows = later.end() == len(line)
+        if skip and current and armed:
+            events.append((current, _skip_reason(skip.group(1)), fixture, False))
+            armed, chained = False, True
+            continue
+        bare = _BARE_SKIP.match(line) if chained and current and not full_id and not fixture else None
+        reason = None
+        if bare:
+            try:
+                reason = ast.literal_eval(bare.group(1))
+            except (ValueError, SyntaxError):
+                reason = None
+        if isinstance(reason, str):
+            events.append((current, reason, fixture, True))
+            continue
+        chained = False
+    return events
+
+
 def parse_unittest_verbose(text: str) -> dict[str, Any]:
     """读 `python -m unittest -v` 写在标准错误上的输出。
 
     以最后一行 `Ran N tests` 和紧随其后的结论行为准：用例自己打印的 `OK`、嵌套运行留下的汇总都不会被当成结论。
-    跳过数取汇总行与逐条解析两者中较大的一个；两者不等时 `skip_list_complete` 为假，调用方不得把这一步记为通过。
+
+    跳过的**次数**与被跳过的**用例数**分开报，两个数可以不同（见 `unittest_skip_events`）：
+
+    - `skipped`：跳过次数，与汇总行 `skipped=N` 同一个口径；取汇总行与逐行读到的两者中较大的一个。
+    - `skip_events_listed`：逐行读到的跳过次数。
+    - `skipped_methods`：至少跳过过一次的测试方法数；编号在 `skipped_tests`。跳过不止一次的另列在 `tests_with_several_skips`（编号 → 次数）。
+    - `skipped_fixtures`：在 `setUpClass` / `setUpModule` 里跳过的类或模块（3.11 及以后才读得出），它们管的用例没有运行，也不在 `Ran N` 里。
+    - `executed`：`Ran N` 减去 `skipped_methods`，即**一次跳过都没有的测试方法数**。只跳过了一部分子测试的方法不算在内：
+      输出里看不出它其余的子测试跑了几个。清单不可信时不给这个数（`None`），不拿一个算不准的数充数；它不会是负数。
+    - `skip_list_complete`：逐行读到的次数等于汇总行的次数，并且读到的被跳过的方法不比运行的多。为假时调用方不得把这一步记为通过。
+    - `skip_messages`：编号 → 这条用例每一次跳过的原文（列表，按出现的先后），一条不丢。
+    - `skips_on_bare_lines`：编号 → 其中有几次读自旧写法的光秃秃的一行；这几次的归属可能不对（见 `unittest_skip_events`）。
+      它随解释器的输出写法变化，和 `skip_messages` 一样只进报告的本机段。
     """
     runs = list(_RAN.finditer(text))
     verdict_match = _VERDICT.search(text, runs[-1].end()) if runs else None
@@ -255,30 +363,28 @@ def parse_unittest_verbose(text: str) -> dict[str, Any]:
         raise ValueError("no unittest summary found")
     ran, verdict, detail = int(runs[-1].group(1)), verdict_match.group(1), verdict_match.group(2) or ""
     counts = {k.strip().replace(" ", "_"): int(v) for k, v in (part.split("=") for part in detail.split(",") if "=" in part)}
-    skipped: dict[str, str] = {}
-    current = None
-    for line in text[:runs[-1].start()].splitlines():
-        header = _HEADER.match(line)
-        if header:
-            current = _test_id(header.group(1), header.group(2))
-        skip = _SKIP.search(line)
-        if skip and current:
-            raw = skip.group(1)
-            try:
-                skipped[current] = str(ast.literal_eval(raw))
-            except (ValueError, SyntaxError):
-                skipped[current] = raw
-            current = None
+    events = unittest_skip_events(text[:runs[-1].start()])
+    messages: dict[str, list[str]] = {}
+    bare: dict[str, int] = {}
+    for ident, reason, _, on_bare_line in events:
+        messages.setdefault(ident, []).append(reason)
+        if on_bare_line:
+            bare[ident] = bare.get(ident, 0) + 1
+    fixtures = sorted({ident for ident, _, is_fixture, _ in events if is_fixture})
+    methods = sorted(set(messages) - set(fixtures))
     summary_skipped = counts.get("skipped", 0)
-    n_skipped = max(summary_skipped, len(skipped))
+    complete = len(events) == summary_skipped and len(methods) <= ran
     return {
-        "result": verdict, "ran": ran, "skipped": n_skipped,
+        "result": verdict, "ran": ran, "skipped": max(summary_skipped, len(events)),
+        "skip_events_listed": len(events), "skipped_methods": len(methods),
         "failures": counts.get("failures", 0), "errors": counts.get("errors", 0),
         "expected_failures": counts.get("expected_failures", 0), "unexpected_successes": counts.get("unexpected_successes", 0),
-        "executed": ran - n_skipped,
-        "skipped_tests": sorted(skipped), "skip_list_complete": len(skipped) == summary_skipped,
+        "executed": ran - len(methods) if complete else None,
+        "skipped_tests": methods, "skipped_fixtures": fixtures,
+        "tests_with_several_skips": {ident: len(found) for ident, found in sorted(messages.items()) if len(found) > 1},
+        "skip_list_complete": complete,
         "failed_tests": sorted({_test_id(n, w) for _, n, w in _BAD.findall(text)}),
-        "skip_messages": skipped,
+        "skip_messages": messages, "skips_on_bare_lines": bare,
     }
 
 
@@ -345,20 +451,38 @@ def compare_candidate_sets(frozen: dict[str, Any], fresh: dict[str, Any]) -> dic
 
 
 _EXPLICIT = re.compile(r"^(binary_missing:\w+|lean_unavailable|module_not_on_this_sha:[\w.]+|symlink_not_permitted|checkout_dirty:\w+|python_too_old)")
-# 顺序即优先级。前两条排在二进制之前：INT-1 那条跳过原因里也有“pm-atlas”字样，但它说的是平台，不是缺二进制。
-_KEYWORDS = (("不含 referenced_decls", "pm_atlas_output_outdated"),
+# 顺序即优先级。硬链接那条排在最前：它的原文后面跟着操作系统的报错，里面有临时目录的路径，路径里碰巧有“Lean”“pm-atlas”
+# 这类字样时不能被后面的关键词认走。接下来两条排在二进制之前：INT-1 那条跳过原因里也有“pm-atlas”字样，但它说的是平台，不是缺二进制。
+# INT-3 的“不能创建符号链接或硬链接”仍按符号链接记（原文同时说了两种）；只说“不能创建硬链接”的那一条按硬链接记。
+_KEYWORDS = (("lacks hard links", "hardlink_not_supported"), ("不能创建硬链接", "hardlink_not_supported"),
+             ("不含 referenced_decls", "pm_atlas_output_outdated"),
              ("Windows 上不能直接执行", "platform_not_supported"),
              ("目录权限位挡不住", "permission_bits_not_enforced"),
              ("PM_ATLAS_BIN", "binary_missing:PM_ATLAS_BIN"), ("pm-atlas", "binary_missing:PM_ATLAS_BIN"),
              ("PM_MATH_CORE_BIN", "binary_missing:PM_MATH_CORE_BIN"), ("pm-math-core", "binary_missing:PM_MATH_CORE_BIN"),
              ("PM_PARITY_LAB_BIN", "binary_missing:PM_PARITY_LAB_BIN"), ("pm-parity-lab", "binary_missing:PM_PARITY_LAB_BIN"),
              ("符号链接", "symlink_not_permitted"), ("symlink", "symlink_not_permitted"),
-             ("research.ranked_replay 不可导入", "module_not_on_this_sha:research.ranked_replay"),
-             ("repro receipt not yet generated", "committed_file_missing"), ("Lean", "lean_unavailable"))
+             ("repro receipt not yet generated", "committed_file_missing"), ("report.json not present", "committed_file_missing"),
+             ("Lean", "lean_unavailable"))
+# `Path.hardlink_to` 是 3.10 才有的标准库接口。低于 3.10 的解释器上调用它的用例报这一句 AttributeError：
+# 是解释器的原因，说明不了被测代码的对错。只认这一句原文、只认 `catalog.PY310_STDLIB_API_TESTS` 点名的用例，
+# 不按测试文件整个放过，也不按这句话放过别的用例（被测代码里调用它而报错，是那段代码在旧解释器上跑不了）。
+_PY310_ONLY_API = re.compile(r"^AttributeError: '\w*Path' object has no attribute 'hardlink_to'$")
+# 探针在测试文件导入不了 INT-2 时写下的那一句（unittest_probe.run_ids：`ModuleNotFoundError: <缺的模块>`）。
+_INT2_IMPORT_ERROR = f"ModuleNotFoundError: {catalog.INT2}"
 
 
-def classify_test(result: dict[str, str], binaries_present: dict[str, bool],
-                  python_version: tuple[int, int] | None = None) -> tuple[str, str | None]:
+def classify_skip_message(message: str) -> str:
+    """一条跳过原文的原因代码：以代码开头的直接取，否则按关键词，都对不上是 `skip_reason_unclassified`。"""
+    explicit = _EXPLICIT.match(message)
+    if explicit:
+        return explicit.group(1)
+    return next((code for word, code in _KEYWORDS if word in message), "skip_reason_unclassified")
+
+
+def classify_test(result: dict[str, Any], binaries_present: dict[str, bool],
+                  python_version: tuple[int, int] | None = None,
+                  modules_present: dict[str, bool] | None = None) -> tuple[str, str | None]:
     """把 unittest 自己的结论归成四种状态之一，并给出原因代码。这里不改判任何用例。"""
     kind, message = result["outcome"], result.get("message", "")
     if kind == "ok":
@@ -368,15 +492,24 @@ def classify_test(result: dict[str, str], binaries_present: dict[str, bool],
     if kind == "id_not_found":  # 文件在，用例不在：多半是改了名，清单需要跟着改，不能当作“模块未合入”
         return "failed", "test_id_not_found"
     if kind == "skipped":
-        explicit = _EXPLICIT.match(message)
-        if explicit:
-            return "skipped", explicit.group(1)
-        return "skipped", next((code for word, code in _KEYWORDS if word in message), "skip_reason_unclassified")
+        # 一条用例可以跳过不止一次（各个子测试、之后整条），原因不必相同。每一条原文各归一次类：
+        # 归到同一个代码就用它；归到不同的代码时不挑其中一个，全部写进 `skip_reasons_differ:<代码>+<代码>`。
+        codes = sorted({classify_skip_message(text) for text in (result.get("skip_messages") or [message])})
+        return "skipped", codes[0] if len(codes) == 1 else "skip_reasons_differ:" + "+".join(codes)
     if kind == "error" and "pm-atlas binary not found" in message and not binaries_present.get("PM_ATLAS_BIN"):
         return "not_available", "binary_missing:PM_ATLAS_BIN"  # 这两条用例找不到二进制时报错而不是跳过
     if (kind == "error" and python_version is not None and python_version < MIN_PYTHON
             and str(result.get("id", "")).split(".")[0] in catalog.MODERN_PYTHON_TEST_MODULES):
         return "not_available", "python_too_old"  # 被测实现在这个解释器上跑不起来；报错说明不了模块的对错
+    if (kind == "error" and python_version is not None and python_version < MIN_PYTHON and _PY310_ONLY_API.match(message)
+            and str(result.get("id", "")) in catalog.PY310_STDLIB_API_TESTS):
+        return "not_available", "python_too_old"  # 清单点名的用例自己调用了 3.10 才有的标准库接口
+    # INT-3 的测试文件导入时就要 INT-2。只认探针的这一句原文、只认清单点名的测试文件、只在 INT-2 确实不在本 SHA 上时认；
+    # INT-2 在而仍然导入不了、别的导入错误、别的测试文件，照旧是 failed。没给 modules_present 时不认。
+    if (kind == "error" and message == _INT2_IMPORT_ERROR and modules_present is not None
+            and modules_present.get(catalog.INT2) is False
+            and str(result.get("id", "")).split(".")[0] in catalog.INT2_DEPENDENT_TEST_MODULES):
+        return "not_available", f"module_not_on_this_sha:{catalog.INT2}"
     return "failed", "test_failure" if kind in ("failure", "unexpected_success") else "test_error"
 
 
@@ -389,7 +522,21 @@ def silent_gate_unmet(entry: dict[str, Any], environment: dict[str, Any]) -> str
     return None
 
 
+def skip_messages_of(result: dict[str, Any]) -> list[str]:
+    """探针记下的这条用例每一次跳过的原文；不是跳过的用例是空列表。旧形状的记录只有一条 `message`。"""
+    if result.get("outcome") != "skipped":
+        return []
+    listed = result.get("skip_messages")
+    return [str(x) for x in listed] if isinstance(listed, list) and listed else [str(result.get("message", ""))]
+
+
+def message_text(result: dict[str, Any]) -> str:
+    """写进本机段、显示在 Markdown“原文”一栏的文字：跳过不止一次时每一条都在，用 ` | ` 隔开。"""
+    return " | ".join(skip_messages_of(result)) or str(result.get("message") or "")
+
+
 def summarize_tests(tests: list[dict[str, Any]]) -> dict[str, int]:
+    """按用例数：一条用例一行，跳过几次都只算一条（次数在各行的 `skip_events`）。"""
     count = {s: sum(t["status"] == s for t in tests) for s in ("passed", "failed", "skipped", "not_available")}
     return {"total": len(tests), "executed": count["passed"] + count["failed"], **count}
 
@@ -533,12 +680,12 @@ def h_unittest(ctx: Context, proc: Completed) -> dict[str, Any]:
         parsed = parse_unittest_verbose(proc.stderr)  # unittest 只往标准错误写；标准输出是用例自己的打印，不参与
     except ValueError:
         return outcome("failed", f"nonzero_exit:{proc.exit_code}" if proc.exit_code else "output_unparseable")
-    local = {"skip_messages": parsed.pop("skip_messages")}
+    local = {"skip_messages": parsed.pop("skip_messages"), "skips_on_bare_lines": parsed.pop("skips_on_bare_lines")}
     if proc.exit_code != 0 or parsed["result"] != "OK":
         return outcome("failed", f"tests_failed:{parsed['failures'] + parsed['errors']}", parsed, local=local)
     if not parsed["skip_list_complete"]:
         return outcome("failed", "unittest_summary_inconsistent", parsed, local=local)
-    if parsed["skipped"]:
+    if parsed["skipped"]:  # 跳过次数（汇总行的口径）；只要有一次跳过，这一步就不是通过
         return outcome("skipped", f"tests_skipped:{parsed['skipped']}", parsed, local=local)
     return outcome("passed", None, parsed, local=local)
 
@@ -646,7 +793,8 @@ def h_k3(ctx: Context, proc: Completed) -> dict[str, Any]:
                             expect("counts", catalog.EXPECT_K3_COUNTS, counts)])
 
 
-def _probe_results(ctx: Context, proc: Completed, json_name: str) -> list[dict[str, str]] | dict[str, Any]:
+def _probe_results(ctx: Context, proc: Completed, json_name: str) -> list[dict[str, Any]] | dict[str, Any]:
+    """探针的逐条结果：一条用例（测试方法）一条，跳过几次都在同一条里（`unittest_probe`）。"""
     return broken(proc) or load_json(ctx.out(json_name))["tests"]
 
 
@@ -655,26 +803,39 @@ def gated_catalogue() -> dict[str, Any]:
 
 
 def h_gated(ctx: Context, proc: Completed) -> dict[str, Any]:
+    """按编号补跑清单里的用例；同时静态扫描检出里的 `tests/`，核对清单是不是完整（`gate_scan`）。
+
+    扫描结果进这一步的输出（确定性段）。清单不完整时这一步 `failed`（`gated_catalogue_incomplete:<数>`），
+    即使清单里的用例全部通过：清单外的带门控用例，真实分支跑没跑，这一步没有逐条核对过。
+    清单里的用例本身有失败时，原因代码仍是 `tests_failed:<数>`；扫描结果照样写在输出里。例外清单里对不上的条目只记录，不改状态。
+    """
+    catalogue = gated_catalogue()
+    scan = gate_scan.check_catalogue(catalogue, ctx.tests_dir)
     results = _probe_results(ctx, proc, "gated-tests.json")
     if isinstance(results, dict):
+        results["outputs"] = {"catalogue_scan": scan}
         return results
-    spec = {t["id"]: t for t in gated_catalogue()["tests"]}
+    spec = {t["id"]: t for t in catalogue["tests"]}
     present = ctx.environment["binaries_present"]
     tests, messages = [], {}
     for r in results:
-        status, code = classify_test(r, present, ctx.python_version)
+        status, code = classify_test(r, present, ctx.python_version, ctx.environment.get("modules_present"))
         entry = spec[r["requested"]]
         unmet = silent_gate_unmet(entry, ctx.environment) if status == "passed" else None
         if unmet:
             status, code = "not_available", f"silent_gate_unmet:{unmet}"
         tests.append({"group": entry["group"], "gate": entry["gate"], "requested": r["requested"], "id": r["id"],
-                      "unittest_outcome": r["outcome"], "status": status, "reason_code": code, "reason": reason_text(code)})
-        if r.get("message"):
-            messages[r["id"]] = r["message"]
+                      "unittest_outcome": r["outcome"], "status": status, "reason_code": code, "reason": reason_text(code),
+                      "skip_events": len(skip_messages_of(r))})
+        if message_text(r):
+            messages[r["id"]] = message_text(r)
     groups = sorted({t["group"] for t in tests})
     outputs = {"tests": tests, "counts": summarize_tests(tests),
-               "by_group": {g: summarize_tests([t for t in tests if t["group"] == g]) for g in groups}}
-    return tests_outcome(tests, outputs, {"messages": messages})
+               "by_group": {g: summarize_tests([t for t in tests if t["group"] == g]) for g in groups}, "catalogue_scan": scan}
+    result = tests_outcome(tests, outputs, {"messages": messages})
+    if result["status"] != "failed" and not scan["complete"]:
+        return outcome("failed", f"gated_catalogue_incomplete:{gate_scan.gap_count(scan)}", outputs, local={"messages": messages})
+    return result
 
 
 def h_matrix_tests(ctx: Context, proc: Completed) -> dict[str, Any]:
@@ -684,10 +845,11 @@ def h_matrix_tests(ctx: Context, proc: Completed) -> dict[str, Any]:
     present = ctx.environment["binaries_present"]
     tests, messages = [], {}
     for r in results:
-        status, code = classify_test(r, present, ctx.python_version)
-        tests.append({"id": r["id"], "unittest_outcome": r["outcome"], "status": status, "reason_code": code, "reason": reason_text(code)})
-        if r.get("message"):
-            messages[r["id"]] = r["message"]
+        status, code = classify_test(r, present, ctx.python_version, ctx.environment.get("modules_present"))
+        tests.append({"id": r["id"], "unittest_outcome": r["outcome"], "status": status, "reason_code": code, "reason": reason_text(code),
+                      "skip_events": len(skip_messages_of(r))})
+        if message_text(r):
+            messages[r["id"]] = message_text(r)
     outputs = {"tests": tests, "counts": summarize_tests(tests)}
     return tests_outcome(tests, outputs, {"messages": messages})
 
@@ -702,7 +864,7 @@ def scope_expectations(scope: Any, receipt_status: Any) -> list[dict[str, Any]]:
     - `fixed_source_recheck.receipt_status`：这一块转述的回执状态，要与回执本身（`run` 里是这条候选的计分所依据的回执）的状态是同一个词。
     - `fixed_source_recheck.atlas_entries_binding_this_run.status`：本次运行的图谱核对只能是通过或没有执行。
       INT-1 自己报 `failed`（或别的词）而命令仍以 0 退出时，转录它的这一步不能算通过。
-    这一块缺失时两条都对不上：INT-1 @ 4f24c2e 的 `run` 与 `recheck` 每次都写它。
+    这一块缺失时两条都对不上：INT-1 @ 3afc29f 的 `run` 与 `recheck` 每次都写它。
     """
     scope = scope if isinstance(scope, dict) else {}
     atlas = scope.get("atlas_entries_binding_this_run")
@@ -971,13 +1133,24 @@ def h_int2_score(ctx: Context, proc: Completed) -> dict[str, Any]:
 
 
 def h_int2_verify(ctx: Context, proc: Completed) -> dict[str, Any]:
+    """INT-2 的最后一步：复算通过，并且 K、F、报告摘要就是清单钉住的三个值（`catalog.INT2_PINNED`）。
+
+    K 与 F 是第 18、19 步读到、本步命令行里传进去的那两个值；报告摘要读自本步的标准输出。三个值放在这里一起核对，
+    前面几步不因钉住的值过期而停下。对不上时本步 `failed`（`expectation_mismatch:<哪一个>`），实际值照样写在输出里。
+    """
     if broken(proc):
         return broken(proc)
     words = proc.stdout.split()
-    outputs = {"verified": words[:1] == ["verified"], "report_sha256": words[1] if len(words) > 1 else None}
+    outputs = {"verified": words[:1] == ["verified"], "report_sha256": words[1] if len(words) > 1 else None,
+               "pins": {"key_sha256": ctx.vars.get("int2.K"), "frozen_sha256": ctx.vars.get("int2.F")}}
+    checks = [expect("verified", True, outputs["verified"])]
     if not is_sha256(outputs["report_sha256"]):
-        return outcome("failed", "digest_missing:report_sha256", outputs, [expect("verified", True, outputs["verified"])])
-    return settle(outputs, [expect("verified", True, outputs["verified"])])
+        return outcome("failed", "digest_missing:report_sha256", outputs, checks)
+    want = catalog.INT2_PINNED
+    checks += [expect_digest("key_sha256", want["key_sha256"], outputs["pins"]["key_sha256"]),
+               expect_digest("frozen_sha256", want["frozen_sha256"], outputs["pins"]["frozen_sha256"]),
+               expect_digest("report_sha256", want["report_sha256"], outputs["report_sha256"])]
+    return settle(outputs, checks)
 
 
 _ENV_RECORD_PATH = re.compile(r"^environment/[\w.-]+\.json$")
@@ -1020,21 +1193,16 @@ def h_int3_run(ctx: Context, proc: Completed) -> dict[str, Any]:
             "verify_anchored", "verify_conclusion", "verify_anchor_origin", "int2_pack_sha256", "int2_frozen_sha256",
             "environment_records")
     outputs = {k: doc[k] for k in keys if k in doc}
-    # 这次用了哪套 INT-2 结构校验。它随 INT-2 在不在而变，对同一个 SHA 是定值。先读新键，新键不在才读旧别名。
-    present = [k for k in catalog.INT3_VALIDATOR_KEYS if doc.get(k) is not None]
-    outputs["int2_validator"] = doc[present[0]] if present else None
-    outputs["int2_validator_key"] = present[0] if present else None
-    outputs["int2_on_this_sha"] = ctx.module_available(catalog.INT2)
+    # INT-3 报出的结构校验标签，读自输出的 `int2_validator`；缺了记 None。走到这里时 INT-2 一定在本 SHA 上：
+    # 它不在时这一步在 precheck 里就记了 not_available，不启动命令（见 build_steps 里这一步的 modules）。
+    outputs["int2_validator"] = doc.get("int2_validator")
     outputs["environment_record_files"] = int3_environment_records(ctx.out("int3"), doc.get("environment_records"))
     checks = [expect(k, True, doc.get(k)) for k in ("ok", "verify_ok", "matches_committed_sample")]
     checks.append(expect("status", "synthetic_offline_only", doc.get("status")))
     checks.append(expect("verify_anchored", True, doc.get("verify_anchored")))
-    # INT-2 在本 SHA 上时，INT-3 报出的标签必须是“INT-2 的真实校验加自带镜像”这个固定值。标签是 INT-3 自己说的
-    # “这个环境里选哪一套”，对上只说明它没有报成只用镜像；真的调用了几次只写在它的环境记录里，那不是证据，这里不核对。
-    if outputs["int2_on_this_sha"]:
-        checks.append(expect("int2_validator", catalog.INT3_VALIDATOR_WITH_INT2, outputs["int2_validator"]))
-    if len(present) > 1:  # 新旧两个键都在时必须同值；不同就说不清 INT-3 到底用了哪一套
-        checks.append(expect("int2_validator_legacy_alias", outputs["int2_validator"], doc[present[1]]))
+    # 标签必须是钉住的那一个字面值：读到别的值、或读不到，都对不上。标签是 INT-3 自己报的，对上只说明它报的还是这一套；
+    # 真的调用了几次只写在它的环境记录里，那不是证据，这里不核对。
+    checks.append(expect("int2_validator", catalog.INT3_VALIDATOR, outputs["int2_validator"]))
     if proc.exit_code != 0:
         return outcome("failed", f"nonzero_exit:{proc.exit_code}", outputs, checks)
     unreadable = unreadable_lists(outputs, INT3_UNMET_FIELDS)
@@ -1162,12 +1330,16 @@ def build_steps() -> list[Step]:
         Step("int2.verify", "INT-2：凭同样的 K、F 复算报告",
              (*_I2, "verify", *_I2IO, "--expected-sha256", "{var:int2.F}", "--report", "{out}/int2/report.json"),
              h_int2_verify, modules=(catalog.INT2,), depends=("int2.score",), needs_modern_python=True),
+        # INT-3 的两条命令都直接调用 INT-2 的 `research.ranked_replay.freeze`（没有自带的第二套校验）。INT-2 不在本 SHA 上时
+        # 它们以退出码 3 报 `int2_interface_drift`：那是这个 SHA 上缺前置模块，既不是通过，也不是 INT-3 在这个 SHA 上的失败。
+        # 所以两个模块都列为前置：缺哪个，precheck 记 not_available（module_not_on_this_sha:<缺的那个>），不启动命令。
+        # 先查 INT-3 自己，再查 INT-2。INT-2 在而 INT-3 仍报接口变了，命令照常启动，那是真失败（nonzero_exit:3）。
         Step("int3.run", "INT-3：合成样例全流程（发布 → 隔离输入 → 冻结 → 评分 → 复算）",
-             (*_I3, "run", "--out-dir", "{out}/int3"), h_int3_run, modules=(catalog.INT3,)),
+             (*_I3, "run", "--out-dir", "{out}/int3"), h_int3_run, modules=(catalog.INT3, catalog.INT2)),
         Step("int3.verify_custody", "INT-3：保管端凭外部留存的摘要独立复算",
              (*_I3, "verify", "--run-dir", "{out}/int3", "--custody-only", "--no-write",
               "--expected-freeze-sha256", "{var:int3.freeze}", "--expected-release-sha256", "{var:int3.release}"),
-             h_int3_verify, modules=(catalog.INT3,), depends=("int3.run",)),
+             h_int3_verify, modules=(catalog.INT3, catalog.INT2), depends=("int3.run",)),
         Step("tests.matrix", "按编号运行为矩阵提供实际值的测试",
              (*_PROBE, "{out}/matrix-tests.json", *catalog.matrix_test_ids()), h_matrix_tests, runs_tests=True),
         Step("matrix.public_cases", "公开样例矩阵：七类情形的预期与实际", None, h_matrix),
