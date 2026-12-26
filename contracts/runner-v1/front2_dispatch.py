@@ -163,8 +163,7 @@ def run_front2_job(
             duration_ms=elapsed,
             diagnostics=str(exc),
         )
-        adapter_mod.atomic_write_json(out_path, res)
-        return 2
+        return adapter_mod.write_job_result(out_path, job, res)
 
     repro_cmd = " ".join(repro_parts)
     if dry_run:
@@ -185,8 +184,7 @@ def run_front2_job(
             },
             extra_metrics=extra_metrics,
         )
-        adapter_mod.atomic_write_json(out_path, res)
-        return 0
+        return adapter_mod.write_job_result(out_path, job, res)
 
     if not script_path.is_file():
         elapsed = int((time.monotonic() - start) * 1000)
@@ -199,8 +197,7 @@ def run_front2_job(
             duration_ms=elapsed,
             diagnostics=f"front2 script not found: {script_rel}",
         )
-        adapter_mod.atomic_write_json(out_path, res)
-        return 3
+        return adapter_mod.write_job_result(out_path, job, res)
 
     clean_env = adapter_mod.build_clean_env()
 
@@ -228,8 +225,7 @@ def run_front2_job(
                 duration_ms=elapsed,
                 diagnostics=f"{runner_kind} exceeded timeout_secs={job['timeout_secs']}",
             )
-            adapter_mod.atomic_write_json(out_path, res)
-            return 124
+            return adapter_mod.write_job_result(out_path, job, res)
 
         if proc.returncode != 0 or not rep_tmp.is_file():
             elapsed = int((time.monotonic() - start) * 1000)
@@ -243,8 +239,7 @@ def run_front2_job(
                 duration_ms=elapsed,
                 diagnostics=f"{runner_kind} exited with {proc.returncode}: {err_tail}",
             )
-            adapter_mod.atomic_write_json(out_path, res)
-            return 3
+            return adapter_mod.write_job_result(out_path, job, res)
 
         max_out = job["resource_limits"]["max_output_bytes"]
         rep_bytes, read_err = adapter_mod.read_bounded_report(rep_tmp, max_out)
@@ -259,13 +254,13 @@ def run_front2_job(
                 duration_ms=elapsed,
                 diagnostics=read_err or f"report exceeded max_output_bytes={max_out}",
             )
-            adapter_mod.atomic_write_json(out_path, res)
-            return 3
+            return adapter_mod.write_job_result(out_path, job, res)
 
         rep_obj = json.loads(rep_bytes.decode("utf-8"))
         artifacts: list[dict[str, Any]] = []
+        pending: dict[Path, bytes] = {}
         if artifacts_dir is not None:
-            adapter_mod.atomic_write_bytes(artifacts_dir / artifact_name, rep_bytes)
+            pending[artifacts_dir / artifact_name] = rep_bytes
             artifacts.append(
                 {
                     "name": artifact_name,
@@ -318,5 +313,4 @@ def run_front2_job(
             summary=summary,
             extra_metrics=extra_metrics,
         )
-        adapter_mod.atomic_write_json(out_path, res)
-        return 0
+        return adapter_mod.write_job_result(out_path, job, res, pending)
