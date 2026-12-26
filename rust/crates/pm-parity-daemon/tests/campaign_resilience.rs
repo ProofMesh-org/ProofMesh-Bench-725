@@ -742,6 +742,45 @@ fn mid_run_truncation_then_resume_is_idempotent() {
 }
 
 #[test]
+fn resume_accepts_completed_results_with_consecutive_dots_in_ids() {
+    let dir = ScratchDir::new("dotted-ids");
+    let campaign = json!({
+        "schema_version": 1,
+        "campaign_id": "dotted-ids",
+        "candidate_budget": 1,
+        "tasks": [clean_task(
+            "trial..v2",
+            "dotted",
+            "level_of_dist_gt_half",
+            "sparse_N",
+            "spectral_trace",
+            vec![dual_rep_subtask("item..1", 1)],
+        )],
+    });
+    let spec = write_spec(&dir, "campaign.json", &campaign);
+    let state = dir.join("state");
+    let outcome = run_campaign(
+        &spec,
+        &state,
+        &RunOptions {
+            max_seconds: 60,
+            max_memory_mb: MAX_MEMORY_MB,
+        },
+    )
+    .expect("run campaign with consecutive dots in both IDs");
+    assert_eq!(outcome.tasks_completed, 1);
+    let result = state.join("tasks/trial..v2/item..1.json");
+    let original = fs::read(&result).expect("committed result");
+
+    let resumed = resume_campaign(&state).expect("resume completed campaign");
+    assert!(resumed.resumed);
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.subtasks_completed, 1);
+    assert_eq!(resumed.candidate_cost_spent, 1);
+    assert_eq!(fs::read(result).unwrap(), original);
+}
+
+#[test]
 fn budget_circuit_breakers_stop_gracefully_and_persist_a_verifiable_checkpoint() {
     // ---- candidate-count budget (cumulative across resume) ----
     let dir = ScratchDir::new("budget");
