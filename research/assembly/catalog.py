@@ -49,6 +49,13 @@ EXPECT_K3_COUNTS = {"total": 11, "supported": 1, "conflict": 5, "insufficient": 
 
 CHAIN_CANDIDATE = "hb-full"  # 候选 ID 证据链用的公开样例（INT-1 的两前提正例）
 
+# #95 按合入版 #58 从固定源重抽取并现场运行 Lean。第 12 步核对报告和计分，第 14 步核对回执。
+INT1_PINNED = {
+    "report_sha256": "39ff6488c4307f3111888b45beb37a23c4ec4da1abdc4228497d62430abd7868",
+    "scores_sha256": "5298e1482b0a8a37d568713e342f2c58fa1b42f51e516311d2989efb479ec843",
+    "receipt_sha256": "0cbc8e4ac4f8625686b3585d091103f5025db282923013336179bb9c2051cfb9",
+}
+
 # INT-1 固定源复核回执的状态（INT-1 @ 3afc29f 的 `recheck.RECEIPT_STATUSES`）。期望的状态由工具逐项读到的内容推出：
 # 读到的每一项都是 `passed`，才是 all_executed 这个值；只要有一项不是（没有执行、不适用、读不出），就只能是 required_only 这个值。
 # 别的状态（`failed`、`not_run`）或两者对不上，`int1.recheck` 一律记失败。

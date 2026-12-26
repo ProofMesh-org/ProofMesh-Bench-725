@@ -1,8 +1,7 @@
 """第 1 跳：固定源语义记录的接入（#35 / PR #58 的形状只在本文件出现）。
 
-PR #58 尚未合入 `dev`，这里只按它公开的单声明样例
-`pm-amplifier/semantic-declaration-sample/v1` 做严格读取，不导入 `semantic_adapter`。
-#58 合入后若字段有变，只需改本文件；下游各跳只认 `SOURCE_RECORD_SCHEMA` 这一种内部形状。
+直接读取合入版样例。用固定语料生成图谱与语义旁路，再由 #58 独立重抽取、逐项核对。
+下游各跳只认 `SOURCE_RECORD_SCHEMA` 这一种内部形状。
 
 严格的含义：字段集合必须恰好一致，缺字段、未知字段、类型不符、前提重名、
 静态抽取与样例自带的内核核对在前提名上不一致，都会报错并指出位置。
@@ -11,17 +10,22 @@ PR #58 尚未合入 `dev`，这里只按它公开的单声明样例
 from __future__ import annotations
 
 import hashlib
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from research.amplifier import semantic_adapter
+from research.amplifier.ir import load_json_bounded
+
 from .common import (
-    SHA256, SOURCE_RECORD_SCHEMA, ContractError, exact_keys, file_sha256, load_json, non_empty_str, seal,
+    REPO_ROOT, SHA256, SOURCE_RECORD_SCHEMA, ContractError, exact_keys, file_sha256, load_json, non_empty_str, seal,
 )
 
 PR58_SAMPLE_SCHEMA = "pm-amplifier/semantic-declaration-sample/v1"
 PR58_INDEX_SCHEMA = "pm-atlas/semantic-index/v1"
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "pr58"
-HEATH_BROWN_SAMPLE = FIXTURE_DIR / "sample_heath_brown_k3.json"
+SEMANTIC_DIR = REPO_ROOT / "research/amplifier/semantic"
+HEATH_BROWN_SAMPLE = SEMANTIC_DIR / "sample_heath_brown_k3.json"
 PROVENANCE = FIXTURE_DIR / "PROVENANCE.json"
 
 _SAMPLE_KEYS = {
@@ -166,8 +170,57 @@ def fixture_provenance() -> dict[str, Any]:
         "schema", "upstream_pull_request", "upstream_issue", "upstream_branch", "upstream_head_commit",
         "upstream_path", "git_blob_sha1", "sha256", "bytes", "state_when_copied", "note",
     })
+    if info["upstream_path"] != HEATH_BROWN_SAMPLE.relative_to(REPO_ROOT).as_posix():
+        raise ContractError("PR #58 sample path does not match PROVENANCE.json")
     raw = HEATH_BROWN_SAMPLE.read_bytes()
     blob = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()  # 与 `git hash-object` 同算法
     if (file_sha256(HEATH_BROWN_SAMPLE), len(raw), blob) != (info["sha256"], info["bytes"], info["git_blob_sha1"]) or b"\r" in raw:
         raise ContractError("PR #58 fixture bytes do not match PROVENANCE.json")
     return info
+
+
+def pinned_semantic_digests() -> dict[str, str]:
+    """合入版语义报告中的参照值，仅供比较。"""
+    return load_json(SEMANTIC_DIR / "report.json")["semantic_source_recheck"]
+
+
+def verify_semantic_source(binary: Path) -> dict[str, str]:
+    """按 #58 清单独立索引两次。只把核对后的两个摘要交给回执，绝不从报告复制执行结果。"""
+    fixture_provenance()
+    corpus = semantic_adapter._load_corpus(SEMANTIC_DIR / "corpus.json")
+    binary = binary.resolve()
+    roots = [(slot["slot_id"], str(REPO_ROOT / slot["root"])) for slot in corpus["slots"]]
+    with tempfile.TemporaryDirectory(prefix="int1-semantic-") as tmp:
+        out, sidecar = Path(tmp) / "atlas.json", Path(tmp) / "semantic.json"
+        semantic_adapter._run_pm_atlas(str(binary), roots, out, sidecar)
+        atlas = load_json_bounded(out, max_bytes=semantic_adapter.MAX_SEMANTIC_BYTES)
+        index = semantic_adapter.load_semantic_index(sidecar)
+    fresh = semantic_adapter.recheck_from_source(corpus, binary, REPO_ROOT, atlas, index)
+    semantic_adapter.validate_semantic_binding(atlas, index, source_recheck=fresh)
+    if fresh != pinned_semantic_digests():
+        raise ContractError("semantic re-extraction differs from the pinned #58 corpus digests")
+    _check_sample_binding(load_json(HEATH_BROWN_SAMPLE), index)
+    return fresh
+
+
+def _check_sample_binding(sample: dict[str, Any], index: dict[str, Any]) -> None:
+    """比对单声明样例与旁路，包括未透传到内部记录的字段。"""
+    source = sample["source"]
+    matches = [r for r in index["records"] if r["entry_id"] == source["atlas_entry_id"]]
+    if len(matches) != 1 or matches[0]["status"] != "parsed":
+        raise ContractError("expected one parsed semantic record for the #58 sample")
+    rec = matches[0]
+    binding = {"semantic_extractor": index.get("extractor"), "semantic_index_schema": index["schema"],
+               **{k: index.get(k) for k in ("atlas_entries_sha256", "atlas_generator", "atlas_schema_version")}}
+    if binding != sample["atlas_binding"] or any(rec[k] != source[k] for k in ("rel_path", "file_sha256", "line_no")):
+        raise ContractError("semantic index version or source differs from the #58 sample")
+    # 样例不携带新版旁路中的 has_default 与前提 parts；本声明两者都必须为空。
+    fields = {
+        "binders": [b | {"has_default": False} for b in sample["binders"]],
+        "premises": [p | {"parts": []} for p in sample["premises"]],
+    }
+    if rec["qualified_name"] != sample["declaration"] or sample["relation_origin"] != semantic_adapter.RELATION_ORIGIN_STATIC:
+        raise ContractError("semantic declaration or relation origin differs from the #58 sample")
+    for key in ("binders", "premises", "slot_id", "let_bindings", "quantifiers", "conclusion", "relation", "relation_reason"):
+        if rec.get(key) != fields.get(key, sample[key]):
+            raise ContractError(f"semantic record differs from the #58 sample: {key}")

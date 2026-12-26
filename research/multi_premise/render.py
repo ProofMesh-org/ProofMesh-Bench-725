@@ -31,16 +31,10 @@ def _recheck_scope(report: dict[str, Any]) -> list[str]:
     else:
         verdict = "**没有通过**。"
     unexecuted = [f"- 未执行 `{u['id']}`（`{u['status']}`）：{u['reason']}" for u in r["unexecuted_checks"]]
-    if r["atlas_entries_binding"] == "not_run":
-        atlas = ("`atlas_entries_binding` 在报告里记未执行：它要用 pm-atlas 重新索引，结果随运行环境而定，"
-                 "由 `cli run` / `cli recheck` / `cli export-inputs` / `cli atlas-check` 逐次执行。"
-                 "`cli run` 的结果写进 `run-status.json`，`cli export-inputs` 的写进 `inputs-manifest.json`，"
-                 "`cli recheck` / `cli atlas-check` 的只在各自的输出里；"
-                 "重新索引与记录不一致时，该次运行构造的回执全部为 `failed`"
-                 "（含取自内核导出、自身不带图谱摘要的记录的回执），没有候选晋升；"
-                 "有 pm-atlas 但重新索引没有跑成时记未执行并写明原因。")
-    else:
-        atlas = f"`atlas_entries_binding` 在本次运行里执行了，结果 `{r['atlas_entries_binding']}`。"
+    atlas = (f"`atlas_entries_binding` 的结果为 `{r['atlas_entries_binding']}`，"
+             f"`upstream_recheck_from_source` 的结果为 `{r['upstream_recheck_from_source']}`。")
+    if r["semantic_source_recheck"]:
+        atlas += f"语义记录摘要 `{r['semantic_source_recheck']['records_sha256']}`。"
     return [
         "## 固定源复核的覆盖范围", "",
         f"公开样例的复核回执 `{r['receipt_sha256']}`，状态 `{r['status']}`。{verdict}", "",
@@ -95,13 +89,13 @@ def markdown(report: dict[str, Any]) -> str:
         out.append(f"| {r['description']} | {premises} | `{r['conclusion']}` | {a['final_class']} | `{a['reconstruction_status']}` | {_codes(a)} |")
     diag = trace["diagnostic_only"]
     # 「不闭合」是不是单由数学决定的：按现有输入到不了通过时，把原因原样写出，免得被读成数学结论。
-    reach = (f"按现有输入，到得了通过的读法：{'、'.join(f'`{c}`' for c, b in trace['recheck_blocks_promotion'].items() if not b)}。"
+    reach = (f"按现有输入，到得了通过的读法：{'、'.join(f'`{c}`' for c, b in sorted(trace['recheck_blocks_promotion'].items()) if not b)}。"
              if trace["accepted_reachable"] else f"**按构造到不了通过。** {trace['accepted_unreachable_because']}")
     out += [
         "",
         reach, "",
         "各读法在固定源复核一关被拦的原因码："
-        + "；".join(f"`{c}`：{'、'.join(f'`{x}`' for x in b) or '（无）'}" for c, b in trace["recheck_blocks_promotion"].items()) + "。",
+        + "；".join(f"`{c}`：{'、'.join(f'`{x}`' for x in b) or '（无）'}" for c, b in sorted(trace["recheck_blocks_promotion"].items())) + "。",
         "",
         f"诊断（不计分）：第三种读法若不设 V4 标志、并假定轨迹审计通过（这三种读法没有交轨迹审计），正式判据状态为 `{diag['iff_direction_status_if_v4_flag_were_off']}`。{diag['note']}", "",
         "## 三、遮蔽正例：预置候选与自主搜索分表", "",
@@ -155,7 +149,7 @@ def markdown(report: dict[str, Any]) -> str:
         *[f"- `{x['code']}`：{x['summary']}" for x in report["unmet_items"]], "",
         "## 五、校准自检（不是 issue 验收）", "",
         "下列各项只说明计分路径对校准对照的行为符合预期。全部勾上不表示 issue 的验收全过，未过项见上一节。", "",
-        *[f"- [{'x' if v else ' '}] `{k}`" for k, v in report["calibration_checks"].items()], "",
+        *[f"- [{'x' if v else ' '}] `{k}`" for k, v in sorted(report["calibration_checks"].items())], "",
         "## 六、限制", "", *[f"- {x}" for x in report["limits"]], "",
     ]
     return "\n".join(out)

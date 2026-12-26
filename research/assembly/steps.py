@@ -900,8 +900,13 @@ def h_int1_run(ctx: Context, proc: Completed) -> dict[str, Any]:
     checks = [expect("evidence_mode", "live_kernel", status["evidence_mode"]),
               expect("calibration_checks_met", True, status["calibration_checks_met"]),
               *(expect(k, True, status[k]) for k in ("bundle_matches_committed", "replay_matches_committed", "report_matches_committed")),
+              *(expect(k, catalog.INT1_PINNED[k], outputs[k]) for k in ("report_sha256", "scores_sha256")),
               *scope_expectations(outputs["fixed_source_recheck"], (outputs["chain_candidate"]["recheck"] or {}).get("status"))]
-    if proc.exit_code == 3:  # 没有槽位 Lean：模块改用已提交的证据包出了同样的报告，但不是现场核验
+    if proc.exit_code == 3 and status["evidence_mode"] == "live_kernel":
+        if ctx.binary("PM_ATLAS_BIN") is None:
+            return outcome("not_available", "binary_missing:PM_ATLAS_BIN", outputs, checks)
+        return outcome("failed", "nonzero_exit:3", outputs, checks)
+    if proc.exit_code == 3:  # 没有槽位 Lean，模块改用证据包
         return outcome("not_available", "lean_unavailable", outputs, checks)
     if proc.exit_code != 0:
         return outcome("failed", f"nonzero_exit:{proc.exit_code}", outputs, checks)
@@ -1033,11 +1038,12 @@ def h_int1_recheck(ctx: Context, proc: Completed) -> dict[str, Any]:
     outputs = {"kernel_card_source": doc["kernel_card_source"], "receipt_sha256": receipt["receipt_sha256"],
                "record_sha256": receipt["record_sha256"], "receipt_status": receipt["status"],
                "receipt_coverage": receipt_coverage(receipt), "receipt_checks": receipt_sub_checks(receipt),
-               # 本次运行另外执行了什么（有 pm-atlas 时 INT-1 现场核对图谱摘要，结果不写进回执）。原样转录，工具不改判；
+               # 转录本次运行的图谱核对状态及回执覆盖范围；
                # 只拿它与回执本身的说法对一下（scope_expectations）。
                "fixed_source_recheck": doc.get("fixed_source_recheck")}
     checks = [*receipt_expectations(receipt), expect("kernel_card_source", "live_kernel", doc["kernel_card_source"]),
-              *scope_expectations(outputs["fixed_source_recheck"], receipt["status"])]
+              *scope_expectations(outputs["fixed_source_recheck"], receipt["status"]),
+              expect("receipt_sha256", catalog.INT1_PINNED["receipt_sha256"], receipt["receipt_sha256"])]
     # 退出码 3 有两种：内核导出取自证据包文件（没有槽位 Lean），或回执是 `not_run`。只有前一种是“不可用”；
     # 内核导出明明取自现场而命令仍以 3 退出，是必过项没有执行，按失败记。
     if proc.exit_code == 3 and doc["kernel_card_source"] != "live_kernel":

@@ -12,7 +12,7 @@
 
 - `run`：0 现场内核重跑、校准自检全过且与已提交产物逐字节一致；1 校准自检未过、与已提交产物不一致，
   或本次用 pm-atlas 重新索引得到的摘要与记录不一致（此时本次构造的回执全部为 `failed`，没有候选晋升）；
-  3 未现场运行（没有槽位 Lean），此时仍用证据包文件完成评分并写出同样的报告，但不算现场核验。
+  3 没有现场运行槽位 Lean 或没有完成图谱重新索引，仍输出实际执行范围及评分。
   **0 不表示 issue 的验收全过**：未过项写在报告的 `unmet_items` 里，每次运行都打印到标准错误。
 - `evidence`：0 现场重跑且与已提交证据包一致；1 不一致；3 没有槽位 Lean。
 - `recheck`：0 内核导出为现场所得，回执 `required_checks_passed` 或 `passed`；1 回执 `failed`
@@ -26,11 +26,9 @@
 
 此外，Lean 进程出错（不是“不可用”）或写输出文件失败时，各子命令以 1 结束并在标准错误说明。
 
-**`run` 与 `recheck` 的 0 也不表示固定源复核的每一项都执行了。** 回执状态 `required_checks_passed` 只说必过项全过；
-哪些项执行了、哪些没有，写在输出的 `fixed_source_recheck` 里，没执行的项每次都逐条打印到标准错误
-（`NOT EXECUTED (fixed-source recheck…): …`）。`atlas_entries_binding` 在有 pm-atlas（`--pm-atlas-bin` 或
-`PM_ATLAS_BIN`）时由 `run` / `recheck` / `export-inputs` 现场执行；`upstream_recheck_from_source` 在 `dev` 上执行不了。
-有 pm-atlas 但重新索引没有跑成（进程出错、不可执行、输出读不了）时该项记 `not_run` 并写明原因，退出码不变。
+有 pm-atlas 时，`run` / `recheck` / `export-inputs` 将图谱与 #58 固定源语义核对写入回执。
+没有重新索引结果时，两项记 `not_run`，不产生黄金报告；语义旁路缺失或不一致则中止。
+`--offline` 只跳过 Lean。未执行项逐条打印，并列在 `fixed_source_recheck` 里。
 
 `fixed_source_recheck` 说的是哪一份回执，由它的 `describes` 写明：`run` 与 `export-inputs` 的是公开样例的回执
 （`public_sample_receipt`，标准错误的前缀相应为 `NOT EXECUTED (fixed-source recheck, public sample receipt)`），
@@ -57,6 +55,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from research.amplifier.atlas_to_graph import resolve_pm_atlas_bin
 from research.relation_evidence.lean_slot import LeanFailure, LeanSlot, LeanUnavailable
 
 from . import calibration, evidence
@@ -64,7 +63,7 @@ from .common import PKG, REPO_ROOT, ContractError, HopError, load_json, sealed, 
 from .recheck import recheck_fixed_source
 from .render import markdown
 from .scoring import score_candidate
-from .semantic_intake import HEATH_BROWN_SAMPLE, load_pr58_sample
+from .semantic_intake import HEATH_BROWN_SAMPLE, load_pr58_sample, verify_semantic_source
 
 REPORT = PKG / "data" / "int1-report.json"
 SUMMARY = PKG / "data" / "int1-report.md"
@@ -157,15 +156,20 @@ def _atlas_binding(record: dict[str, Any], pm_atlas_bin: Path | None) -> dict[st
     if expected is None:
         return {"expected_atlas_entries_sha256": None, "reindexed_atlas_entries_sha256": None,
                 "error": "the record carries no atlas binding", "status": "not_applicable"}
+    if record["slot_id"] != load_pr58_sample()["slot_id"]:
+        raise ContractError("record slot does not match the fixed semantic corpus")
     root = REPO_ROOT / "kb" / "entries" / "lean_kits.d" / record["slot_id"]
     fresh, error = reindex_entries_sha256({record["slot_id"]: root}, pm_atlas_bin=pm_atlas_bin)
     return {"expected_atlas_entries_sha256": expected, "reindexed_atlas_entries_sha256": fresh, "error": _portable_reason(error),
             "status": "not_run" if fresh is None else "passed" if fresh == expected else "failed"}
 
 
-def _atlas_mismatch(atlas: dict[str, Any]) -> str | None:
-    """只有不一致的重新索引结果才交给回执（本次构造的回执随之全部为 failed）。一致的结果不改回执，见 calibration 模块说明。"""
-    return atlas["reindexed_atlas_entries_sha256"] if atlas["status"] == "failed" else None
+def _source_checks(record: dict[str, Any], pm_atlas_bin: Path | None) -> tuple[dict[str, Any], dict[str, str] | None]:
+    """先核对槽位图谱，保留槽位不一致时的全局阻断。图谱一致再做 #58 声明与旁路复核。"""
+    atlas = _atlas_binding(record, pm_atlas_bin)
+    binary = resolve_pm_atlas_bin(pm_atlas_bin)
+    fresh = verify_semantic_source(binary) if binary and atlas["status"] == "passed" else None
+    return atlas, fresh
 
 
 PUBLIC_SAMPLE, THIS_OUTPUT = "public_sample_receipt", "receipt_in_this_output"
@@ -188,12 +192,9 @@ def _recheck_scope(receipt: dict[str, Any], atlas: dict[str, Any], describes: st
     `atlas_applies` 为假表示这份回执的记录声称的是另一个图谱摘要，本次运行的 atlas 结果说的不是它：
     回执里这一项没执行就照旧列为没执行。
     """
-    ran_here = atlas_applies and atlas["status"] in ("passed", "failed")
     still = []
     for u in receipt["unexecuted_checks"]:
         if u["id"] == "atlas_entries_binding" and atlas_applies:
-            if ran_here:
-                continue
             u = u | {"reason": atlas["error"] or u["reason"]}
         still.append(u)
     return {
@@ -204,7 +205,7 @@ def _recheck_scope(receipt: dict[str, Any], atlas: dict[str, Any], describes: st
         "executed_in_receipt": receipt["executed_checks"],
         "unexecuted_in_receipt": receipt["unexecuted_checks"],
         "not_applicable_in_receipt": receipt["not_applicable_checks"],
-        # 本次运行里对 atlas 的核对。一致时不写进回执（回执与报告不随运行环境变化），所以单列在这里。
+        # 槽位图谱的本次运行结果，含工具不可用时的诊断。
         "atlas_entries_binding_this_run": atlas,
         "unexecuted_this_run": still,
         "every_check_executed_this_run": not still,
@@ -221,10 +222,6 @@ def _print_unexecuted(scope: dict[str, Any], *, run_level: bool = True) -> None:
     if not run_level:
         return
     a = scope["atlas_entries_binding_this_run"]
-    if a["status"] == "passed" and any(u["id"] == "atlas_entries_binding" for u in scope["unexecuted_in_receipt"]):
-        # 回执（与报告）里这一项仍记 not_run，本次运行却执行了：两处说法不同，这里说明各指什么。
-        print("EXECUTED IN THIS RUN ONLY (fixed-source recheck): atlas_entries_binding（passed）：pm-atlas 重新索引与记录一致。"
-              "这条结果只属于本次运行，不写进回执与报告，那里这一项仍记 not_run。", file=sys.stderr)
     if a["status"] == "failed":
         print(f"FAILED: atlas_entries_binding：pm-atlas 重新索引得到 {a['reindexed_atlas_entries_sha256']}，"
               f"记录声称 {a['expected_atlas_entries_sha256']}。本次构造的回执全部为 failed"
@@ -256,9 +253,9 @@ def _run(args: argparse.Namespace) -> int:
     except LeanUnavailable as exc:
         bundle = evidence.load_bundle(args.bundle, args.slot)
         status |= {**_bundle_file_origin(bundle), "lean_not_run_reason": str(exc), "replay_matches_committed": None}
-    # 有 pm-atlas 就现场执行 atlas 核对。不一致时交给回执（failed，候选不晋升）；一致时报告不变，结果写进运行状态。
-    atlas = _atlas_binding(load_pr58_sample(), args.pm_atlas_bin)
-    report, scores = calibration.build(bundle, atlas_mismatch_sha256=_atlas_mismatch(atlas))
+    atlas, fresh = _source_checks(load_pr58_sample(), args.pm_atlas_bin)
+    report, scores = calibration.build(bundle, atlas_entries_sha256=atlas["reindexed_atlas_entries_sha256"],
+                                       source_recheck=fresh)
     scope = _recheck_scope(report["inputs"]["source_recheck"], atlas, PUBLIC_SAMPLE)
     committed_report = load_json(REPORT)["report_sha256"] if REPORT.is_file() else None
     status |= {
@@ -271,11 +268,14 @@ def _run(args: argparse.Namespace) -> int:
         "unmet_items": [x["code"] for x in report["unmet_items"]],
         "candidates_scored": report["candidates_scored"],
     }
-    drift = False in (status["bundle_matches_committed"], status["replay_matches_committed"], status["report_matches_committed"])
+    # 缺 pm-atlas 时部分报告与完整黄金报告必然不同。仍检查证据包与重放源码，不能借此忽略其漂移。
+    drift = (False in (status["bundle_matches_committed"], status["replay_matches_committed"])
+             or status["evidence_mode"] == "supplied_bundle_file"
+             or (fresh is not None and status["report_matches_committed"] is False))
     if not report["calibration_checks_met"] or drift or atlas["status"] == "failed":
         code = EXIT_FAILED
     else:
-        code = EXIT_OK if status["evidence_mode"] == "live_kernel" else EXIT_NOT_RUN
+        code = EXIT_OK if status["evidence_mode"] == "live_kernel" and fresh is not None else EXIT_NOT_RUN
     status |= {"exit_code": code, "elapsed_seconds": round(time.monotonic() - start, 3)}
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -296,7 +296,7 @@ def _run(args: argparse.Namespace) -> int:
     elif drift:
         print("FAILED: 本次结果与 research/multi_premise/data/ 中已提交的产物不一致；"
               "若为有意变更，请用输出目录里的文件更新它们。", file=sys.stderr)
-    elif code == EXIT_NOT_RUN:
+    elif code == EXIT_NOT_RUN and status["evidence_mode"] != "live_kernel":
         print(f"NOT RUN (live kernel): {status['lean_not_run_reason']}。"
               f"本次评分使用{_BUNDLE_WORDING[status['evidence_mode']]}（{status['evidence_mode']}），未做现场核验。", file=sys.stderr)
     return code
@@ -307,7 +307,7 @@ def _recheck(args: argparse.Namespace) -> int:
 
     标注写在回执外面（回执只由记录、槽位与导出内容决定，两种取法得到同一份回执）。
     证据包文件若过不了核对，直接按契约错误退出，不把它降格成“未运行”。
-    有 pm-atlas 时现场执行 atlas 核对：不一致则回执为 failed；一致时回执不变，结果单列在输出里。
+    有 pm-atlas 时把图谱与语义核对写进回执。
     """
     record = load_pr58_sample(args.record)
     name = record["declaration"]
@@ -326,15 +326,16 @@ def _recheck(args: argparse.Namespace) -> int:
         origin = {"kernel_card_source": file_origin["evidence_mode"], "lean_not_run_reason": str(exc),
                   "bundle_sha256": bundle["bundle_sha256"], "bundle_matches_committed": file_origin["bundle_matches_committed"],
                   "committed_reference": file_origin["committed_reference"]}
-    atlas = _atlas_binding(record, args.pm_atlas_bin)
-    receipt = recheck_fixed_source(record, kernel_card=card, slot_path=args.slot, atlas_entries_sha256=_atlas_mismatch(atlas))
+    atlas, fresh = _source_checks(record, args.pm_atlas_bin)
+    receipt = recheck_fixed_source(record, kernel_card=card, slot_path=args.slot,
+                                   atlas_entries_sha256=atlas["reindexed_atlas_entries_sha256"], source_recheck=fresh)
     scope = _recheck_scope(receipt, atlas, THIS_OUTPUT)
     if args.out:
         write_json(args.out, receipt)
     print(json.dumps({**origin, "fixed_source_recheck": scope, "receipt": receipt}, ensure_ascii=False, indent=1, sort_keys=True))
     _print_unexecuted(scope)
     if receipt["status"] == "failed":
-        print("FAILED: 固定源复核未通过，见 receipt.checks 与 receipt.atlas_entries_binding", file=sys.stderr)
+        print("FAILED: 固定源复核未通过，见 receipt.checks、receipt.atlas_entries_binding 与 receipt.upstream_recheck_from_source", file=sys.stderr)
         return EXIT_FAILED
     if receipt["status"] == "not_run":
         print("NOT RUN: 没有该声明的内核导出，内核三项记 not_run", file=sys.stderr)
@@ -363,7 +364,7 @@ def _export_inputs(args: argparse.Namespace) -> int:
     输出里的 `evidence_mode` 按读入文件的内容标注：与已提交证据包相同才是 `committed_artifact`，否则是 `supplied_bundle_file`。
 
     固定源复核的处理与 `run` 相同，免得同一环境里 `run` 说“不晋升”而这里导出一份可晋升的回执：
-    有 pm-atlas 时现场执行 atlas 核对。一致或没有 pm-atlas：导出的回执就是报告里的那一份，输入与报告逐条对应。
+    有 pm-atlas 时现场执行图谱与语义核对，导出的回执与同样条件下的报告逐条对应。
     不一致：导出的回执全部是 `failed`，清单里的预期随之没有 `accepted`，退出码 1。
     没执行的项写进清单的 `fixed_source_recheck`，并逐条打印到标准错误。
 
@@ -373,8 +374,9 @@ def _export_inputs(args: argparse.Namespace) -> int:
     说这条候选自己的回执，免得只读顶层或标准错误的人拿到的是另一份回执的说法。
     """
     bundle = evidence.load_bundle(args.bundle, args.slot)
-    atlas = _atlas_binding(load_pr58_sample(), args.pm_atlas_bin)
-    report, scores, inputs = calibration.build_with_inputs(bundle, atlas_mismatch_sha256=_atlas_mismatch(atlas))
+    atlas, fresh = _source_checks(load_pr58_sample(), args.pm_atlas_bin)
+    report, scores, inputs = calibration.build_with_inputs(
+        bundle, atlas_entries_sha256=atlas["reindexed_atlas_entries_sha256"], source_recheck=fresh)
     scope = _recheck_scope(report["inputs"]["source_recheck"], atlas, PUBLIC_SAMPLE)
 
     def kind(receipt: dict[str, Any] | None) -> str:
@@ -488,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--out-dir", type=Path, required=True)
             p.add_argument("--timeout", type=int, default=300, help="单个 Lean 进程的秒数上限")
 
-    atlas_help = ("用来现场执行 atlas_entries_binding；默认读环境变量 PM_ATLAS_BIN，不搜索 PATH；都没有，或重新索引没有跑成时"
+    atlas_help = ("现场执行 atlas_entries_binding 和 upstream_recheck_from_source；默认读环境变量 PM_ATLAS_BIN，不搜索 PATH；都没有，或重新索引没有跑成时"
                   "该项记 not_run 并写明原因")
     r = sub.add_parser("run", help="复现全部结果，写出报告、摘要、逐候选计分与运行状态")
     common(r, lean=True)
