@@ -20,6 +20,7 @@ use crate::spec::CampaignSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub const CHECKPOINT_ENVELOPE_SCHEMA_VERSION: u32 = 1;
@@ -287,11 +288,92 @@ pub struct StateLayout {
     pub root: PathBuf,
 }
 
+// File::try_lock requires Rust 1.89. Lock the directory itself on Unix so
+// checkpoint replacement and journal cleanup cannot replace the locked inode.
+#[cfg(unix)]
+fn lock_directory(root: &Path) -> io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let directory = fs::File::open(root)?;
+    // SAFETY: directory owns a live descriptor throughout the call.
+    if unsafe { flock(directory.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(directory)
+}
+
+#[cfg(windows)]
+const LOCK_FILE: &str = ".campaign.lock";
+
+#[cfg(windows)]
+fn lock_directory(root: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // The open handle owns the lock. A leftover file is safe to reuse.
+    fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(root.join(LOCK_FILE))
+        .map_err(|error| match error.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
+            _ => error,
+        })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_directory(_: &Path) -> io::Result<fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 impl StateLayout {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
         }
+    }
+
+    /// Keep the returned handle open through report and manifest publication.
+    pub(crate) fn try_lock(&self) -> Result<fs::File, String> {
+        lock_directory(&self.root).map_err(|error| {
+            let root = self.root.display();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                format!("state dir {root} is already locked by another campaign invocation")
+            } else {
+                format!("cannot lock state dir {root}: {error}")
+            }
+        })
+    }
+
+    pub(crate) fn verify_result(&self, task_id: &str, item: &SubtaskState) -> Result<(), String> {
+        let relative = Self::result_rel(task_id, &item.subtask_id);
+        let failure =
+            |reason: &str| format!("committed result integrity error for {relative}: {reason}");
+        if item.result_rel_path.as_deref() != Some(&relative) {
+            return Err(failure("missing or unexpected result_rel_path"));
+        }
+        let expected = item
+            .result_sha256
+            .as_deref()
+            .ok_or_else(|| failure("missing result_sha256"))?;
+        let path = self.resolve(&relative);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| failure(&error.to_string()))?;
+        if !metadata.is_file() {
+            return Err(failure("expected a regular file"));
+        }
+        let actual = file_sha256(&path).map_err(|error| failure(&error))?;
+        if actual != expected {
+            return Err(failure(&format!(
+                "SHA-256 digest mismatch: expected {expected}, found {actual}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn spec(&self) -> PathBuf {
@@ -500,14 +582,22 @@ pub fn ensure_fresh_state_dir(root: &Path) -> Result<(), String> {
         }
         let mut entries =
             fs::read_dir(root).map_err(|error| format!("read state dir failed: {error}"))?;
+        #[cfg(windows)]
+        let mut entries = entries.by_ref().filter(|entry| {
+            !entry
+                .as_ref()
+                .is_ok_and(|entry| entry.file_name() == LOCK_FILE)
+        });
         if entries.next().is_some() {
             return Err(format!(
                 "state dir {} is not empty; use resume-campaign for an existing campaign",
                 root.display()
             ));
         }
+        Ok(())
+    } else {
+        fs::create_dir_all(root).map_err(|error| format!("create state dir failed: {error}"))
     }
-    fs::create_dir_all(root).map_err(|error| format!("create state dir failed: {error}"))
 }
 
 #[cfg(test)]

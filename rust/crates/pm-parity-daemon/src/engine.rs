@@ -81,6 +81,9 @@ pub fn run_campaign(
     options: &RunOptions,
 ) -> Result<RunOutcome, DaemonError> {
     let layout = StateLayout::new(state_dir);
+    fs::create_dir_all(state_dir)
+        .map_err(|error| DaemonError::new(format!("create state dir failed: {error}")))?;
+    let _lock = layout.try_lock()?;
     crate::state::ensure_fresh_state_dir(state_dir).map_err(DaemonError::new)?;
 
     let raw = fs::read(spec_path).map_err(|error| {
@@ -122,6 +125,7 @@ pub fn run_campaign(
 /// the report and hash manifest.
 pub fn resume_campaign(state_dir: &Path) -> Result<RunOutcome, DaemonError> {
     let layout = StateLayout::new(state_dir);
+    let _lock = layout.try_lock()?;
     if !layout.checkpoint().exists() {
         return Err(DaemonError::new(format!(
             "no checkpoint found in {}; run run-campaign first",
@@ -145,7 +149,7 @@ pub fn resume_campaign(state_dir: &Path) -> Result<RunOutcome, DaemonError> {
     let spec_text = std::str::from_utf8(&spec_bytes)
         .map_err(|error| DaemonError::new(format!("stored campaign spec is not UTF-8: {error}")))?;
     let spec = CampaignSpec::parse(spec_text).map_err(DaemonError::new)?;
-    validate_resume_shape(&spec, &payload)?;
+    validate_resume(&layout, &spec, &payload)?;
 
     let limits = payload.limits.clone();
     payload.run_count += 1;
@@ -168,7 +172,8 @@ pub fn resume_campaign(state_dir: &Path) -> Result<RunOutcome, DaemonError> {
     runtime.drive()
 }
 
-fn validate_resume_shape(
+fn validate_resume(
+    layout: &StateLayout,
     spec: &CampaignSpec,
     payload: &CheckpointPayload,
 ) -> Result<(), DaemonError> {
@@ -212,6 +217,9 @@ fn validate_resume_shape(
                     "task '{}': stored spec subtask '{}' does not match checkpoint",
                     task_spec.task_id, subtask_spec.subtask_id
                 )));
+            }
+            if subtask_state.state == STATUS_COMPLETED {
+                layout.verify_result(&task_spec.task_id, subtask_state)?;
             }
         }
     }
@@ -474,7 +482,7 @@ impl Runtime {
     /// followed by a checkpoint write before the next subtask can start.
     fn drive(mut self) -> Result<RunOutcome, DaemonError> {
         let task_specs = self.spec.tasks.clone();
-        // Initial construction and validate_resume_shape guarantee this order.
+        // Initial construction and validate_resume guarantee this order.
         for (task_index, task_spec) in task_specs.iter().enumerate() {
             let task_id = task_spec.task_id.clone();
             let state = self.payload.tasks[task_index].state.clone();
