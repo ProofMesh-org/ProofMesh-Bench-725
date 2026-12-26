@@ -17,6 +17,7 @@ pub(crate) use journal::{CheckpointWriter, Transition};
 
 use crate::fsio::{atomic_write, atomic_write_json, canonical_sha256, now_unix_ms, sha256_hex};
 use crate::spec::CampaignSpec;
+use pm_barrier_ledger::is_valid_identifier;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -355,16 +356,8 @@ impl StateLayout {
         let relative = Self::result_rel(task_id, &item.subtask_id);
         let failure =
             |reason: &str| format!("committed result integrity error for {relative}: {reason}");
-        if task_id.contains('/')
-            || task_id.contains('\\')
-            || task_id.contains("..")
-            || item.subtask_id.contains('/')
-            || item.subtask_id.contains('\\')
-            || item.subtask_id.contains("..")
-        {
-            return Err(failure(
-                "task_id and subtask_id must not contain path separators or '..'",
-            ));
+        if !is_valid_identifier(task_id) || !is_valid_identifier(&item.subtask_id) {
+            return Err(failure("invalid task_id or subtask_id"));
         }
         if item.result_rel_path.as_deref() != Some(&relative) {
             return Err(failure("missing or unexpected result_rel_path"));
