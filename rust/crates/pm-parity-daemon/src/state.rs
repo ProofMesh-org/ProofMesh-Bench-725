@@ -355,6 +355,17 @@ impl StateLayout {
         let relative = Self::result_rel(task_id, &item.subtask_id);
         let failure =
             |reason: &str| format!("committed result integrity error for {relative}: {reason}");
+        if task_id.contains('/')
+            || task_id.contains('\\')
+            || task_id.contains("..")
+            || item.subtask_id.contains('/')
+            || item.subtask_id.contains('\\')
+            || item.subtask_id.contains("..")
+        {
+            return Err(failure(
+                "task_id and subtask_id must not contain path separators or '..'",
+            ));
+        }
         if item.result_rel_path.as_deref() != Some(&relative) {
             return Err(failure("missing or unexpected result_rel_path"));
         }
@@ -362,6 +373,21 @@ impl StateLayout {
             .result_sha256
             .as_deref()
             .ok_or_else(|| failure("missing result_sha256"))?;
+        let tasks_dir = self.root.join("tasks");
+        let task_dir = tasks_dir.join(task_id);
+        for (path, label) in [
+            (&tasks_dir, "tasks directory"),
+            (&task_dir, "task directory"),
+        ] {
+            let metadata =
+                fs::symlink_metadata(path).map_err(|error| failure(&error.to_string()))?;
+            if metadata.file_type().is_symlink() {
+                return Err(failure(&format!("{label} is a symlink")));
+            }
+            if !metadata.is_dir() {
+                return Err(failure(&format!("{label} is not a directory")));
+            }
+        }
         let path = self.resolve(&relative);
         let metadata = fs::symlink_metadata(&path).map_err(|error| failure(&error.to_string()))?;
         if !metadata.is_file() {

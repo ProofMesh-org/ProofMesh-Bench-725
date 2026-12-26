@@ -8,6 +8,9 @@ use crate::{resume_campaign, CampaignSpec};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
 struct Fixture {
     layout: StateLayout,
     payload: CheckpointPayload,
@@ -323,6 +326,50 @@ fn resume_rejects_damaged_committed_result_before_recovery() {
     assert_rejected("digest mismatch");
     fs::write(&path, &original).unwrap();
     assert_eq!(resume_campaign(&layout.root).unwrap().promotion_requests, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_rejects_task_directory_symlinks_before_recovery() {
+    fn assert_rejected(replace_tasks_dir: bool) {
+        let mut fixture = Fixture::new(32, 32);
+        let result = fixture.complete_with_result(0);
+        let layout = &fixture.layout;
+        let result_bytes = fs::read(&result).unwrap();
+        let checkpoint = fs::read(layout.checkpoint()).unwrap();
+        let journal = fs::read(layout.journal()).unwrap();
+        fs::write(layout.events(), b"recovery sentinel\n").unwrap();
+        let events = fs::read(layout.events()).unwrap();
+        let external = layout.root.with_extension("external");
+        fs::create_dir_all(&external).unwrap();
+
+        if replace_tasks_dir {
+            let external_task = external.join("budget");
+            fs::create_dir_all(&external_task).unwrap();
+            fs::write(external_task.join("item-000000.json"), &result_bytes).unwrap();
+            fs::remove_dir_all(layout.root.join("tasks")).unwrap();
+            symlink(&external, layout.root.join("tasks")).unwrap();
+        } else {
+            let external_result = external.join("item-000000.json");
+            fs::write(&external_result, &result_bytes).unwrap();
+            fs::remove_dir_all(layout.task_dir("budget")).unwrap();
+            symlink(&external, layout.task_dir("budget")).unwrap();
+        }
+
+        let error = resume_campaign(&layout.root).unwrap_err().message;
+        assert!(error.contains("integrity"), "{error}");
+        assert_eq!(fs::read(layout.checkpoint()).unwrap(), checkpoint);
+        assert_eq!(fs::read(layout.journal()).unwrap(), journal);
+        assert_eq!(fs::read(layout.events()).unwrap(), events);
+        assert!(!layout.hashes().exists());
+        assert!(!layout.report().exists());
+        assert!(!layout.root.join("requests").exists());
+
+        fs::remove_dir_all(external).unwrap();
+    }
+
+    assert_rejected(true);
+    assert_rejected(false);
 }
 
 #[test]
