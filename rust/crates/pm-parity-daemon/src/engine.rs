@@ -10,9 +10,10 @@ use crate::report::render_report;
 use crate::spec::{CampaignSpec, SubtaskKind, SubtaskSpec, TargetSpec, TaskSpec};
 use crate::state::{
     append_event, event, file_sha256, is_terminal_task_state, read_and_repair_events, BarrierState,
-    CheckpointPayload, StateLayout, StoredLimits, DAEMON_VERSION, RUN_CANDIDATE_BUDGET_EXHAUSTED,
-    RUN_COMPLETED, RUN_MEMORY_WATERMARK_EXCEEDED, RUN_TIME_BUDGET_EXHAUSTED,
-    STATUS_BARRIER_SKIPPED, STATUS_COMPLETED, STATUS_FAILED, STATUS_IN_PROGRESS,
+    CheckpointPayload, CheckpointWriter, StateLayout, StoredLimits, Transition, DAEMON_VERSION,
+    RUN_CANDIDATE_BUDGET_EXHAUSTED, RUN_COMPLETED, RUN_MEMORY_WATERMARK_EXCEEDED,
+    RUN_TIME_BUDGET_EXHAUSTED, STATUS_BARRIER_SKIPPED, STATUS_COMPLETED, STATUS_FAILED,
+    STATUS_IN_PROGRESS,
 };
 use crate::DaemonError;
 use pm_barrier_ledger::{
@@ -99,12 +100,9 @@ pub fn run_campaign(
 
     atomic_write(&layout.spec(), &normalized)
         .map_err(|error| DaemonError::new(format!("write spec copy failed: {error}")))?;
-    layout
-        .persist_checkpoint(&payload)
-        .map_err(DaemonError::new)?;
-
     let run_id = new_run_id(now);
     let mut runtime = Runtime::new(layout, spec, payload, limits, run_id, false);
+    runtime.persist_snapshot()?;
     runtime.emit(
         "campaign_started",
         json!({
@@ -116,7 +114,6 @@ pub fn run_campaign(
             "tasks_total": runtime.payload.tasks.len(),
         }),
     )?;
-    runtime.persist()?;
     runtime.drive()
 }
 
@@ -167,7 +164,7 @@ pub fn resume_campaign(state_dir: &Path) -> Result<RunOutcome, DaemonError> {
             "compensated_events": compensated,
         }),
     )?;
-    runtime.persist()?;
+    runtime.persist_snapshot()?;
     runtime.drive()
 }
 
@@ -227,6 +224,7 @@ fn new_run_id(now: u64) -> String {
 
 struct Runtime {
     layout: StateLayout,
+    checkpoints: CheckpointWriter,
     spec: CampaignSpec,
     payload: CheckpointPayload,
     limits: StoredLimits,
@@ -249,6 +247,7 @@ impl Runtime {
         let deadline = start.checked_add(Duration::from_secs(limits.max_seconds));
         Self {
             layout,
+            checkpoints: CheckpointWriter::new(&payload),
             spec,
             payload,
             limits,
@@ -263,22 +262,6 @@ impl Runtime {
         self.payload.spec_sha256.clone()
     }
 
-    fn task_state(&self, task_id: &str) -> &crate::state::TaskState {
-        self.payload
-            .tasks
-            .iter()
-            .find(|task| task.task_id == task_id)
-            .expect("validated task id exists in checkpoint")
-    }
-
-    fn task_state_mut(&mut self, task_id: &str) -> &mut crate::state::TaskState {
-        self.payload
-            .tasks
-            .iter_mut()
-            .find(|task| task.task_id == task_id)
-            .expect("validated task id exists in checkpoint")
-    }
-
     fn refresh_peak_memory(&mut self) {
         let sample = memory_sample();
         if sample.peak_mb > self.payload.peak_memory_mb {
@@ -286,12 +269,21 @@ impl Runtime {
         }
     }
 
-    fn persist(&mut self) -> Result<String, DaemonError> {
+    fn persist_snapshot(&mut self) -> Result<(), DaemonError> {
         self.refresh_peak_memory();
         self.payload.refresh_counters();
         self.payload.updated_at_unix_ms = now_unix_ms();
         self.layout
             .persist_checkpoint(&self.payload)
+            .map_err(DaemonError::new)?;
+        Ok(())
+    }
+
+    fn commit(&mut self, change: Transition) -> Result<(), DaemonError> {
+        self.refresh_peak_memory();
+        self.payload.updated_at_unix_ms = now_unix_ms();
+        self.checkpoints
+            .commit(&self.layout, &mut self.payload, change)
             .map_err(DaemonError::new)
     }
 
@@ -482,9 +474,10 @@ impl Runtime {
     /// followed by a checkpoint write before the next subtask can start.
     fn drive(mut self) -> Result<RunOutcome, DaemonError> {
         let task_specs = self.spec.tasks.clone();
-        for task_spec in &task_specs {
+        // Initial construction and validate_resume_shape guarantee this order.
+        for (task_index, task_spec) in task_specs.iter().enumerate() {
             let task_id = task_spec.task_id.clone();
-            let state = self.task_state(&task_id).state.clone();
+            let state = self.payload.tasks[task_index].state.clone();
             if is_terminal_task_state(&state) {
                 self.emit(
                     "task_resumed_skip_terminal",
@@ -496,7 +489,7 @@ impl Runtime {
                 return self.finish(reason);
             }
             {
-                let task = self.task_state_mut(&task_id);
+                let task = &mut self.payload.tasks[task_index];
                 task.state = STATUS_IN_PROGRESS.to_string();
                 if task.started_at_unix_ms.is_none() {
                     task.started_at_unix_ms = Some(now_unix_ms());
@@ -506,26 +499,24 @@ impl Runtime {
                 "task_start",
                 json!({"task_id": task_id, "title": task_spec.title, "family_id": task_spec.family_id}),
             )?;
-            self.ensure_barrier_checked(&task_id, task_spec)?;
-            let barrier_hit = self
-                .task_state(&task_id)
+            self.ensure_barrier_checked(task_index, task_spec)?;
+            let barrier_hit = self.payload.tasks[task_index]
                 .barrier
                 .as_ref()
                 .is_some_and(|barrier| barrier.red_flag);
             if barrier_hit {
-                let hit_ids = self
-                    .task_state(&task_id)
+                let hit_ids = self.payload.tasks[task_index]
                     .barrier
                     .as_ref()
                     .map(|barrier| barrier.hit_ids.clone())
                     .unwrap_or_default();
                 {
-                    let task = self.task_state_mut(&task_id);
+                    let task = &mut self.payload.tasks[task_index];
                     task.state = STATUS_BARRIER_SKIPPED.to_string();
                     task.error = None;
                     task.completed_at_unix_ms = Some(now_unix_ms());
                 }
-                self.persist()?;
+                self.commit(Transition::Task(task_index))?;
                 self.emit(
                     "task_skipped_barrier",
                     json!({
@@ -540,12 +531,11 @@ impl Runtime {
             }
 
             let mut task_failed = false;
-            for subtask_spec in &task_spec.subtasks {
+            for (subtask_index, subtask_spec) in task_spec.subtasks.iter().enumerate() {
                 let subtask_id = subtask_spec.subtask_id.clone();
-                let already_completed = self
-                    .task_state(&task_id)
-                    .subtask(&subtask_id)
-                    .is_some_and(|subtask| subtask.state == STATUS_COMPLETED);
+                let already_completed = self.payload.tasks[task_index].subtasks[subtask_index]
+                    .state
+                    == STATUS_COMPLETED;
                 if already_completed {
                     self.emit(
                         "subtask_resumed_skip",
@@ -607,8 +597,8 @@ impl Runtime {
                         })?;
                         let digest = file_sha256(&path).map_err(DaemonError::new)?;
                         {
-                            let task = self.task_state_mut(&task_id);
-                            let subtask = task.subtask_mut(&subtask_id).expect("subtask exists");
+                            let subtask =
+                                &mut self.payload.tasks[task_index].subtasks[subtask_index];
                             subtask.state = STATUS_COMPLETED.to_string();
                             subtask.result_rel_path = Some(rel.clone());
                             subtask.result_sha256 = Some(digest.clone());
@@ -617,7 +607,7 @@ impl Runtime {
                             subtask.error = None;
                             subtask.completed_at_unix_ms = Some(now_unix_ms());
                         }
-                        self.persist()?;
+                        self.commit(Transition::CompletedSubtask(task_index, subtask_index))?;
                         self.emit(
                             "subtask_completed",
                             json!({
@@ -645,8 +635,8 @@ impl Runtime {
                             return self.finish(RUN_TIME_BUDGET_EXHAUSTED);
                         }
                         self.mark_subtask_failed(
-                            &task_id,
-                            &subtask_id,
+                            task_index,
+                            subtask_index,
                             &format!("subtask timeout: {message}"),
                             elapsed_ms,
                         )?;
@@ -654,7 +644,7 @@ impl Runtime {
                         break;
                     }
                     SubtaskOutcome::Failed(message) => {
-                        self.mark_subtask_failed(&task_id, &subtask_id, &message, elapsed_ms)?;
+                        self.mark_subtask_failed(task_index, subtask_index, &message, elapsed_ms)?;
                         task_failed = true;
                         break;
                     }
@@ -663,8 +653,7 @@ impl Runtime {
             if task_failed {
                 continue;
             }
-            let all_completed = self
-                .task_state(&task_id)
+            let all_completed = self.payload.tasks[task_index]
                 .subtasks
                 .iter()
                 .all(|subtask| subtask.state == STATUS_COMPLETED);
@@ -673,17 +662,18 @@ impl Runtime {
                     "task '{task_id}' has unfinished subtasks but no stop reason; refusing to finalize"
                 )));
             }
-            self.finalize_task(&task_id, task_spec)?;
+            self.finalize_task(task_index, task_spec)?;
         }
         self.finish(RUN_COMPLETED)
     }
 
     fn ensure_barrier_checked(
         &mut self,
-        task_id: &str,
+        task_index: usize,
         task_spec: &TaskSpec,
     ) -> Result<(), DaemonError> {
-        if self.task_state(task_id).barrier.is_some() {
+        let task_id = &task_spec.task_id;
+        if self.payload.tasks[task_index].barrier.is_some() {
             return Ok(());
         }
         let query = RouteBarrierQuery {
@@ -721,9 +711,9 @@ impl Runtime {
             ledger_pinned_commit: report.ledger_pinned_commit.clone(),
             ledger_snapshot_sha256: report.ledger_snapshot_sha256.clone(),
         };
-        self.task_state_mut(task_id).barrier = Some(state);
+        self.payload.tasks[task_index].barrier = Some(state);
         let red_flag = report.red_flag;
-        self.persist()?;
+        self.commit(Transition::Task(task_index))?;
         self.emit(
             "barrier_check",
             json!({
@@ -742,14 +732,14 @@ impl Runtime {
 
     fn mark_subtask_failed(
         &mut self,
-        task_id: &str,
-        subtask_id: &str,
+        task_index: usize,
+        subtask_index: usize,
         message: &str,
         elapsed_ms: u64,
     ) -> Result<(), DaemonError> {
         {
-            let task = self.task_state_mut(task_id);
-            let subtask = task.subtask_mut(subtask_id).expect("subtask exists");
+            let task = &mut self.payload.tasks[task_index];
+            let subtask = &mut task.subtasks[subtask_index];
             subtask.state = STATUS_FAILED.to_string();
             subtask.error = Some(message.to_string());
             subtask.elapsed_ms = elapsed_ms;
@@ -758,12 +748,13 @@ impl Runtime {
             task.error = Some(message.to_string());
             task.completed_at_unix_ms = Some(now_unix_ms());
         }
-        self.persist()?;
+        self.commit(Transition::Task(task_index))?;
+        let task = &self.payload.tasks[task_index];
         self.emit(
             "subtask_failed",
             json!({
-                "task_id": task_id,
-                "subtask_id": subtask_id,
+                "task_id": task.task_id,
+                "subtask_id": task.subtasks[subtask_index].subtask_id,
                 "error": message,
                 "elapsed_ms": elapsed_ms,
                 "task_state": STATUS_FAILED,
@@ -774,8 +765,13 @@ impl Runtime {
 
     /// Emit the sign-off-only promotion request, task evidence and task report
     /// for a fully completed task, then checkpoint it.
-    fn finalize_task(&mut self, task_id: &str, task_spec: &TaskSpec) -> Result<(), DaemonError> {
-        let task_state = self.task_state(task_id).clone();
+    fn finalize_task(
+        &mut self,
+        task_index: usize,
+        task_spec: &TaskSpec,
+    ) -> Result<(), DaemonError> {
+        let task_id = &task_spec.task_id;
+        let task_state = &self.payload.tasks[task_index];
         let barrier = task_state
             .barrier
             .clone()
@@ -790,10 +786,8 @@ impl Runtime {
         let subtask_evidence: Vec<Value> = task_spec
             .subtasks
             .iter()
-            .map(|subtask_spec| {
-                let subtask = task_state
-                    .subtask(&subtask_spec.subtask_id)
-                    .expect("validated subtask exists");
+            .zip(&task_state.subtasks)
+            .map(|(subtask_spec, subtask)| {
                 json!({
                     "subtask_id": subtask_spec.subtask_id,
                     "kind": subtask_spec.kind_label(),
@@ -956,7 +950,7 @@ impl Runtime {
             .map_err(|error| DaemonError::new(format!("write task summary failed: {error}")))?;
 
         {
-            let task = self.task_state_mut(task_id);
+            let task = &mut self.payload.tasks[task_index];
             task.state = STATUS_COMPLETED.to_string();
             task.request_rel_path = Some(request_rel.clone());
             task.task_summary_rel_path = Some(summary_rel.clone());
@@ -966,7 +960,7 @@ impl Runtime {
             task.error = None;
             task.completed_at_unix_ms = Some(now_unix_ms());
         }
-        self.persist()?;
+        self.commit(Transition::Task(task_index))?;
         self.emit(
             "task_completed",
             json!({
@@ -1022,7 +1016,6 @@ impl Runtime {
                 }),
             )?;
         }
-        self.persist()?;
         finalize_run(
             &self.layout,
             &self.spec,
@@ -1098,7 +1091,6 @@ fn finalize_run(
     run_id: &str,
 ) -> Result<RunOutcome, DaemonError> {
     payload.updated_at_unix_ms = now_unix_ms();
-    payload.refresh_counters();
     layout
         .persist_checkpoint(payload)
         .map_err(DaemonError::new)?;

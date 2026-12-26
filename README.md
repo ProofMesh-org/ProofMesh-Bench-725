@@ -62,6 +62,8 @@ cargo test --locked --manifest-path rust/Cargo.toml --workspace
 
 每个二进制的 `--help` 给出完整参数。`pm-parity-lab` 还提供 `run-loop`、`run-experiment-b`、`run-experiment-c`、`run-v11-benchmarks`、`run-anti-cheat`；`pm-parity-daemon` 提供 `run-campaign`、`resume-campaign`、`run-gap-campaign`；`pm-success-miner` 提供 `index`、`mine`。
 
+`run-campaign` 每完成一项就同步保存进度。大队列运行期间，`checkpoint.json` 可能只记录 `checkpoint.jsonl` 已提交部分的长度、记录数和摘要。中断后请保留整个状态目录，使用 `resume-campaign` 恢复，或通过 `StateLayout::load_checkpoint` 读取进度。旧版完整快照仍可读取。正常结束或触发预算限制时，守护进程会将进度合并为独立的 `checkpoint.json`。
+
 ## 如何做实验与提交分片
 
 - **candidate JSON v02**（见 `rust/crates/pm-parity-lab/tests/fixtures/*.v02.json`）：必填 `schema_version: 2`、`mode: "probe"`、`probe_type`（`reflection_mobius` / `bilinear_type2` / `short_interval_entropy`）、`proof_status: "numerical"`、`id`、`statement`、`target_task`、`target_node`、`node_version`、`even_n`、`deduction`、`required_saving`、`missing_inputs`。
