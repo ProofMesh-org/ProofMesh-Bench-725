@@ -15,8 +15,16 @@ pub mod eval;
 pub mod index;
 pub mod lexer;
 pub mod refs;
+pub mod resident;
 pub mod scope;
 pub mod semantic;
+
+pub use resident::{
+    handle_rpc_request, run_resident_benchmark, serve_http, serve_stdio, BenchmarkReport,
+    NeighborSummary, ResidentConfig, ResidentEngine, ResidentHit, ResidentQuery,
+    ResidentQueryResponse, ResidentStats, SearchDocument, STATUS_DIRECT_HIT, STATUS_KB_EMPTY,
+    STATUS_QUERY_FAILED, STATUS_ZERO_DIRECT_HITS,
+};
 
 pub use eval::{
     eval_assumptions, AssumptionEvalReport, AssumptionGroundTruth, EvalEntryResult,

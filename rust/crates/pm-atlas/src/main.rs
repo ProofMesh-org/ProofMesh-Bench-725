@@ -1,18 +1,22 @@
 //! `pm-atlas` CLI：`index` / `query` / `eval-assumptions`。
 
 use pm_atlas::{
-    build_atlas, eval_assumptions, query_atlas, AssumptionGroundTruth, AtlasIndex, CorpusRootSpec,
-    IndexOptions, QueryOptions,
+    build_atlas, eval_assumptions, query_atlas, run_resident_benchmark, serve_http, serve_stdio,
+    AssumptionGroundTruth, AtlasIndex, CorpusRootSpec, IndexOptions, QueryOptions, ResidentConfig,
+    ResidentEngine,
 };
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 fn usage() -> &'static str {
     "Usage:
   pm-atlas index --root SLOT=PATH [--root SLOT=PATH ...] [--threads N] [--cache CACHE_JSON] --out ATLAS_JSON [--semantic-out SEMANTIC_JSON]
   pm-atlas query --atlas ATLAS_JSON [--query TEXT] [--slot SLOT] [--assumption TAG] [--primitive-only] [--unconditional-only] [--limit N]
-  pm-atlas eval-assumptions --atlas ATLAS_JSON --truth TRUTH_JSON [--out REPORT_JSON]"
+  pm-atlas eval-assumptions --atlas ATLAS_JSON --truth TRUTH_JSON [--out REPORT_JSON]
+  pm-atlas serve [--lean-root SLOT=PATH ...] [--kb-root PATH ...] [--no-ledger] [--threads N] (--stdio | --http 127.0.0.1:PORT)
+  pm-atlas bench-resident [--entries N] [--concurrency N] [--queries-per-thread N]"
 }
 
 fn parse_root_spec(raw: &str) -> Result<CorpusRootSpec, String> {
@@ -187,6 +191,92 @@ fn run_eval(args: &[String]) -> Result<(), String> {
     write_json(&report, out_path.as_ref())
 }
 
+fn run_serve(args: &[String]) -> Result<(), String> {
+    let mut cfg = ResidentConfig::default();
+    let mut use_stdio = false;
+    let mut http_addr: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lean-root" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lean-root requires SLOT=PATH")?;
+                cfg.lean_roots.push(parse_root_spec(v)?);
+            }
+            "--kb-root" => {
+                i += 1;
+                let v = args.get(i).ok_or("--kb-root requires PATH")?;
+                cfg.kb_v3_roots.push(PathBuf::from(v));
+            }
+            "--no-ledger" => cfg.include_ledger = false,
+            "--threads" => {
+                i += 1;
+                let v = args.get(i).ok_or("--threads requires an integer")?;
+                cfg.threads = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --threads: {e}"))?;
+            }
+            "--stdio" => use_stdio = true,
+            "--http" => {
+                i += 1;
+                http_addr = Some(args.get(i).ok_or("--http requires 127.0.0.1:PORT")?.clone());
+            }
+            other => return Err(format!("unknown flag for serve: {other}")),
+        }
+        i += 1;
+    }
+    if use_stdio == http_addr.is_some() {
+        return Err("serve requires exactly one of --stdio or --http 127.0.0.1:PORT".to_string());
+    }
+    let engine = Arc::new(ResidentEngine::open(cfg)?);
+    if use_stdio {
+        serve_stdio(engine)
+    } else {
+        serve_http(engine, http_addr.as_deref().unwrap())
+    }
+}
+
+fn run_bench_resident(args: &[String]) -> Result<(), String> {
+    let mut entries = 100_000usize;
+    let mut concurrency = 20usize;
+    let mut queries_per_thread = 50usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--entries" => {
+                i += 1;
+                let v = args.get(i).ok_or("--entries requires an integer")?;
+                entries = v.parse::<usize>().map_err(|e| format!("bad --entries: {e}"))?;
+            }
+            "--concurrency" => {
+                i += 1;
+                let v = args.get(i).ok_or("--concurrency requires an integer")?;
+                concurrency = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --concurrency: {e}"))?;
+            }
+            "--queries-per-thread" => {
+                i += 1;
+                let v = args.get(i).ok_or("--queries-per-thread requires an integer")?;
+                queries_per_thread = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --queries-per-thread: {e}"))?;
+            }
+            other => return Err(format!("unknown flag for bench-resident: {other}")),
+        }
+        i += 1;
+    }
+    let report = run_resident_benchmark(entries, concurrency, queries_per_thread);
+    write_json(&report, None)?;
+    if !report.passed {
+        return Err(format!(
+            "benchmark target not met: p95={}ms (<=200ms), incremental={}ms (<=60000ms)",
+            report.latency_p95_ms, report.incremental_upsert_ms
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -197,6 +287,8 @@ fn main() -> ExitCode {
         "index" => run_index(&args[1..]),
         "query" => run_query(&args[1..]),
         "eval-assumptions" => run_eval(&args[1..]),
+        "serve" => run_serve(&args[1..]),
+        "bench-resident" => run_bench_resident(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())

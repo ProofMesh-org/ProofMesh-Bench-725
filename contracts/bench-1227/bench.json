@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "bench_id": "research-1227",
+  "display_name": "1227 数学研究台 (V3.0)",
+  "version": "3.0.0",
+  "work_kinds": {
+    "research_explore": {
+      "label": "开放数学探索棒"
+    },
+    "adversarial_refute": {
+      "label": "独立对抗证伪棒"
+    },
+    "formalize_harden": {
+      "label": "形式化与证书硬化棒"
+    },
+    "route_synthesis": {
+      "label": "跨路线组合综合棒"
+    },
+    "tool_build": {
+      "label": "可复用数学工具开发棒"
+    },
+    "hypothesis_probe": {
+      "label": "兼容旧版假设探针"
+    }
+  },
+  "delivery_kinds": {
+    "research_handoff": {
+      "auto_accept_on_verify_pass": false
+    },
+    "barrier_report": {
+      "auto_accept_on_verify_pass": false
+    },
+    "reusable_tool": {
+      "auto_accept_on_verify_pass": false
+    },
+    "formal_certificate": {
+      "auto_verify_capability": "lean4:l1",
+      "auto_accept_on_verify_pass": false
+    },
+    "probe_report": {
+      "auto_verify_capability": "lab725:holdout-check",
+      "auto_accept_on_verify_pass": false
+    }
+  }
+}
