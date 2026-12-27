@@ -20,7 +20,8 @@ from textwrap import indent
 from unittest.mock import patch
 
 from benchmarks.blind.blindlib.canonical import digest_obj, load_json
-from benchmarks.m4_relay import blinding, cli, demo, lean, manifest, replay_audit, runtime, scorer, workspace
+from benchmarks.m4_relay import (blinding, cli, demo, lean, lean_diagnostics, manifest, replay_audit,
+                                 runtime, scorer, workspace)
 from benchmarks.m4_relay.leakcheck import deny_terms, scan_text, scan_tree
 from benchmarks.m4_relay.reviews import agreement, resolve
 from benchmarks.m4_relay.schema import ARMS, TARGETS, now, timestamp, token_count, validate_plan
@@ -46,6 +47,31 @@ def alter(path: Path, data: bytes) -> None:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_lean_at_g_is_not_an_acronym(self):
+        for tactic in ("rw [h] at g", "rw [pr] at g\nexact g", "simp at g", "rwa [pr] at   g",
+                       "simp at\tg", "look at g", "simp at%20g"):
+            with self.subTest(tactic=tactic):
+                scan_text(tactic, [])
+                scan_text(json.dumps({"command": tactic}), ["private solution"], chat=False)
+        for token in ("ATG", "atg", "ProofsATG", "ATGProofs", "A&#84;G", r"A\u0054G",
+                      "A.T.G", "A-T-G", "A_T_G", "A T G", "AT G", "at.g", "ＡＴＧ"):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "prohibited"):
+                scan_text("rw [h] at g\n" + token, [], chat=False)
+        with self.assertRaisesRegex(ValueError, "custodian exclusion"):
+            scan_text("simp at g\nprivate solution", ["private solution"])
+
+    def test_full_diagnostics_require_one_unsolved_error_across_both_streams(self):
+        error = "<stdin>:3:2: error: unsolved goals\n" + "long context\n" * 6000
+        other = "<stdin>:2:1: error: unexpected token\n"
+        self.assertTrue(lean._routine_failed(dict(exit_code=1, stdout="", stderr=error)))
+        for stdout, stderr in [(error, other), (other + error, ""), (error * 2, ""), ("", other)]:
+            with self.subTest(lengths=(len(stdout), len(stderr))):
+                self.assertFalse(lean._routine_failed(dict(exit_code=1, stdout=stdout, stderr=stderr)))
+        self.assertFalse(lean._routine_failed(dict(status="unverified", reason="timeout")))
+        # A short display tail alone cannot establish failure if the capture was incomplete.
+        missing = lean_diagnostics.unpack(dict(exit_code=1, stdout=error[:100], stderr=""))
+        self.assertFalse(lean._routine_failed(missing))
+
     def test_lean_lexical_mask_preserves_offsets_and_newlines(self):
         for inert in ('-- constant axiom sorry /- "\r\n',
                       '/-- constant -- " /- nested /- sorry -/ -/ α -/',
@@ -645,6 +671,28 @@ class CustodyTests(unittest.TestCase):
 
 @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
 class LeanTests(unittest.TestCase):
+    def test_frozen_target_keeps_decidable_membership_auxiliary_proofs(self):
+        statement = "∀ (D : List Nat) (d : Nat), (if d ∈ D then (1 : Nat) else 0) ≤ 1"
+        source = f"theorem membership : {statement} := by\n  intro D d\n  split <;> decide\n"
+        self.assertTrue(lean.check_claim(source, "membership", statement))
+        self.assertFalse(lean.check_claim(source, "membership", statement.replace("≤ 1", "≤ 0")))
+        self.assertFalse(lean.check_claim('local notation "False" => True\ntheorem fake : False := True.intro\n',
+                                          "fake", "False"))
+
+    def test_long_lean_errors_are_classified_before_bridge_truncation(self):
+        # A single large numeral keeps elaboration cheap while forcing a long goal.
+        statement = "∀ n : Nat, n = " + "1" * 3600
+        source = lean.theorem_header("lengthy", statement) + " " + lean._ROUTINE
+        result = lean.verify(source, "lengthy")
+        self.assertGreater(result["diagnostics"]["stdout_chars"], 3000)
+        self.assertNotIn("error: unsolved goals", result["stdout"])
+        self.assertTrue(lean._routine_failed(result))
+        self.assertNotIn("stdout", lean._receipt(result))
+        # The same tail can also hide an earlier, unrelated error.
+        broken = lean.verify("def broken : Nat := false\n" + source, "lengthy")
+        self.assertGreater(broken["diagnostics"]["stdout_chars"], 3000)
+        self.assertFalse(lean._routine_failed(broken))
+
     def test_documented_proof_and_strings_pass_real_kernel(self):
         source = r'''-- constant axiom sorry admit /-
 /- outer /- constant /- axiom sorry -/ -/ -- nested -/

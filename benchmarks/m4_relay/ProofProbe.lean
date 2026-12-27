@@ -16,7 +16,7 @@ private def expandLocalHelpers (base env : Environment) (dep : Name) (proof : Ex
   Core.betaReduce expanded
 
 /- The driver passes four quoted strings to this already elaborated command.
-   The target and the submission each start from the same immutable base.
+   Freeze the target and its generated auxiliaries before parsing the submission.
    Nothing after the worker code is parsed with the worker's notation. -/
 open Lean in
 def m4Inspect (source decl statement dependency : String) : Elab.Command.CommandElabM Unit := do
@@ -28,10 +28,12 @@ def m4Inspect (source decl statement dependency : String) : Elab.Command.Command
   -- audit_source first compiles the exact, unmodified file with its own imports.
   -- This second inspection has only the fixed imports above.
   let (_, parser, msgs) ← Parser.parseHeader ctx
-  let st ← Elab.IO.processCommands ctx parser (Elab.Command.mkState base msgs {})
+  -- Kernel comparison must resolve constants such as m4FrozenTarget._proof_1
+  -- generated for decidable membership. Only the worker extends this preamble.
+  let st ← Elab.IO.processCommands ctx parser (Elab.Command.mkState frozen msgs {})
   if st.commandState.messages.hasErrors then throwError "elaboration failed"
   let env := st.commandState.env
-  let names := env.constants.foldStage2 (fun ns n _ => if base.contains n then ns else ns.push n) (#[] : Array Name)
+  let names := env.constants.foldStage2 (fun ns n _ => if frozen.contains n then ns else ns.push n) (#[] : Array Name)
   withEnv env do
     let mut used := #[]
     for n in names do
@@ -53,7 +55,7 @@ def m4Inspect (source decl statement dependency : String) : Elab.Command.Command
         -- And.left/right are opaque theorems, so eliminate the projection of
         -- an explicit constructor too. The kernel rechecks the resulting term.
         let proof ← Elab.Command.liftTermElabM do
-          let expanded ← expandLocalHelpers base env dep thm.value
+          let expanded ← expandLocalHelpers frozen env dep thm.value
           let body ← Meta.reduceAll (← Meta.zetaReduce expanded)
           let body ← Core.transform body (post := fun e => do
             if e.isAppOfArity ``And.left 3 || e.isAppOfArity ``And.right 3 then

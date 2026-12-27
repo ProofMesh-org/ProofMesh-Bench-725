@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
+from . import lean_diagnostics
 from .runtime import handoff, lean_command, verifier
 
 _PROBE = Path(__file__).with_name("ProofProbe.lean").read_text("utf-8")
@@ -149,11 +150,14 @@ def checked_lean(result: dict | None) -> bool:
 
 
 def _receipt(result: dict) -> dict:
-    return {k: result[k] for k in ("status", "reason", "exit_code", "axioms", "duration_ms") if k in result}
+    return {k: result[k] for k in ("status", "reason", "exit_code", "axioms", "duration_ms", "diagnostics")
+            if k in result}
 
 
 def verify(source: str, declaration: str) -> dict:
-    return verifier.verify_lean_source(_verifier_source(source), declaration=declaration, command=lean_command())
+    result = verifier.verify_lean_source(_verifier_source(source), declaration=declaration,
+                                         command=lean_diagnostics.command(lean_command()))
+    return lean_diagnostics.unpack(result)
 
 
 @lru_cache(maxsize=64)
@@ -192,8 +196,12 @@ def check_claim(source: str, name: str, statement: str) -> bool:
 
 def _routine_failed(result: dict) -> bool:
     # A timeout, parser error or unrelated failure never establishes non-replaceability.
-    return (result.get("exit_code") == 1 and "error: unsolved goals" in result.get("stdout", "")
-            and result["stdout"].count("error") == 1)
+    if result.get("exit_code") != 1:
+        return False
+    diagnostic = result.get("diagnostics")
+    if diagnostic is None:
+        diagnostic = lean_diagnostics.classify(result.get("stdout", ""), result.get("stderr", ""))
+    return diagnostic.get("single_unsolved") is True
 
 
 def _replace_dependency(source: str, upstream: str, name: str, ranges: list) -> dict:
@@ -224,10 +232,10 @@ def replay(source: str, upstream: str, name: str, statement: str, spec: dict) ->
     helper = _replace_dependency(source, upstream, name, edge["ranges"])
     result = verifier.three_way_replay(_verifier_source(source), _verifier_source(downstream),
                                        _verifier_source(header + " " + _ROUTINE),
-                                       declaration=name, command=lean_command())
-    removed, routine = result["removed"] or {}, result["replacement"] or {}
-    lost_dep = (removed.get("exit_code") == 1
-                and f"Unknown identifier `{dep}`" in removed.get("stdout", ""))
+                                       declaration=name, command=lean_diagnostics.command(lean_command(), dep))
+    removed = lean_diagnostics.unpack(result["removed"] or {})
+    routine = lean_diagnostics.unpack(result["replacement"] or {})
+    lost_dep = removed.get("diagnostics", {}).get("lost_dependency") is True
     redo_src = header + " " + spec["redo_proof"] + "\n"
     redo = audit_source(redo_src)
     if checked_lean(redo):

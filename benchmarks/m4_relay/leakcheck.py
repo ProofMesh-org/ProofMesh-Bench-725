@@ -17,11 +17,14 @@ from benchmarks.blind.blindlib.seal import check_bundle_against_commitment
 from .schema import require, strings
 
 FORBIDDEN = re.compile(
-    r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))|open[\W_]*ai[\W_]*math"
+    # Lowercase "at g" is a Lean tactic location. Keep case until this exception
+    # is checked, including on the CamelCase-split view of each decoding layer.
+    r"(?<![a-z])(?!(?-i:at\s+g))(?:atg|a[\W_]*t[\W_]*g(?![a-z]))|open[\W_]*ai[\W_]*math"
     r"|f[\W_]*u[\W_]*z[\W_]*e[\W_]*y[\W_]*a[\W_]*m"
     r"|(?:blind[\W_]*)?(?:answer[\W_]*key|gold[\W_]*answer|standard[\W_]*answer)"
     r"|blind[\W_]*(?:test[\W_]*)?(?:answer|solution)|sealed[\W_]*bundle|标准答案|盲测答案"
-    r'|["\'](?:answer|proof_body|order_seed)["\']\s*:'
+    r'|["\'](?:answer|proof_body|order_seed)["\']\s*:',
+    re.IGNORECASE,
 )
 FAMILY_ID = re.compile(r"(?:family|家族)[\W_]*(?:(?:number|no|id|编号)[\W_]*)?(\d+)")
 CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -97,11 +100,11 @@ def _excluded_family(text: str) -> bool:
 def scan_text(s: str, terms: list[str], *, chat: bool = True) -> None:
     # Never echo a matched answer (even when the match is in a filename).
     for decoded in decoded_forms(s):
-        words = CAMEL_BOUNDARY.sub(" ", decoded).casefold()
+        words = CAMEL_BOUNDARY.sub(" ", decoded)
         body = decoded.casefold()
         compact = SEPARATORS.sub("", body)
-        require("\x00" not in body and not FORBIDDEN.search(body)
-                and (words == body or not FORBIDDEN.search(words)) and "openaimath" not in compact
+        require("\x00" not in body and not FORBIDDEN.search(decoded)
+                and (words == decoded or not FORBIDDEN.search(words)) and "openaimath" not in compact
                 and not _excluded_family(body) and not _excluded_family(compact),
                 "leakcheck: prohibited or binary material")
         if chat:
