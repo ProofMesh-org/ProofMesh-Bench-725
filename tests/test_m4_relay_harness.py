@@ -46,6 +46,32 @@ def alter(path: Path, data: bytes) -> None:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_lean_lexical_mask_preserves_offsets_and_newlines(self):
+        for inert in ('-- constant axiom sorry /- "\r\n',
+                      '/-- constant -- " /- nested /- sorry -/ -/ α -/',
+                      '/-! documentation\n/- axiom -/\nconstant -/',
+                      r'"-- /- \" constant \\ sorry -/"', 'r##"-- " /- axiom -/ "##', """'"'"""):
+            with self.subTest(inert=inert):
+                source = "α " + inert + " axiom rogue : False"
+                view = lean._strip_comments_and_strings(source)
+                self.assertEqual(view, "α " + "".join(c if c in "\r\n" else " " for c in inert)
+                                 + " axiom rogue : False")
+                self.assertEqual(view.index("axiom"), source.index("axiom rogue"))
+        self.assertFalse(lean._prohibited('def count\' := "-- constant"\n-- sorry'))
+        self.assertTrue(lean._prohibited('def «--» := 1\naxiom rogue : False'))
+
+    def test_lean_prohibited_code_and_malformed_literals_fail_closed(self):
+        for code in ("constant foo : Nat", "axiom rogue : False", "theorem bad : False := by sorry",
+                     "theorem bad : False := by admit", "opaque hidden : Nat", "partial def f := f",
+                     "unsafe def f := 1", "@[implemented_by alt] def f := 1", "#eval 1",
+                     '/- harmless /- constant -/ -/ axiom rogue : False',
+                     '/- safe -/ theorem bad : False := by sorry',
+                     'theorem bad : False := by let _ := "--"; sorry',
+                     'def foo := s!"literal sorry { (sorry : Nat) }"',
+                     '/- unclosed /- sorry -/', '"unterminated', 'r#"unclosed"'):
+            with self.subTest(code=code), patch.object(lean, "verify", side_effect=AssertionError("ran Lean")):
+                self.assertEqual(lean.audit_source(code)["status"], "rejected")
+
     def test_p1_8_reject_partial_mixed_or_inconsistent_counts(self):
         self.assertIsNone(token_count(None))
         for pair in (("input_tokens", "output_tokens"), ("prompt_tokens", "completion_tokens"),
@@ -619,6 +645,33 @@ class CustodyTests(unittest.TestCase):
 
 @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
 class LeanTests(unittest.TestCase):
+    def test_documented_proof_and_strings_pass_real_kernel(self):
+        source = r'''-- constant axiom sorry admit /-
+/- outer /- constant /- axiom sorry -/ -/ -- nested -/
+/-- The test function must be constant on each pair. No axiom, sorry or admit. -/
+theorem documented : True := by
+  /- /- constant -/ sorry -/ exact True.intro
+def literal := "sorry -- /- \" axiom constant admit -/"
+def raw := r#"sorry -- /- " axiom constant admit -/"#
+theorem same : literal = raw := rfl
+'''
+        receipt = lean.audit_source(source)
+        self.assertTrue(lean.checked_lean(receipt), receipt)
+        self.assertEqual(receipt["declaration_count"], 4)
+        self.assertEqual(receipt["axioms"], [])
+        self.assertTrue(lean.checked_lean(lean.verify(source, "documented")))
+        self.assertTrue(lean.check_claim(source, "documented", "True /- sorry -/"))
+        self.assertFalse(lean.checked_lean(lean.audit_source(source + "theorem broken : False := by trivial\n")))
+
+    def test_comments_preserve_replay_byte_ranges_and_real_dependency(self):
+        upstream = "/-- π is constant. No axiom, sorry or admit. -/\n" + demo.UPSTREAM
+        source = upstream + demo.DOWNSTREAM + "-- sorry is not a tactic here\n"
+        result = lean.replay(source, upstream, "conclusion", demo.PROP,
+                             dict(dependency="stepResult", redo_by="independent", redo_proof=demo.REDO))
+        self.assertTrue(result["verified"], result)
+        self.assertTrue(result["dependency_in_proof"])
+        self.assertTrue(result["dependency_replacement"]["routine_failed"])
+
     def test_opaque_local_helpers_cannot_hide_discarded_dependencies(self):
         header = lean.theorem_header("conclusion", demo.PROP)
         body = ("by\n  have h := stepResult\n  have main : " + demo.PROP + " := "

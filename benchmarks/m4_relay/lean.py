@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,8 +22,124 @@ _ROUTINE = """by
   | solve | grind
   | done
 """
-_UNSAFE = re.compile(r"\b(?:axiom|constant|sorry|admit|sorryAx|native_decide|run_cmd|"
+_UNSAFE = re.compile(r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|native_decide|run_cmd|"
                      r"run_tac|elab|macro|unsafe|initialize|implemented_by|m4KernelWitness)\b|#eval")
+_PLACEHOLDER = re.compile(r"\b(?:sorry|admit)\b")
+_RAW = re.compile(r"(?<![\w'])r(#*)\"")
+_CHAR = re.compile(r"(?<![\w'])'(?:\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|[^'\\\n])'")
+
+
+def _noncode(source: str) -> Iterator[tuple[int, int, str]]:
+    """Yield half-open comment and literal spans, keeping interpolated expressions visible."""
+    i, n = 0, len(source)
+    holes: list[int] = []  # Brace depth for each open interpolation.
+    while i < n:
+        start = i
+        if source.startswith("--", i):
+            i = source.find("\n", i + 2)
+            if i < 0:
+                i = n
+            yield start, i, "comment"
+        elif source.startswith("/-", i):
+            depth = 1
+            i += 2
+            while depth and i < n:
+                if source.startswith("/-", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("-/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unterminated Lean block comment")
+            yield start, i, "comment"
+        elif source[i] == "«":
+            # Quoted identifiers can contain comment delimiters and quotes.
+            i = source.find("»", i + 1)
+            if i < 0:
+                raise ValueError("unterminated Lean identifier")
+            i += 1
+        elif source[i] == "'" and (char := _CHAR.match(source, i)):
+            i = char.end()
+            yield start, i, "char"
+        elif source[i] == "r" and (raw := _RAW.match(source, i)):
+            closer = '"' + raw[1]
+            end = source.find(closer, raw.end())
+            if end < 0:
+                raise ValueError("unterminated Lean raw string")
+            i = end + len(closer)
+            yield start, i, "raw"
+        elif source[i] == '"' or (holes and source[i] == "}" and holes[-1] == 1):
+            prev = i - 1
+            while prev >= 0 and source[prev].isspace():
+                prev -= 1
+            interpolated = source[i] == "}" or (prev >= 0 and source[prev] == "!")
+            if source[i] == "}":
+                holes.pop()
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                elif interpolated and source[i] == "{":
+                    holes.append(1)
+                    i += 1
+                    break
+                else:
+                    i += 1
+            else:
+                raise ValueError("unterminated Lean string")
+            yield start, i, "string"
+        else:
+            if holes and source[i] in "{}":
+                holes[-1] += 1 if source[i] == "{" else -1
+            i += 1
+    if holes:
+        raise ValueError("unterminated Lean interpolation")
+
+
+def _strip_comments_and_strings(source: str) -> str:
+    """Preserve character positions and line endings in the lexical view only."""
+    masked = list(source)
+    for start, end, _ in _noncode(source):
+        masked[start:end] = re.sub(r"[^\r\n]", " ", source[start:end])
+    return "".join(masked)
+
+
+def _prohibited(source: str) -> bool:
+    try:
+        return bool(_UNSAFE.search(_strip_comments_and_strings(source)))
+    except ValueError:
+        return True
+
+
+def _verifier_source(source: str) -> str:
+    """The frozen bridge also greps raw text for sorry/admit. Adapt only inert occurrences."""
+    if not _PLACEHOLDER.search(source):
+        return source
+    parts = []
+    last = 0
+    for start, end, kind in _noncode(source):
+        token = source[start:end]
+        if not _PLACEHOLDER.search(token):
+            continue
+        parts.append(source[last:start])
+        if kind == "comment":
+            token = _PLACEHOLDER.sub(lambda m: " " * len(m[0]), token)
+        else:
+            # Preserve the literal's value, including the exact submitted UTF-8
+            # source passed as a quoted argument to ProofProbe for byte ranges.
+            if kind == "raw":
+                token = json.dumps(token[token.index('"') + 1:token.rindex('"')], ensure_ascii=False)
+            token = _PLACEHOLDER.sub(lambda m: r"\x73orry" if m[0] == "sorry" else r"\x61dmit", token)
+        parts.append(token)
+        last = end
+    parts.append(source[last:])
+    return "".join(parts)
 
 
 def checked_lean(result: dict | None) -> bool:
@@ -36,7 +153,7 @@ def _receipt(result: dict) -> dict:
 
 
 def verify(source: str, declaration: str) -> dict:
-    return verifier.verify_lean_source(source, declaration=declaration, command=lean_command())
+    return verifier.verify_lean_source(_verifier_source(source), declaration=declaration, command=lean_command())
 
 
 @lru_cache(maxsize=64)
@@ -56,7 +173,7 @@ def _inspect(source: str, name: str = "", statement: str = "True", dependency: s
 
 @lru_cache(maxsize=64)
 def audit_source(source: str) -> dict:
-    if _UNSAFE.search(source):
+    if _prohibited(source):
         return {"status": "rejected", "reason": "placeholder, axiom or unsupported metaprogram"}
     raw = verify(source + _SENTINEL, "m4KernelWitness")
     if not checked_lean(raw):
@@ -69,7 +186,7 @@ def theorem_header(name: str, statement: str) -> str:
 
 
 def check_claim(source: str, name: str, statement: str) -> bool:
-    return bool(name and not _UNSAFE.search(statement) and checked_lean(audit_source(source))
+    return bool(name and not _prohibited(statement) and checked_lean(audit_source(source))
                 and checked_lean(_inspect(source, name, statement)))
 
 
@@ -97,7 +214,7 @@ def replay(source: str, upstream: str, name: str, statement: str, spec: dict) ->
     header = theorem_header(name, statement)
     downstream = source.removeprefix(upstream).lstrip()
     if not (upstream.strip() and source.startswith(upstream) and downstream.startswith(header)
-            and not _UNSAFE.search(statement) and checked_lean(audit_source(upstream))
+            and not _prohibited(statement) and checked_lean(audit_source(upstream))
             and checked_lean(audit_source(source)) and checked_lean(verify(upstream, dep))):
         return {"verified": False, "reason": "expected byte-identical upstream and frozen theorem header"}
     edge = _inspect(source, name, statement, dep)
@@ -105,7 +222,8 @@ def replay(source: str, upstream: str, name: str, statement: str, spec: dict) ->
         return {"verified": False, "contract_verdict": "unverified", "reason": "target or reduction failed"}
     live = edge["direct"] and edge["live"]
     helper = _replace_dependency(source, upstream, name, edge["ranges"])
-    result = verifier.three_way_replay(source, downstream, header + " " + _ROUTINE,
+    result = verifier.three_way_replay(_verifier_source(source), _verifier_source(downstream),
+                                       _verifier_source(header + " " + _ROUTINE),
                                        declaration=name, command=lean_command())
     removed, routine = result["removed"] or {}, result["replacement"] or {}
     lost_dep = (removed.get("exit_code") == 1
