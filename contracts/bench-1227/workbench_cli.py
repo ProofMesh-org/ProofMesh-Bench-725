@@ -175,18 +175,14 @@ def main(argv: list[str] | None = None) -> int:
             json.loads(Path(args.handoff_json).read_text(encoding="utf-8")),
             allow_trusted_state=False,
         )
-        content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=args.entry_id)
-        rec = pm.prepare_delivery(
+        rec = handoff.prepare_pm_delivery(
+            pm,
+            entry_id=args.entry_id,
             project_id=args.project,
             work_id=args.work,
             work_version=args.work_version,
             lease_epoch=args.lease_epoch,
             request_id=args.request_id,
-            kind=handoff.delivery_kind,
-            config_sha256=cfg_sha,
-            evidence_level=handoff.evidence_level,
-            content_text=content_text,
-            input_fingerprint=fp,
         )
         # 安全顺序：先提交 ProofMesh 成功后落盘 `_drafts/`，严禁未复核写入正式 `kb/v3/` 或 `/knowledge`。
         receipt = pm.submit_delivery(rec)

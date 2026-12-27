@@ -15,7 +15,10 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from client import PMBridgeClient
 
 HANDOFF_SCHEMA = "proofmesh/research-handoff/v3"
 MAX_DELIVERY_CONTENT_BYTES = 65_536
@@ -26,6 +29,7 @@ DELIVERY_KINDS = (
     "barrier_report",
     "reusable_tool",
     "formal_certificate",
+    "leaf_proof",
 )
 
 CONDITIONALITY_VALUES = (
@@ -64,6 +68,7 @@ _DEFAULT_CATEGORY_BY_DELIVERY = {
     "barrier_report": "barriers",
     "reusable_tool": "tools",
     "formal_certificate": "lemmas",
+    "leaf_proof": "lemmas",
 }
 
 _KIND_BY_CATEGORY = {
@@ -167,6 +172,7 @@ class ResearchHandoff:
     tokens_used_by_task: int | None = None
     parent_ids: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+    proof_body: str = ""
 
     def __post_init__(self) -> None:
         self.validate()
@@ -187,6 +193,8 @@ class ResearchHandoff:
             raise ValueError("next_steps 必须为非空字符串列表")
         if self.delivery_kind not in DELIVERY_KINDS:
             raise ValueError(f"不支持的 delivery_kind：{self.delivery_kind!r}，允许 {DELIVERY_KINDS}")
+        if self.delivery_kind == "leaf_proof" and (not isinstance(self.proof_body, str) or not self.proof_body.strip()):
+            raise ValueError("lean4-proof 的 leaf_proof 交付必须包含非空 proof_body")
         if self.conditionality not in CONDITIONALITY_VALUES:
             raise ValueError(f"不支持的 conditionality：{self.conditionality!r}，允许 {CONDITIONALITY_VALUES}")
         if self.trust_state not in TRUST_STATES:
@@ -255,14 +263,19 @@ class ResearchHandoff:
             doc["id"] = entry_id
         if self.extra:
             doc["extra"] = self.extra
+        if self.delivery_kind == "leaf_proof":
+            # Host 从正文顶层读取证明体，命题与 import 白名单由工单 spec 锁定。
+            doc["proof_body"] = self.proof_body
         return doc
 
-    def to_pm_delivery_content(self, *, entry_id: str | None = None) -> tuple[str, str, str]:
+    def to_pm_delivery_content(
+        self, *, entry_id: str | None = None, category: str | None = None
+    ) -> tuple[str, str, str]:
         """生成 ProofMesh 交付正文（UTF-8 LF JSON，<=64 KiB）及摘要。
 
         返回 `(content_text, config_sha256, input_fingerprint)`。
         """
-        doc = self.to_dict(entry_id=entry_id)
+        doc = self.to_dict(entry_id=entry_id, category=category)
         text = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
         raw = text.encode("utf-8")
         if len(raw) > MAX_DELIVERY_CONTENT_BYTES:
@@ -271,6 +284,35 @@ class ResearchHandoff:
             )
         cfg_sha = hashlib.sha256(_canonical_json_bytes(doc)).hexdigest()
         return text, cfg_sha, f"sha256:{cfg_sha}"
+
+    def prepare_pm_delivery(
+        self,
+        pm: PMBridgeClient,
+        *,
+        project_id: str,
+        work_id: str,
+        work_version: int,
+        lease_epoch: int,
+        request_id: str,
+        entry_id: str,
+        category: str | None = None,
+    ) -> dict[str, Any]:
+        """首次生成时间戳，跨进程重试仅复用时间戳。其余字段仍由 outbox 逐项比对。"""
+        if not self.created_at:
+            prior = pm.load_outbox(project_id, work_id, request_id)
+            if prior is not None:
+                frozen = json.loads(prior["payload"]["content"])
+                if not isinstance(frozen, dict) or not isinstance(frozen.get("created_at"), str):
+                    raise ValueError("outbox 中的交付缺少原始时间戳")
+                self.created_at = frozen["created_at"]
+            else:
+                self.created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        text, cfg_sha, fp = self.to_pm_delivery_content(entry_id=entry_id, category=category)
+        return pm.prepare_delivery(
+            project_id=project_id, work_id=work_id, work_version=work_version, lease_epoch=lease_epoch,
+            request_id=request_id, kind=self.delivery_kind, config_sha256=cfg_sha,
+            evidence_level=self.evidence_level, content_text=text, input_fingerprint=fp,
+        )
 
     def to_pm_knowledge_entry(self, entry_id: str, *, category: str | None = None) -> dict[str, Any]:
         """生成可直接提交到 ProofMesh `/api/v4/projects/{p}/knowledge` 的条目载荷。"""
@@ -356,6 +398,39 @@ def _is_valid_lean_verified_receipt(lean_receipt: dict[str, Any] | None) -> bool
     return all(isinstance(ax, str) and ax in STANDARD_LEAN_AXIOMS for ax in axioms)
 
 
+def check_pm_draft(
+    root: Path, entry_id: str, delivery: dict[str, Any], author_id: str, version: int,
+) -> dict[str, Any]:
+    """以 PM 原文与回执绑定本地草稿，防止 A 的复核被用于晋级 B。"""
+    _validate_entry_id(entry_id)
+    draft = json.loads((root / DRAFTS_DIRNAME / f"{entry_id}.json").read_text(encoding="utf-8"))
+    receipt = draft.get("pm_delivery_receipt", {})
+    keys = ("project_id", "work_id", "delivery_id", "version", "author_id", "content_sha256",
+            "bench_id", "manifest_version", "request_id", "lease_epoch")
+    if (
+        not isinstance(receipt, dict)
+        or delivery["author_id"] != author_id
+        or delivery["version"] != version
+        or receipt.get("work_version") != version
+        or any(receipt.get(k) != delivery[k] for k in keys)
+    ):
+        raise ValueError("草稿交付回执与待复核交付不一致")
+    original = json.loads(delivery["content"])
+    if original.get("id") != entry_id or original.get("author_id") not in ("", author_id):
+        raise ValueError("草稿编号或作者与待复核交付不一致")
+    # 普通退修的幂等重放只允许已有的本地复核元数据不同。
+    body = dict(draft)
+    body.pop("pm_delivery_receipt")
+    if body.pop("review", None) and body["verification_status"] == "needs_revision":
+        body["verification_status"] = "unverified"
+    if (
+        _canonical_json_bytes(body) != _canonical_json_bytes(original)
+        or hashlib.sha256(delivery["content"].encode("utf-8")).hexdigest() != receipt["content_sha256"]
+    ):
+        raise ValueError("草稿正文与待复核交付不一致")
+    return draft
+
+
 def promote_draft_to_kb_v3(
     kb_v3_root: str | Path,
     entry_id: str,
@@ -367,6 +442,7 @@ def promote_draft_to_kb_v3(
     statement_false: bool = False,
     lean_receipt: dict[str, Any] | None = None,
     review_receipt: dict[str, Any] | None = None,
+    expected_draft: dict[str, Any] | None = None,
 ) -> Path:
     """将 `_drafts/<entry_id>.json` 经可信非作者复核晋级写入正式 `kb/v3/`（或保留草稿待退修）。
 
@@ -388,6 +464,8 @@ def promote_draft_to_kb_v3(
         raise FileNotFoundError(f"草稿不存在：{draft_path}")
 
     doc = json.loads(draft_path.read_text(encoding="utf-8"))
+    if expected_draft is not None and _canonical_json_bytes(doc) != _canonical_json_bytes(expected_draft):
+        raise ValueError("复核期间草稿发生变化，拒绝晋级")
     review_meta: dict[str, Any] = {
         "reviewer_id": reviewer_id,
         "author_id": author_id,
@@ -480,4 +558,5 @@ def handoff_from_dict(data: dict[str, Any], *, allow_trusted_state: bool = False
         tokens_used_by_task=data.get("tokens_used_by_task"),
         parent_ids=list(data.get("parent_ids") or []),
         extra=dict(data.get("extra") or {}),
+        proof_body=data.get("proof_body", ""),
     )

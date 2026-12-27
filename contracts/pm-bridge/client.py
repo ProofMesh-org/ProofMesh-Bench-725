@@ -160,6 +160,11 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def is_statement_false_note(note: str) -> bool:
+    """Match v4's literal, case-sensitive review_failure_class rule."""
+    return note == "STATEMENT_FALSE" or note.startswith("STATEMENT_FALSE:")
+
+
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
@@ -440,7 +445,8 @@ class PMBridgeClient:
         except BridgeError:
             raise
         except urllib.error.HTTPError as exc:
-            err_body = exc.read(MAX_ERROR_BYTES).decode("utf-8", errors="replace")
+            with exc:
+                err_body = exc.read(MAX_ERROR_BYTES).decode("utf-8", errors="replace")
             err_code = None
             try:
                 parsed = json.loads(err_body)
@@ -627,6 +633,18 @@ class PMBridgeClient:
             raise BridgeError(f"outbox path escapes outbox_dir: {safe_key}")
         return candidate
 
+    def load_outbox(self, project_id: str, work_id: str, request_id: str) -> dict[str, Any] | None:
+        """Read a prior attempt without rotating its key or modifying the outbox."""
+        if self.outbox_dir is None:
+            return None
+        path = self._outbox_path(project_id, work_id, request_id)
+        if not path.is_file():
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            raise BridgeError("invalid outbox record", error_code="invalid_record")
+        return record
+
     def prepare_delivery(
         self,
         *,
@@ -681,16 +699,15 @@ class PMBridgeClient:
         }
 
         if self.outbox_dir is not None:
-            path = self._outbox_path(project_id, work_id, request_id)
-            if path.is_file():
-                existing = json.loads(path.read_text(encoding="utf-8"))
+            existing = self.load_outbox(project_id, work_id, request_id)
+            if existing is not None:
                 if existing.get("payload") != record["payload"]:
                     raise BridgeError(
                         f"local outbox conflict for request_id={request_id!r}; refuse to rotate key",
                         error_code="request_id_conflict",
                     )
                 return existing
-            _atomic_write_json(path, record)
+            _atomic_write_json(self._outbox_path(project_id, work_id, request_id), record)
         return record
 
     def submit_delivery(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -775,9 +792,9 @@ class PMBridgeClient:
                     "statement_false requires decision='needs_revision'",
                     error_code="invalid_project_request",
                 )
-            stripped = note.strip()
-            if stripped != "STATEMENT_FALSE" and not stripped.startswith("STATEMENT_FALSE:"):
-                final_note = f"STATEMENT_FALSE: {stripped}" if stripped else "STATEMENT_FALSE"
+            final_note = note.strip()
+            if not is_statement_false_note(final_note):
+                final_note = f"STATEMENT_FALSE: {final_note}" if final_note else "STATEMENT_FALSE"
         _validate_text("note", final_note, 4096)
         return self._request(
             "POST",

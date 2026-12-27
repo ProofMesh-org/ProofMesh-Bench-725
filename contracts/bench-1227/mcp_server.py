@@ -35,7 +35,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
-from handoff import handoff_from_dict, promote_draft_to_kb_v3  # noqa: E402
+from handoff import check_pm_draft, handoff_from_dict, promote_draft_to_kb_v3  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -406,21 +406,17 @@ class Research1227App:
                 # 强制剥离 Agent 自报可信等级，一律作为 draft 提交。
                 handoff = handoff_from_dict(args["handoff"], allow_trusted_state=False)
                 category = args.get("category")
-                content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=entry_id)
-
                 # 安全提交顺序：先提交 ProofMesh 成功拿到回执，再落盘 `_drafts/`。
                 # 若服务端失败，本地 `_drafts/` 与正式 `kb/v3/` 均零文件写入。
-                record = pm.prepare_delivery(
+                record = handoff.prepare_pm_delivery(
+                    pm,
+                    entry_id=entry_id,
+                    category=category,
                     project_id=str(args["project_id"]),
                     work_id=str(args["work_id"]),
                     work_version=int(args["work_version"]),
                     lease_epoch=int(args["lease_epoch"]),
                     request_id=str(args["request_id"]),
-                    kind=handoff.delivery_kind,
-                    config_sha256=cfg_sha,
-                    evidence_level=handoff.evidence_level,
-                    content_text=content_text,
-                    input_fingerprint=fp,
                 )
                 receipt = pm.submit_delivery(record)
 
@@ -455,7 +451,17 @@ class Research1227App:
                 note = str(args["note"])
                 reviewer_id = str(args["reviewer_id"])
                 author_id = str(args["author_id"])
-                statement_false = bool(args.get("statement_false", False))
+                statement_false = bool(args.get("statement_false", False)) or (
+                    decision == "needs_revision" and pm_bridge.is_statement_false_note(note)
+                )
+                entry_id = args.get("entry_id")
+                draft = None
+                if entry_id and self.kb_v3_root is not None and not pm.dry_run:
+                    # v4 复核不可改判，先核对待晋级草稿，不能只信调用方传来的 entry_id。
+                    delivery = pm.get_delivery(str(args["project_id"]), str(args["delivery_id"]))
+                    draft = check_pm_draft(
+                        self.kb_v3_root, str(entry_id), delivery, author_id, int(args["version"]),
+                    )
                 res = pm.review_delivery(
                     project_id=str(args["project_id"]),
                     delivery_id=str(args["delivery_id"]),
@@ -469,8 +475,14 @@ class Research1227App:
                 promoted_path: str | None = None
                 knowledge_receipt: dict[str, Any] | None = None
                 atlas_stats: dict[str, Any] | None = None
-                entry_id = args.get("entry_id")
-                if entry_id and self.kb_v3_root is not None:
+                if draft is not None and self.kb_v3_root is not None:
+                    if (
+                        res.get("delivery_id") != delivery["delivery_id"]
+                        or res.get("version") != delivery["version"]
+                        or res.get("reviewer_id") != reviewer_id
+                        or res.get("review_status") != decision
+                    ):
+                        raise ValueError("PM 复核回执不匹配，拒绝晋级")
                     promoted = promote_draft_to_kb_v3(
                         self.kb_v3_root,
                         str(entry_id),
@@ -481,6 +493,7 @@ class Research1227App:
                         statement_false=statement_false,
                         lean_receipt=args.get("lean_receipt"),
                         review_receipt=res,
+                        expected_draft=draft,
                     )
                     promoted_path = str(promoted)
                     # 仅已进入正式 kb/v3/（reviewed / verified / refuted）的条目才允许同步 /knowledge。
