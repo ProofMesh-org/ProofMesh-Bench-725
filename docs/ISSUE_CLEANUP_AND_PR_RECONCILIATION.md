@@ -36,56 +36,68 @@
 
 只读核对了九个 Issue 的标题、正文与状态。#95、#62、#59、#11 开放，#85 已于 2026-12-27 关闭（`completed`），当前跳过且不补评。#38、#36、#40、#102 开放。远端附注标签 [archive/v2.2-final](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/archive/v2.2-final) 解引用至 `246e88c1fef1a44bee3d5d0c13aa5990272b5582`。
 
-以下整块供维护者在已登录的 Bash 中审阅后一次运行。已按 gh 2.105.0 帮助核对参数。前三项编辑会**替换标题和正文**，先检查更新时间，发生漂移须重新核对。关闭原因用 `not planned` 表示范围退出。#85 命令只供经重新核对后发现已重开的情况。中断后先查实际结果，勿重复发评。
+以下整块供已登录的维护者在 Bash 4+ 与 jq 环境审阅后执行。先只读核对全部九项，保存三项待编辑 Issue 的原始标题与正文至当前目录下的私有快照目录。每次写入前紧邻重查目标的状态和更新时间。有变化即中止并重新人工核对，#85 只作关闭状态断言，重开也不自动处理。检查与写入之间没有原子锁，中断后核对已完成动作和快照，不要整块盲重跑。
 
 ```bash
 (
 set -euo pipefail
+umask 077
 repo=ProofMesh-org/ProofMesh-Bench-725
 archive='https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/archive/v2.2-final'
-gh issue list -R "$repo" --state all --limit 120 --json number,state,title --jq '.[] | select(.number == 95 or .number == 85 or .number == 62 or .number == 59 or .number == 11 or .number == 38 or .number == 36 or .number == 40 or .number == 102)'
-for pair in 38=2026-12-25T09:51:04Z 36=2026-12-25T10:50:15Z 40=2026-12-25T09:51:16Z; do
-  number=${pair%%=*}
-  actual=$(gh api "repos/$repo/issues/$number" --jq '.state + "=" + .updated_at')
-  [[ "$actual" == "open=${pair#*=}" ]] || { echo "Review changed issue #$number"; exit 1; }
-done
-issue_open() {
-  local state
-  state=$(gh api "repos/$repo/issues/$1" --jq .state) || exit 1
-  [[ "$state" == open ]]
+backup=$(mktemp -d ./p0-4-issues.XXXXXXXX)
+printf 'Issue snapshots in %s\n' "$backup"
+declare -A expected=(
+  [85]="CLOSED 2026-12-27T14:33:20Z"
+  [95]="OPEN 2026-12-26T12:18:06Z"
+  [62]="OPEN 2026-12-26T19:47:02Z"
+  [59]="OPEN 2026-12-25T09:50:39Z"
+  [11]="OPEN 2026-12-25T09:51:29Z"
+  [38]="OPEN 2026-12-25T09:51:04Z"
+  [36]="OPEN 2026-12-25T10:50:15Z"
+  [40]="OPEN 2026-12-25T09:51:16Z"
+  [102]="OPEN 2026-12-27T15:27:24Z"
+)
+check_issue() {
+  local id=$1 data observed
+  data=$(gh issue view "$id" -R "$repo" --json number,state,updatedAt,title,body)
+  observed=$(jq -er --argjson id "$id" 'select(.number == $id) | .state + " " + .updatedAt' <<<"$data")
+  [[ "$observed" == "${expected[$id]}" ]] || { echo "Review changed issue #$id" >&2; exit 1; }
+  if [[ "$id" =~ ^(38|36|40)$ && ! -e "$backup/$id.json" ]]; then
+    printf '%s\n' "$data" > "$backup/$id.json"
+  fi
 }
-if issue_open 95; then
-  gh issue close 95 -R "$repo" --reason 'not planned' --comment "固定源复核刷新依赖的 research/multi_premise 已随 #104 移除。此旧版黄金产物任务至此归档，V3.0 进展见 #102。历史版本 archive/v2.2-final 见 $archive"
-fi
-if issue_open 85; then
-  gh issue close 85 -R "$repo" --reason 'not planned' --comment "本单的累计写放大来自旧 pm-parity-daemon 全量检查点。该组件已由 #104 移除，留存原测量供追溯。历史版本 archive/v2.2-final 见 $archive"
-fi
-if issue_open 62; then
-  gh issue close 62 -R "$repo" --reason 'not planned' --comment "V2.2 首测 INT-4 总装所需旧链路已随 #104 归档。独立复跑和开测判定转入 #40 的 M4 方案。历史版本 archive/v2.2-final 见 $archive"
-fi
-if issue_open 59; then
-  gh issue close 59 -R "$repo" --reason 'not planned' --comment "V2.2 首测 INT-1 多前提接入与 E1 计分退出当前计划。#102 下保留假设审查与独立核验，旧任务不再续接。历史版本 archive/v2.2-final 见 $archive"
-fi
-if issue_open 11; then
-  gh issue close 11 -R "$repo" --reason 'not planned' --comment "旧 MathSwarm 独立模块规划由 #102 取代。反例适用性和异人复核纳入五阶段接力，停止旧模块排期。历史版本 archive/v2.2-final 见 $archive"
-fi
+for id in 85 95 62 59 11 38 36 40 102; do
+  check_issue "$id"
+done
 
+check_issue 95
+gh issue close 95 -R "$repo" --reason 'not planned' --comment "固定源复核刷新依赖的 research/multi_premise 已随 #104 移除。此旧版黄金产物任务至此归档，V3.0 进展见 #102。历史版本 archive/v2.2-final 见 $archive"
+check_issue 62
+gh issue close 62 -R "$repo" --reason 'not planned' --comment "V2.2 首测 INT-4 总装所需旧链路已随 #104 归档。独立复跑和开测判定转入 #40 的 M4 方案。历史版本 archive/v2.2-final 见 $archive"
+check_issue 59
+gh issue close 59 -R "$repo" --reason 'not planned' --comment "V2.2 首测 INT-1 多前提接入与 E1 计分退出当前计划。#102 下保留假设审查与独立核验，旧任务不再续接。历史版本 archive/v2.2-final 见 $archive"
+check_issue 11
+gh issue close 11 -R "$repo" --reason 'not planned' --comment "旧 MathSwarm 独立模块规划由 #102 取代。反例适用性和异人复核纳入五阶段接力，停止旧模块排期。历史版本 archive/v2.2-final 见 $archive"
+
+check_issue 38
 gh issue edit 38 -R "$repo" --title '[V3.0 · P0-3] 真实 ProofMesh Host 双台联调与四人断点接力' --body-file - <<'BODY38'
 关联 #102，替代旧派发链路。交付脱敏的真实 Staging 回执、交付版本图与故障复跑记录。
 
-- [ ] PG16，PROOFMESH_CAPABILITIES=core,projects，同项目绑定 research-1227 3.0.0 与 lean4-proof 0.1.0。
+- [ ] PG16，PROOFMESH_CAPABILITIES=core,projects，PROOFMESH_RUST_MCP_LEASE_TTL_SECS=3000，同项目绑定 research-1227 3.0.0 与 lean4-proof 0.1.0。
 - [ ] A 研究 30 分钟后交卷退出，B 新上下文只读工单与交付，C 非作者退修并用 STATEMENT_FALSE: 验证失活传播，D 接修正版跨台核验。
 - [ ] 测试超时幂等重放、单台暂停恢复、知识同步权限及 dispatch-guard。零人工搬运聊天、零草稿污染、版本可追溯率 100%。模拟回执单列。
 BODY38
 
+check_issue 36
 gh issue edit 36 -R "$repo" --title '[V3.0 · P0-2 / M4] 冻结可判定子目标与独立检索标注' --body-file - <<'BODY36'
 关联 #102、#40。分开封存题面、判据与独立标注。
 
-- [ ] 冻结七道可判定题和一道独立开放挑战的声明、平均或逐偶数范围、输入域、Lean 4.36.0 或 Python 判据及版本哈希。
+- [ ] 先做隔离的 30 分钟单棒试跑，有限回归题不计分。冻结七道参数化证明题和一道独立开放挑战的声明、平均或逐偶数范围、输入域、Lean 4.36.0 或 Python 判据及版本哈希。
 - [ ] 另备 25–40 条真实查询，覆盖条件过滤、反例、失活和至少五条预期空命中。答案与评测标注隔离于参试检索库。
 - [ ] 交 pm-atlas eval-retrieval 原始报告。Top-5 ≥ 90%，条件误标 0，空命中与失活传播全对，实际刷新 ≤ 60 秒。另核 CLI 通过状态。
 BODY36
 
+check_issue 40
 gh issue edit 40 -R "$repo" --title '[V3.0 · M4] 多 Agent 断点接力 A/B/C 对照与双盲验收' --body-file - <<'BODY40'
 关联 #102。真实种子库、#36、#38 和内部演练通过后启动。
 
@@ -94,10 +106,10 @@ gh issue edit 40 -R "$repo" --title '[V3.0 · M4] 多 Agent 断点接力 A/B/C �
 - [ ] 预登记接手耗时、错误重踩、Top-5、实际复用、污染、版本追溯、联合解题七项，另报前沿深度与单位成本。两名互盲评审校准，第三人裁决。按预冻结门槛决定是否扩大。
 BODY40
 
-if issue_open 102; then
-  matches=$(gh api --paginate "repos/$repo/issues/102/comments" --jq '.[] | select(.body | contains("<!-- relay-m4-v1 -->")) | .id')
-  if [[ -z "$matches" ]]; then
-    gh issue comment 102 -R "$repo" --body-file - <<'BODY102'
+matches=$(gh api --paginate "repos/$repo/issues/102/comments" --jq '.[] | select(.body | contains("<!-- relay-m4-v1 -->")) | .id')
+if [[ -z "$matches" ]]; then
+  check_issue 102
+  gh issue comment 102 -R "$repo" --body-file - <<'BODY102'
 <!-- relay-m4-v1 -->
 补充 V3.0 科研层规程。主线并行探索新结构，每条须有可计算对象、反模型边界和可独立检查的局部命题。每轮再做一次跨路线综合，用已接受版本拼接条件。
 
@@ -105,7 +117,6 @@ Stage 0 维护障碍图与黑名单，开 3–5 路 → Stage 1 自由探索并�
 
 M4 同时记录 Frontier Depth。理解问题 → 找路线 → 识别并克服第一障碍 → 识别并克服第二障碍 → 新引理或工具 → 内核核验 → 跨棒真实复用 → 子目标闭合。归因要求真实依赖、难以低成本替代、完成对照组未解题。执行见 #38、#36、#40。
 BODY102
-  fi
 fi
 )
 ```

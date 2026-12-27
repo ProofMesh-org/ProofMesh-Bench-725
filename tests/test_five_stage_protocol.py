@@ -1,12 +1,16 @@
 """Offline checks against the installed research-1227 contract and role cards."""
 
 import json
+import math
 import re
 import sys
 import tempfile
+import threading
 import unicodedata
 import unittest
 from dataclasses import fields
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,8 +25,14 @@ from handoff import (
     handoff_from_dict,
     promote_draft_to_kb_v3,
 )
-from mcp_server import TOOL_SPECS
+from mcp_server import Research1227App, TOOL_SPECS
+from client import PMBridgeClient
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS
+
+if __package__:
+    from .test_bench_1227_v3 import _MockPMV4State, _make_v4_handler
+else:  # unittest discover -s tests
+    from test_bench_1227_v3 import _MockPMV4State, _make_v4_handler
 
 PROMPTS = ROOT / "prompts/bench-1227"
 MATRIX = ROOT / "docs/M4_SUBGOAL_MATRIX.md"
@@ -50,6 +60,10 @@ def calls(path):
         for line in block.splitlines():
             if line.strip():
                 yield json.loads(line)
+
+
+def arguments(stage, name):
+    return next(c["arguments"] for c in calls(CARDS[stage]) if c["name"] == name)
 
 
 class FiveStageProtocolTests(unittest.TestCase):
@@ -169,6 +183,138 @@ class FiveStageProtocolTests(unittest.TestCase):
                 self.assertEqual(out.parent.name, directory)
                 self.assertEqual(json.loads(read(out))["trust_state"], state)
 
+    def test_lease_and_submission_examples(self):
+        for path in (MATRIX, PROTOCOL, CARDS[1]):
+            with self.subTest(file=path.name):
+                body = read(path)
+                for term in ("PROOFMESH_RUST_MCP_LEASE_TTL_SECS=3000", "expires_at",
+                             "≥ 2940 秒", "30 分钟", "15 分钟", "t0+2700s", "stale_work_or_lease"):
+                    self.assertIn(term, body)
+        for stage in (1, 3, 4):
+            submit = arguments(stage, "pm1227_pm_submit_handoff")
+            handoff = submit["handoff"]
+            self.assertTrue(HANDOFF <= handoff.keys())
+            self.assertFalse(handoff.keys() - {f.name for f in fields(ResearchHandoff)})
+            datetime.strptime(handoff["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+            handoff_from_dict(handoff).to_pm_delivery_content(entry_id=submit["entry_id"])
+
+    def test_first_send_during_grace_and_delayed_retry(self):
+        # Real bridge, HTTP, persistent outbox and draft. Only the Host and clock are local fixtures.
+        state = _MockPMV4State()
+        start = datetime(2026, 12, 27, 8, tzinfo=timezone.utc)
+        expiry = start + timedelta(seconds=3000)
+        now = start
+
+        class LeaseHandler(_make_v4_handler(state)):
+            def _send(self, code, payload):
+                if self.path.endswith("/claim") and code == 200:
+                    payload["expires_at"] = expiry.isoformat()
+                super()._send(code, payload)
+
+            def do_POST(self):
+                if self.path.endswith("/deliveries") and not state.req_index and now >= expiry:
+                    self._send(409, {"error": "stale_work_or_lease"})
+                    return
+                super().do_POST()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LeaseHandler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pm = PMBridgeClient(f"http://127.0.0.1:{server.server_port}", token="tok-alice",
+                                outbox_dir=root / "outbox")
+            app = Research1227App(pm_client=pm, kb_v3_root=root / "kb", telemetry_path=root / "log")
+            pm.create_project(project_id="relay", title="relay")
+            pm.bind_bench(project_id="relay", bench_id="research-1227", expected_revision=0,
+                          enabled=True, manifest=json.loads(read(BENCH / "bench.json")))
+            pm.create_work(**arguments(0, "pm1227_pm_create_work"))
+            claim = pm.claim_work(**arguments(1, "pm1227_pm_claim"))
+            deadline = datetime.fromisoformat(claim["expires_at"])
+            self.assertGreaterEqual((deadline - now).total_seconds(), 2940)
+            submit = arguments(1, "pm1227_pm_submit_handoff")
+            self.assertEqual(submit["lease_epoch"], claim["lease_epoch"])
+            frozen = json.dumps(submit).encode()
+            receipts = []
+            with patch("handoff.datetime") as clock:
+                for second in (2699, 2711):  # Late replay only reconciles an existing receipt.
+                    now = start + timedelta(seconds=second)
+                    clock.now.return_value = now
+                    result = app.call_tool("pm1227_pm_submit_handoff", json.loads(frozen))
+                    self.assertFalse(result["isError"], result)
+                    out = json.loads(result["content"][0]["text"])
+                    receipts.append(out["receipt"])
+                    draft = json.loads(read(Path(out["draft_path"])))
+                    self.assertEqual(draft.pop("pm_delivery_receipt"), out["receipt"])
+                    record, = (root / "outbox").glob("*.json")
+                    content = json.loads(read(record))["payload"]["content"]
+                    self.assertEqual(draft, json.loads(content))
+                    remote = pm.get_delivery("relay", out["receipt"]["delivery_id"])
+                    self.assertEqual(content, remote["content"])
+                    self.assertEqual(draft["created_at"], submit["handoff"]["created_at"])
+                self.assertEqual(receipts[0], receipts[1])
+                self.assertEqual(len(state.deliveries), 1)
+                changed = json.loads(frozen)
+                changed["handoff"]["created_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+                conflict = app.call_tool("pm1227_pm_submit_handoff", changed)
+                self.assertTrue(conflict["isError"])
+                self.assertEqual(json.loads(conflict["content"][0]["text"])["error"],
+                                 "request_id_conflict")
+
+    def test_atlas_propagates_refutation_through_proof_and_synthesis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def accept(entry, data):
+                handoff_from_dict(data).save_draft(root, entry)
+                promote_draft_to_kb_v3(root, entry, decision="accepted",
+                                       author_id=data["author_id"], reviewer_id="reviewer")
+
+            # Delivery IDs and KB IDs intentionally differ. Only the cards supply the edges.
+            base = dict(arguments(1, "pm1227_pm_submit_handoff")["handoff"],
+                        delivery_kind="formal_certificate")
+            ids = {("up-a", 1): "entry-a", ("proof-b", 2): "lemma-b"}
+            for entry in ids.values():
+                accept(entry, base)
+            for stage in (3, 4):
+                work = arguments(stage, "pm1227_pm_create_work")
+                submit = arguments(stage, "pm1227_pm_submit_handoff")
+                self.assertEqual(submit["work_id"], work["work_id"])
+                sources = [work["source"]] if "source" in work else work["sources"]
+                data = submit["handoff"]
+                mapped = {ids[s["delivery_id"], s["version"]] for s in sources}
+                self.assertEqual(set(data["depends_on"]) | set(data["derived_from"]), mapped)
+                for src in sources:
+                    key = src["delivery_id"], src["version"]
+                    self.assertIn(f"{key[0]}@{key[1]} → {ids[key]}", data["evidence"])
+                accept(submit["entry_id"], data)
+                if stage == 3:
+                    ids[("proof-a", 1)] = submit["entry_id"]
+
+            with ResidentAtlasClient(kb_roots=[root], include_ledger=False) as atlas:
+                self.assertTrue(atlas.refresh()["ok"])
+                before = atlas.impact("entry-a")
+                self.assertEqual({d["doc_id"] for d in before["impacted"]},
+                                 {"lemma-a", "synthesis-ab"})
+                self.assertFalse(any(d["needs_recheck"] for d in before["impacted"]))
+                accept("refutation", dict(base, delivery_kind="barrier_report",
+                                          conditionality="counterexample", refutes=["entry-a"]))
+                self.assertTrue(atlas.refresh()["ok"])
+                result = atlas.impact("entry-a")
+                self.assertTrue(result["needs_recheck"])
+                self.assertEqual({d["doc_id"]: d["relation"] for d in result["impacted"]},
+                                 {"lemma-a": "depends_on", "synthesis-ab": "derived_from"})
+                for doc in result["impacted"]:
+                    self.assertTrue(doc["needs_recheck"])
+                    self.assertIn("refutation", doc["invalidated_by"])
+                    hits = atlas.query(doc["doc_id"])["hits"]
+                    hit = next(h for h in hits if h["doc_id"] == doc["doc_id"])
+                    self.assertTrue(hit["needs_recheck"])
+                self.assertFalse(atlas.impact("lemma-b")["needs_recheck"])
+
     def test_matrix_has_frozen_oracles_and_scoring(self):
         body = read(MATRIX)
         tasks = re.findall(r"^### M4-(\d+) .*?\n(.*?)(?=^###? |\Z)", body, re.M | re.S)
@@ -177,10 +323,92 @@ class FiveStageProtocolTests(unittest.TestCase):
             with self.subTest(task=task_id):
                 self.assertIn("**域与任务**", task)
                 self.assertIn("**接力**", task)
-                self.assertRegex(task, r"\*\*验收\*\* (Lean|Python)")
+                self.assertIn("**验收** Lean", task)
         self.assertEqual(body.count("## Layer 2 "), 1)
         self.assertEqual(re.findall(r"^\| (\d+) \|", body, re.M), list(map(str, range(1, 11))))
-        self.assertEqual(re.findall(r"^\| H(\d+) ", body, re.M), list("1234567"))
+        self.assertEqual(re.findall(r"^### 校准 M4-(\d+)", body, re.M), ["01", "02", "03", "04", "06"])
+        self.assertIn("公开冻结前试跑", body)
+        self.assertIn("隔离的 30 分钟单棒基线", body)
+        self.assertIn("对每条声称必需的依赖逐一做删除、廉价替代与独立重做", body)
+        self.assert_scoring_policy(body)
+
+    def test_calibration_cancellation_and_overlap_witnesses(self):
+        calibration = read(MATRIX).partition("## 校准与回归")[2].partition("## 计分题")[0]
+        self.assertIn("$w_2=-2$", calibration)
+        weights = {1: 1, 2: -2}
+        bucket = [weights[d] * weights[e] for d in weights for e in weights if math.lcm(d, e) == 2]
+        self.assertEqual(bucket, [-2, -2, 4])
+        self.assertEqual(sum(bucket), 0)
+        self.assertIn(r"$a^2\le 4n$", calibration)
+
+        def overlap(n, scale):
+            window = {a for a in range(2, math.isqrt(scale * n) + 1) if a**3 >= n}
+            return {(a, n - a) for a in window if n - a in window}
+
+        self.assertEqual([n for n in range(4, 4097, 2) if overlap(n, 1)], [4])
+        self.assertEqual(overlap(10, 4), {(4, 6), (5, 5), (6, 4)})
+
+    def assert_scoring_policy(self, body):
+        rows = re.findall(r"^\| (H\d+ [^|]+?) \| ([^|]+?) \|", body, re.M)
+        self.assertEqual(rows, [
+            ("H1 接手时间", "≤ 5 分钟"),
+            ("H2 已知错误重踩率", "相对 B 降低 ≥ 50%"),
+            ("H3 资料 Top-5", "≥ 90%"),
+            ("H4 实际复用率", "≥ 50%"),
+            ("H5 未复核污染", "0 次"),
+            ("H6 版本可追溯率", "100%"),
+            ("H7 联合解题", "≥ 1 例"),
+        ])
+        attribution = body.partition("### 三路重放与工具归因三要素")[2].partition("\n## ")[0]
+        self.assertIn("归因为 725 增益须同时满足", attribution)
+        self.assertIn("**①** 下游数学推导实际依赖可定位的新增成果", attribution)
+        self.assertIn("**②** 三路通过且不能低成本替代", attribution)
+        self.assertIn("**③** 帮助 C 解决同预算 A、B 都未完成的同一冻结题", attribution)
+        review = body.partition("## 双盲双审与 Go / No-Go")[2]
+        blind, _, decision = review.partition("**Go**")
+        self.assertIn("两位独立非作者数学评审互盲", blind)
+        self.assertIn("第三名独立评审盲裁", blind)
+        go, _, stop = decision.partition("**No-Go**")
+        for clause in ("要求 H1–H7 全过", "至少一个联合案例过三要素",
+                       "H1、H2、H4 逐题 C 对 B 分别在更低、更低、更高方向显著占优",
+                       "Holm 法控制总水平 0.05", "C 不高于 B 的 1.20 倍",
+                       "B 无解或成本缺测则暂不扩大", "通过后才评估 D 与扩大集群"):
+            self.assertIn(clause, go)
+        self.assertIn("其余情况停扩", stop)
+        self.assertIn("不追加决策引擎", stop)
+
+    def test_weakened_scoring_policy_is_rejected(self):
+        body = read(MATRIX)
+        self.assert_scoring_policy(body)
+        for original, weaker in [
+            ("≤ 5 分钟", "≤ 15 分钟"), ("相对 B 降低 ≥ 50%", "相对 B 降低 ≥ 5%"),
+            ("≥ 90%", "≥ 80%"), ("实际复用率 | ≥ 50%", "实际复用率 | ≥ 20%"),
+            ("污染 | 0 次", "污染 | 1 次"), ("追溯率 | 100%", "追溯率 | 90%"),
+            ("≥ 1 例", "≥ 0 例"), ("须同时满足", "满足其一"),
+            ("实际依赖", "提及"), ("不能低成本替代", "能低成本替代"),
+            ("A、B 都未完成", "A 未完成"), ("H1–H7 全过", "仅 H1 通过"),
+            ("过三要素", "免归因"), ("显著占优", "持平"), ("1.20 倍", "2 倍"),
+            ("其余情况停扩", "其余情况扩大"), ("第三名独立评审盲裁", "作者裁定"),
+            (body[body.index("## 双盲双审与 Go / No-Go"):], ""),
+        ]:
+            with self.subTest(mutation=original[:30]):
+                mutated = body.replace(original, weaker)
+                self.assertNotEqual(mutated, body)
+                with self.assertRaises(AssertionError):
+                    self.assert_scoring_policy(mutated)
+
+    def test_issue_plan_guards_every_write(self):
+        script = read(PLAN).split("```bash\n", 1)[1].split("```", 1)[0]
+        self.assertIn('[85]="CLOSED ', script)
+        self.assertIn('--json number,state,updatedAt,title,body', script)
+        self.assertIn('> "$backup/$id.json"', script)
+        writes = re.findall(r"(?m)^ *(?:gh issue) (close|edit|comment) (\d+) ", script)
+        self.assertEqual(writes, [
+            ("close", "95"), ("close", "62"), ("close", "59"), ("close", "11"),
+            ("edit", "38"), ("edit", "36"), ("edit", "40"), ("comment", "102"),
+        ])
+        for op, number in writes:
+            self.assertRegex(script, rf"check_issue {number}\n *gh issue {op} {number} ")
 
 
 if __name__ == "__main__":
