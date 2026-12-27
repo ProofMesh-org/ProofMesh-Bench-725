@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -173,6 +175,129 @@ class LiveRetrieval(unittest.TestCase):
         proc = self.evaluate(SUITE.relative_to(ROOT))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         check_report(json.loads(proc.stdout))
+
+    def test_short_queries_and_paraphrases(self):
+        positive = {
+            "Selberg 筛法": "ref-selberg-linear-sieve",
+            "Selberg seive": "ref-selberg-linear-sieve",
+            "Selberg siev": "ref-selberg-linear-sieve",
+            "Chen swtiching": "bar-chen-switching",
+            "Parseval 公式": "lemma-parseval-four",
+            "小弧上的Parseval": "bar-minor-arc-l2",
+            "筛权法": "lemma-mobius-sieve-bounds",
+            "Which reference bounds the Goldbach exceptional set by saving a power of X?":
+                "ref-goldbach-exceptions",
+            "If a symmetry preserves the weight but changes the factor count by one, "
+            "why must the two weighted moments agree?": "lemma-liouville-paired-moments",
+        }
+        with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[KB]) as atlas:
+            for query, target in positive.items():
+                with self.subTest(query=query):
+                    hits = atlas.query(query, limit=5)["hits"]
+                    self.assertIn(target, [h["doc_id"] for h in hits])
+            for query in ("Hodge conjecture", "BSD rank parity for elliptic curves", "Navier–Stokes",
+                          "quantum parity check", "How do I check quantum parity?",
+                          "What is the parity of elliptic curves?", "What is the parity of knots?", "∯"):
+                with self.subTest(query=query):
+                    result = atlas.query(query)
+                    self.assertEqual(result["retrieval_status"], "zero_direct_hits")
+                    self.assertEqual(result["hits"], [])
+
+    def test_math_formatting_preserves_rankings(self):
+        with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[KB]) as atlas:
+            def top(query):
+                return [h["doc_id"] for h in atlas.query(query, limit=5)["hits"]]
+
+            for canonical, variants in (
+                ("M_2", ("M_2<2", "M₂ < 2", "$M_{2}<2$", "M _ 2")),
+                ("f(2)=0", ("f(2) = 0", "$f(2)= 0$")),
+                ("L²", ("$L^2$", "L^{2}", "(L^2)")),
+                ("Λ(1±λ)", ("Λ(1 ± λ)",)),
+                ("1+2", ("1 + 2",)),
+            ):
+                expected = top(canonical)
+                self.assertTrue(expected)
+                for variant in variants:
+                    with self.subTest(query=variant):
+                        self.assertEqual(top(variant), expected)
+
+    def test_refresh_rechecks_same_size_same_timestamp_edits(self):
+        source = KB / "lemmas" / "lemma-parseval-four.json"
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / source.name
+            pinned_ns = 1_700_000_000_100_000_000
+
+            def write(data, stamp):
+                self.assertEqual(len(data), len(original))
+                path.write_bytes(data)
+                os.utime(path, ns=(stamp, stamp))
+                return hashlib.sha256(data).hexdigest()
+
+            old_hash = write(original, pinned_ns)
+            with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[tmp], include_ledger=False) as atlas:
+                generation = atlas.stats()["stats"]["generation"]
+                strict = atlas.query("Parseval", unconditional_only=True)
+                self.assertEqual(strict["hits"][0]["sha256"], old_hash)
+                for state, stamp in (("reviewed", pinned_ns), ("refuted", pinned_ns + 800_000_000)):
+                    with self.subTest(state=state):
+                        replacement = f'"trust_state": "{state}"'.encode()
+                        field = b'"trust_state": "verified"'
+                        digest = write(original.replace(field, replacement.ljust(len(field))), stamp)
+                        self.assertNotEqual(digest, old_hash)
+                        generation += 1
+                        self.assertEqual(atlas.refresh()["stats"]["generation"], generation)
+                        self.assertEqual(atlas.query("Parseval", unconditional_only=True)["hits"], [])
+                        hit, = atlas.query("Parseval")["hits"]
+                        self.assertEqual((hit["trust_state"], hit["sha256"]), (state, digest))
+                        self.assertEqual(hit["needs_recheck"], state == "refuted")
+                        self.assertEqual(atlas.refresh()["stats"]["generation"], generation)
+
+    def test_same_stat_refutation_moves_between_verified_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("lemma-a", "lemma-b"):
+                (root / f"{name}.json").write_text(json.dumps({
+                    "id": name, "kind": "lemma", "title": "Parseval",
+                    "conditionality": "unconditional", "trust_state": "verified",
+                }), encoding="utf-8")
+            path = root / "objection.json"
+
+            def retarget(name):
+                path.write_text(json.dumps({
+                    "id": "objection", "kind": "barrier", "trust_state": "reviewed", "refutes": [name],
+                }), encoding="utf-8")
+                os.utime(path, (1700000000, 1700000000))
+                return path.stat().st_size
+
+            size = retarget("lemma-a")
+            with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[root], include_ledger=False) as atlas:
+                def valid_ids():
+                    return [h["doc_id"] for h in atlas.query("Parseval", unconditional_only=True)["hits"]]
+
+                self.assertEqual(valid_ids(), ["lemma-b"])
+                self.assertEqual(retarget("lemma-b"), size)
+                self.assertTrue(atlas.refresh()["ok"])
+                self.assertEqual(valid_ids(), ["lemma-a"])
+                self.assertEqual(atlas.impact("lemma-a")["invalidated_by"], [])
+                self.assertEqual(atlas.impact("lemma-b")["invalidated_by"], ["objection"])
+
+    def test_standalone_eval_rejects_unscored_input(self):
+        row = {"id": "silent", "query": "Goldbach"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.json"
+            for cases, reason in (
+                ([], "at least one query"),
+                ([row], "unscored"),
+                ([self.cases[0], dict(row, expected_ids=[])], "unscored"),
+                ([dict(row, expected_ids=[" "])], "blank"),
+                ([dict(self.cases[0], expect_zero_hits=True)], "conflicting"),
+            ):
+                with self.subTest(cases=cases):
+                    path.write_text(json.dumps({"queries": cases}), encoding="utf-8")
+                    proc = self.evaluate(path)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(reason, proc.stderr)
 
     def test_math_tokens_and_top5_boundary(self):
         # Isolate nine short lookups and a deliberate miss from the scored research suite.
