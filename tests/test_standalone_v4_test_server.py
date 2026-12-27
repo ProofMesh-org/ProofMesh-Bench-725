@@ -560,8 +560,130 @@ class StandaloneV4ServerTests(unittest.TestCase):
                 self.assertTrue(Path(exp_c["discovery_telemetry_path"]).is_file())
                 tel = json.loads(Path(exp_c["discovery_telemetry_path"]).read_text(encoding="utf-8"))
                 self.assertEqual(tel["schema"], "pm725.discovery-telemetry/v1")
+                self.assertEqual(tel["telemetry_status"], "active_calls")
                 self.assertGreaterEqual(tel["total_calls"], 1)
                 self.assertGreaterEqual(tel["by_tool"]["pm725_discover_bridges"]["ok"], 1)
+                self.assertIn("by_error_category", tel)
+                self.assertIn("obstacles", tel)
+            finally:
+                app.close()
+
+    def test_obstacle_attribution_chain_and_zero_call_telemetry(self) -> None:
+        """覆盖：
+        1) Arm C 零调用允许导出 `telemetry_status == 'empty_zero_calls'`；
+        2) 图谱四态（query_failed / zero_direct_hits / kb_empty）与错误 5 分类；
+        3) 完整 obstacle_id 归因链：遇阻 -> 调用 -> 验证失败 -> 修复 -> 回用。
+        """
+        from benchmarks.blind.blindlib.publish import pack_digest
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "srv"
+            export_dir = Path(td) / "exp"
+            pack_path = Path(td) / "pack.json"
+            pack = _sample_public_pack()
+            pack["pack_sha256"] = pack_digest(pack)
+            pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+            info = srv_mod.init_server_state(
+                data_dir=data_dir,
+                project_id="proj-obs",
+                arms=("arm_a", "arm_b", "arm_c"),
+                seed_pack_path=pack_path,
+                allow_in_git=True,
+                blind_window=True,
+            )
+            app = srv_mod.StandaloneV4App(data_dir / "state.sqlite3")
+            try:
+                actor_c = app.authenticate_raw_token(Path(info["single_token_files"]["prover-arm-c"]).read_text(encoding="utf-8").strip())
+                actor_a = app.authenticate_raw_token(Path(info["single_token_files"]["prover-arm-a"]).read_text(encoding="utf-8").strip())
+                assert actor_c and actor_a
+                # 1) 零调用直接导出
+                exp0 = srv_mod.export_arm_responses(
+                    db_path=data_dir / "state.sqlite3",
+                    project_id="proj-obs",
+                    arm_id="arm_c",
+                    run_id="r-zero",
+                    system_id="arm-c",
+                    out_path=export_dir / "zero" / "responses.json",
+                    allow_in_git=True,
+                )
+                tel0 = json.loads(Path(exp0["discovery_telemetry_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(tel0["total_calls"], 0)
+                self.assertEqual(tel0["telemetry_status"], "empty_zero_calls")
+
+                # 2) 错误分类单元测试
+                self.assertEqual(srv_mod._classify_verify_error({"kernel_verified": True, "verdict": "supported"}), "none")
+                self.assertEqual(srv_mod._classify_verify_error({"kernel_verified": False, "reason": "timeout"}), "timeout")
+                self.assertEqual(srv_mod._classify_verify_error({"kernel_verified": False, "reason": "lean_unavailable"}), "env_error")
+                self.assertEqual(srv_mod._classify_verify_error({"kernel_verified": False, "reason": "unexpected token"}), "syntax_error")
+                self.assertEqual(srv_mod._classify_verify_error({"kernel_verified": False, "reason": "goal_unproved"}), "math_gap")
+
+                # 3) 图谱 query_failed（未配置 kb_root / atlas）不伪装成命中
+                qa = srv_mod._mcp_call_tool(
+                    app, actor_c, project_id="proj-obs", name="pm725_atlas_query",
+                    arguments={"query": "selmer", "item_id": "item-01", "obstacle_id": "obs-1"},
+                    tool_cfg={"kb_root": None, "pm_atlas_bin": None, "pm_parity_bin": None, "pm_math_core_bin": None, "lean_bin": None},
+                )
+                self.assertTrue(qa["isError"])
+                qa_body = json.loads(qa["content"][0]["text"])
+                self.assertEqual(qa_body["retrieval_status"], "query_failed")
+                self.assertEqual(qa_body["hits"], [])
+                self.assertEqual(qa_body["fallback_recommendations"], [])
+
+                # 4) 协议层禁止 arm_a 调用 pm725_record_obstacle_outcome
+                forb = srv_mod._mcp_call_tool(
+                    app, actor_a, project_id="proj-obs", name="pm725_record_obstacle_outcome",
+                    arguments={"obstacle_id": "obs-1", "item_id": "item-01", "failure_category": "math_gap", "reused_in_proof": False},
+                )
+                self.assertTrue(forb["isError"])
+                self.assertEqual(json.loads(forb["content"][0]["text"])["error"], "arm_tool_forbidden")
+
+                # 5) Arm C 完整记录：发现 -> 回写障碍闭环
+                dr = srv_mod._mcp_call_tool(
+                    app, actor_c, project_id="proj-obs", name="pm725_discover_bridges",
+                    arguments={
+                        "goal": "a = c",
+                        "available_facts": ["a = b", "b = c", "z = 99"],
+                        "item_id": "item-01",
+                        "obstacle_id": "obs-1",
+                        "use_semantic_index": False,
+                    },
+                )
+                self.assertFalse(dr["isError"], dr)
+                cid = json.loads(dr["content"][0]["text"])["candidates"][0]["candidate_id"]
+                ro = srv_mod._mcp_call_tool(
+                    app, actor_c, project_id="proj-obs", name="pm725_record_obstacle_outcome",
+                    arguments={
+                        "obstacle_id": "obs-1",
+                        "item_id": "item-01",
+                        "goal_version": "v1",
+                        "failure_category": "none",
+                        "gap_summary": "missing transitivity link",
+                        "candidate_id": cid,
+                        "verification_status": "kernel_verified",
+                        "reused_in_proof": True,
+                        "proof_ref": "gb04_bsd_objects.lean:L42",
+                        "remaining_gap": "",
+                    },
+                )
+                self.assertFalse(ro["isError"], ro)
+
+                exp1 = srv_mod.export_arm_responses(
+                    db_path=data_dir / "state.sqlite3",
+                    project_id="proj-obs",
+                    arm_id="arm_c",
+                    run_id="r-obs",
+                    system_id="arm-c",
+                    out_path=export_dir / "obs" / "responses.json",
+                    allow_in_git=True,
+                )
+                tel1 = json.loads(Path(exp1["discovery_telemetry_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(tel1["telemetry_status"], "active_calls")
+                self.assertIn("obs-1", tel1["obstacles"])
+                ob = tel1["obstacles"]["obs-1"]
+                self.assertGreaterEqual(len(ob["tool_calls"]), 2)
+                self.assertIn(cid, ob["candidates"])
+                self.assertTrue(ob["outcome"]["reused_in_proof"])
+                self.assertEqual(ob["outcome"]["proof_ref"], "gb04_bsd_objects.lean:L42")
             finally:
                 app.close()
 
