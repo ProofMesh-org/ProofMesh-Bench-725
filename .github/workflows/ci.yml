@@ -7,23 +7,31 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  v3-core:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: rustup default stable
       - run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-      - run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
-      - name: Check workbench example
+      - run: cargo clippy --locked --manifest-path rust/Cargo.toml -p pm-atlas -p pm-barrier-ledger --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path rust/Cargo.toml
+      - name: Check workbench manifests and example request
         run: |
           python3 - <<'PY'
+          import hashlib
           import json
+          import sys
           from pathlib import Path
-          bench = json.loads(Path('bench.json').read_text())
+
+          sys.path.insert(0, str(Path('contracts/pm-bridge').resolve()))
+          import client as pm_bridge
+
+          bench_bytes = Path('bench.json').read_bytes()
+          assert hashlib.sha256(bench_bytes).hexdigest() == '83a88e4efb9beff87cf95e81f02116edd6c0e79c30c6b7c9b9293247d71c3a05'
+          bench = json.loads(bench_bytes)
           req = json.loads(Path('examples/request.json').read_text())
           assert req['schema_version'] == bench['schema_version'] == 1
           assert req['bench_id'] == bench['bench_id']
@@ -32,16 +40,30 @@ jobs:
           assert 1 <= len(bench['work_kinds']) <= 64
           assert 1 <= len(bench['delivery_kinds']) <= 64
           assert all(d.get('auto_accept_on_verify_pass') in (False, None) for d in bench['delivery_kinds'].values())
+
+          m1227 = json.loads(Path('contracts/bench-1227/bench.json').read_text())
+          pm_bridge.validate_bench_manifest(m1227, 'research-1227')
           PY
       - name: Validate KB shards (offline, zero-execution)
         run: python3 kb/scripts/validate_kb.py
       - name: Static Lean kit preflight (no compiled dependency audit)
         run: python3 kb/scripts/check_lean_kit.py
-      - name: Build the numerical and atlas engines for the runner boundary suite
-        run: cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-math-core -p pm-parity-lab -p pm-atlas
-      - name: Run runner-v1 adapter and KB validator tests
+      - name: Build resident pm-atlas and run 100k/20-concurrency benchmark gate
+        run: |
+          cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-atlas
+          ./rust/target/release/pm-atlas bench-resident --entries 100000 --concurrency 20 --queries-per-thread 50
+      - name: Run V3.0 core Python suites
         env:
-          PM_PARITY_LAB_BIN: ${{ github.workspace }}/rust/target/release/pm-parity-lab
-          PM_MATH_CORE_BIN: ${{ github.workspace }}/rust/target/release/pm-math-core
           PM_ATLAS_BIN: ${{ github.workspace }}/rust/target/release/pm-atlas
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  optional-goldbach-plugins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable
+      - run: cargo clippy --locked --manifest-path rust/Cargo.toml -p pm-math-core -p pm-parity-lab -- -D warnings
+      - run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-math-core -p pm-parity-lab

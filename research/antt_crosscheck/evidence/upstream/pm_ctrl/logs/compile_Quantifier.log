@@ -1,2 +1,0 @@
-'Parity725.AnTTControls.Quantifier.universal' depends on axioms: [propext, Quot.sound]
-'Parity725.AnTTControls.Quantifier.existential' depends on axioms: [propext, Quot.sound]
