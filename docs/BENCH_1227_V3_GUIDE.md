@@ -76,9 +76,21 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 9. `pm1227_pm_review` — 非作者独立复核；传入 `entry_id` 时按复核/Lean 标准公理回执晋级为 `reviewed` / `verified` / `refuted` 入正式 `kb/v3/`
 10. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 180s）或三路重放依赖归因
 
-Lean 命令依次取显式参数、`LEAN_COMMAND`（完整命令，如 `lake env lean --stdin`）、`PM_LEAN_BIN`（可执行文件路径，可含空格）和 `PATH` 中的 `lean`。后两项自动附加 `--stdin`。未找到时返回 `unverified` 和 `lean_missing`，不启动子进程。
+### 5. Lean 核验与三路重放
 
-三路重放只在删除单个声明、缺名诊断位于目标声明内、且 Lean 确认目标类型或证明项直接引用该常量时归因。未提供替代时，`verified_irreplaceable` 仅确认这次直接依赖，不能排除其他证明。提供的替代通过核验才返回 `replaceable_wrapper`。替代失败、删除诊断截断或出现无关错误均返回 `unverified`。
+按顺序选择显式参数、`LEAN_COMMAND`（完整命令，如 `lake env lean --stdin`）、`PM_LEAN_BIN`（单个可执行文件路径）和 `PATH` 中的 `lean`。后两项自动附加 `--stdin`。路径含空格时可在变量值中用双引号包住路径。找不到 Lean 时返回 `unverified / lean_missing`。引号不配对或可执行文件名为空时返回 `unverified / lean_config_error`，不回退或启动子进程。
+
+核验器将源码作为字符串交给固定的 Lean 4.36.0 驱动。驱动按源码的导入头创建独立环境，检查是否读到文件末尾，再从内核环境查找本次声明的精确名称并用 `Lean.collectAxioms` 收集公理。只有带本次随机标记的完整回执可用于核验。源码的打印内容只作诊断。`#exit` 中断、回执缺失及目标输出歧义均返回 `unverified`。驱动仍会执行 Lean 元程序，处理外部输入时需在隔离环境中运行。
+
+| 重放结果 | 判据 |
+| --- | --- |
+| `compile_failed` | 原始源码编译失败或公理不合规。 |
+| `no_downstream_dep` | 只删除一个完整声明，保留的目标类型定义相等且仍通过核验。 |
+| `replaceable_wrapper` | 已确认直接依赖，替代独立于被删声明，目标类型经 `Kernel.isDefEq` 判为定义相等，且证明通过核验。 |
+| `verified_irreplaceable` | 已确认直接依赖，未提供替代，或同型且独立的常规替代仅因证明目标未闭合而失败。该结果只描述本次重放，不能排除其他证明。 |
+| `unverified` | 证据不足、超时、删除诊断截断、无关报错、替代缺名或语法错误、类型改变、替代重用被删声明等。 |
+
+直接依赖要求原目标的类型或证明项直接引用被删常量。删除后必须有对应的缺名诊断，全部错误的行列位置都要落在消费者声明的左闭右开范围内。同一行的后续 `#check` 也在范围外。比较类型时，两个源码须使用相同的导入头，局部定义各自在原环境中展开。常规替代失败只接受非空证明内单独的未解目标或 `simp` 无进展诊断。该替代本身的状态仍为 `rejected`。
 
 ---
 
