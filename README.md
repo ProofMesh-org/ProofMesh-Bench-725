@@ -16,8 +16,8 @@
 | `tests/` | **核心快检** | 5 份无冗余核心与架构防回流测试（含真实 Lean 4.36.0 校验） |
 | `rust/crates/pm-math-core` | 可选插件 | Goldbach 数值算核插件（按需构建，不在 `default-members`） |
 | `rust/crates/pm-parity-lab` | 可选插件 | 奇偶墙数值探针插件（维持根 `bench.json` 跨仓兼容性） |
-| `legacy/v2/` | 历史归档 | 无损迁出的 V2.2 遗留原型、`pm-parity-daemon`、`pm-success-miner` 与旧测试（不参与默认构建/CI） |
 
+> V2.2 全部遗留代码（原 `research/`、`pm-parity-daemon`、`pm-success-miner`、`contracts/runner-v1`、`examples/feedback_gap_demo.py` 及 41 份旧测试，共约 7.8 万行）已从工作区物理移除，并在 Git 标签 `archive/v2.2-final`（`246e88c`）永久留档，可通过 `git checkout archive/v2.2-final` 随时回溯。  
 > 根目录 `bench.json`（`parity-725` v0.1.0，SHA-256 锁定）与 `examples/request.json` 保持只读，确保 ProofMesh 跨仓 CI `tests/cross_repo/workbenches-v1.json` 兼容。  
 > 1227 研究台独立使用 `contracts/bench-1227/bench.json`（`research-1227` v3.0.0），可与证明台 `ProofMesh-Bench-Lean4` 绑定在同一个 ProofMesh 项目下并行协同。
 

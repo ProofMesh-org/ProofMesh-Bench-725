@@ -74,13 +74,12 @@ class V3BaseHygieneTests(unittest.TestCase):
         manifest = json.loads((REPO_ROOT / "contracts" / "bench-1227" / "bench.json").read_text(encoding="utf-8"))
         pm_bridge.validate_bench_manifest(manifest, "research-1227")
 
-    def test_no_active_research_monolith_and_legacy_quarantined(self) -> None:
-        self.assertFalse((REPO_ROOT / "research").exists(), "顶级 research/ 应已迁入 legacy/v2/research/")
-        self.assertFalse((REPO_ROOT / "contracts" / "runner-v1").exists(), "runner-v1 应已迁入 legacy/v2/")
-        self.assertTrue((REPO_ROOT / "legacy" / "v2" / "README.md").is_file())
-        self.assertTrue((REPO_ROOT / "legacy" / "v2" / "research").is_dir())
-        self.assertTrue((REPO_ROOT / "legacy" / "v2" / "rust" / "crates" / "pm-parity-daemon").is_dir())
-        self.assertTrue((REPO_ROOT / "legacy" / "v2" / "rust" / "crates" / "pm-success-miner").is_dir())
+    def test_legacy_v2_physically_removed(self) -> None:
+        self.assertFalse((REPO_ROOT / "research").exists(), "顶级 research/ 必须已移除")
+        self.assertFalse((REPO_ROOT / "contracts" / "runner-v1").exists(), "contracts/runner-v1 必须已移除")
+        self.assertFalse((REPO_ROOT / "legacy").exists(), "legacy/ 目录必须已物理删除（归档于 tag archive/v2.2-final）")
+        self.assertFalse((REPO_ROOT / "rust" / "crates" / "pm-parity-daemon").exists(), "pm-parity-daemon 必须已移除")
+        self.assertFalse((REPO_ROOT / "rust" / "crates" / "pm-success-miner").exists(), "pm-success-miner 必须已移除")
 
     def test_rust_workspace_is_slimmed_to_core_default_members(self) -> None:
         cargo = tomllib.loads((REPO_ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8"))
