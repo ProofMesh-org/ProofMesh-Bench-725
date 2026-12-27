@@ -166,6 +166,14 @@ class CArmDriverTests(unittest.TestCase):
                 self.assertGreater(row["tool_duration_ms"], 0)
                 self.assertGreater(len(row["parsed_context_props"]), 0)
 
+    def test_strip_prop_preserves_top_level_colon_with_binders(self) -> None:
+        g1 = "goal_gb04 (r_alg r_an : Int) {G : Type} : r_alg = r_an ∧ sha_p_corank = 0"
+        self.assertEqual(c_arm_725_driver._strip_prop(g1), "r_alg = r_an ∧ sha_p_corank = 0")
+        g2 = "h_nt_nondeg : 0 < nt_reg_det → ind_pts ≤ r_alg"
+        self.assertEqual(c_arm_725_driver._strip_prop(g2), "0 < nt_reg_det → ind_pts ≤ r_alg")
+        g3 = "theorem t_ex (x : Int) : 0 ≤ x"
+        self.assertEqual(c_arm_725_driver._strip_prop(g3), "0 ≤ x")
+
 
 if __name__ == "__main__":
     unittest.main()

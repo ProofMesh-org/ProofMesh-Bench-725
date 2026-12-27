@@ -50,12 +50,21 @@ if str(REPO_ROOT) not in sys.path:
 
 MAX_BODY_BYTES = 131_072  # 128 KiB JSON request body cap
 MAX_CONTENT_BYTES = 65_536  # 64 KiB delivery content cap
-DEFAULT_LEASE_TTL_SECS = 1800
+DEFAULT_LEASE_TTL_SECS = 14400
 SERVER_SCHEMA = "pm725.standalone-v4-test-server/v1"
 TIMING_AUDIT_SCHEMA = "pm725.timing-audit/v1"
+DISCOVERY_TELEMETRY_SCHEMA = "pm725.discovery-telemetry/v1"
 MCP_SERVER_NAME = "pm725-blind-test-server"
-MCP_SERVER_VERSION = "1.1.0"
+MCP_SERVER_VERSION = "1.2.0"
 MCP_DEFAULT_PROTOCOL = "2024-11-05"
+ENGINE_TOOLS = frozenset(
+    {
+        "pm725_discover_bridges",
+        "pm725_verify_free_statement",
+        "pm725_atlas_query",
+        "pm725_parity_probe",
+    }
+)
 FORBIDDEN_SEED_KEYS = frozenset(
     {
         "answer", "answers", "answer_key", "salt", "salts", "order_seed",
@@ -1456,12 +1465,216 @@ def export_arm_responses(
     }
     audit_path.write_text(json.dumps(audit_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
+    telemetry_path = out_path.with_name(out_path.stem + ".discovery_telemetry.json")
+    telemetry_doc = export_discovery_telemetry(db_path=db_path, project_id=project_id, arm_id=arm_id)
+    telemetry_path.write_text(json.dumps(telemetry_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
     return {
         "out_path": str(out_path),
         "timing_audit_path": str(audit_path),
+        "discovery_telemetry_path": str(telemetry_path),
         "arm_id": arm_id,
         "count": len(responses),
     }
+
+
+def export_discovery_telemetry(*, db_path: Path, project_id: str, arm_id: str) -> dict[str, Any]:
+    """从 SQLite events 表汇总指定臂的 Arm C 数学发现引擎调用遥测（零泄题，不含正文）。"""
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    try:
+        rows = conn.execute(
+            """
+            SELECT e.work_id, e.actor_id, e.detail_json, e.created_at
+            FROM events e
+            WHERE e.project_id = ? AND e.kind = 'engine_tool'
+            ORDER BY e.event_id ASC
+            """,
+            (project_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    by_tool: dict[str, dict[str, int]] = {}
+    calls: list[dict[str, Any]] = []
+    total_ms = 0
+    fs_verified = 0
+    fs_self_verified = 0
+    parity_ok = 0
+    for r in rows:
+        try:
+            det = json.loads(r["detail_json"])
+        except Exception:
+            continue
+        if not isinstance(det, dict) or det.get("arm_id") != arm_id:
+            continue
+        tname = str(det.get("tool") or "unknown")
+        ok = bool(det.get("ok"))
+        dur = int(det.get("duration_ms") or 0)
+        total_ms += max(0, dur)
+        slot = by_tool.setdefault(tname, {"calls": 0, "ok": 0, "errors": 0, "duration_ms": 0})
+        slot["calls"] += 1
+        slot["duration_ms"] += max(0, dur)
+        if ok:
+            slot["ok"] += 1
+        else:
+            slot["errors"] += 1
+        if tname == "pm725_verify_free_statement":
+            if det.get("kernel_verified"):
+                fs_verified += 1
+            if det.get("bridge_self_verified"):
+                fs_self_verified += 1
+        if tname == "pm725_parity_probe" and ok:
+            parity_ok += 1
+        calls.append(
+            {
+                "tool": tname,
+                "item_id": str(det.get("item_id") or ""),
+                "ok": ok,
+                "duration_ms": dur,
+                "created_at": int(r["created_at"]),
+            }
+        )
+
+    return {
+        "schema": DISCOVERY_TELEMETRY_SCHEMA,
+        "project_id": project_id,
+        "arm_id": arm_id,
+        "total_calls": len(calls),
+        "total_duration_ms": total_ms,
+        "free_statement_kernel_verified": fs_verified,
+        "free_statement_bridge_self_verified": fs_self_verified,
+        "parity_probe_ok_calls": parity_ok,
+        "by_tool": by_tool,
+        "calls": calls[-100:],
+    }
+
+
+def _record_engine_event(
+    app: StandaloneV4App,
+    actor: dict[str, Any],
+    *,
+    project_id: str,
+    tool: str,
+    item_id: str,
+    ok: bool,
+    duration_ms: int,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    detail: dict[str, Any] = {
+        "arm_id": actor.get("arm_id"),
+        "tool": tool,
+        "item_id": item_id,
+        "ok": bool(ok),
+        "duration_ms": int(max(0, duration_ms)),
+    }
+    if extra:
+        for k, v in extra.items():
+            if isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 64):
+                detail[k] = v
+    wid = f"{actor.get('arm_id')}__{item_id}" if item_id and actor.get("arm_id") else str(actor.get("arm_id") or "engine")
+    with app._tx():
+        app._add_event(project_id, wid, "engine_tool", str(actor["user_id"]), detail)
+
+
+def _strip_top_level_prop(raw: str) -> str:
+    s = str(raw).strip()
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch in ("(", "{", "["):
+            depth += 1
+        elif ch in (")", "}", "]"):
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            if idx + 1 < len(s) and s[idx + 1] == "=":
+                continue
+            left, right = s[:idx].strip(), s[idx + 1 :].strip()
+            if left and right and right not in ("Nat", "Int", "Rat", "Real", "Prop", "Type", "Bool"):
+                return right
+            break
+    return s
+
+
+def _default_tool_cfg(
+    *,
+    kb_root: Path | None = None,
+    pm_atlas_bin: Path | None = None,
+    pm_parity_bin: Path | None = None,
+    pm_math_core_bin: Path | None = None,
+    lean_bin: Path | None = None,
+) -> dict[str, Path | None]:
+    def _env_path(key: str) -> Path | None:
+        v = os.environ.get(key, "").strip()
+        return Path(v) if v else None
+
+    return {
+        "kb_root": kb_root or _env_path("PM_KB_ROOT"),
+        "pm_atlas_bin": pm_atlas_bin or _env_path("PM_ATLAS_BIN"),
+        "pm_parity_bin": pm_parity_bin or _env_path("PM_PARITY_LAB_BIN"),
+        "pm_math_core_bin": pm_math_core_bin or _env_path("PM_MATH_CORE_BIN"),
+        "lean_bin": lean_bin or _env_path("PM_LEAN_BIN"),
+    }
+
+
+def _ensure_atlas_cache(
+    *,
+    data_dir: Path,
+    kb_root: Path,
+    pm_atlas_bin: Path,
+    slot_id: str = "v4.36.0_mathlib-fc4f59e5",
+) -> tuple[Path, Path, Path]:
+    cache_dir = data_dir / "atlas_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    atlas_path = cache_dir / "kb_atlas.json"
+    sem_path = cache_dir / "kb_semantic.json"
+    graph_path = cache_dir / "graph.json"
+    if not atlas_path.is_file() or not sem_path.is_file():
+        proc = subprocess.run(
+            [
+                str(pm_atlas_bin),
+                "index",
+                "--root",
+                f"{slot_id}={kb_root}",
+                "--out",
+                str(atlas_path),
+                "--semantic-out",
+                str(sem_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if proc.returncode != 0 or not atlas_path.is_file() or not sem_path.is_file():
+            raise RuntimeError(f"pm-atlas index failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:300]}")
+    if not graph_path.is_file():
+        env = dict(os.environ)
+        env["PM_ATLAS_BIN"] = str(pm_atlas_bin)
+        pg = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "research.amplifier.cli",
+                "atlas-to-graph",
+                "--atlas",
+                str(atlas_path),
+                "--out",
+                str(graph_path),
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if pg.returncode != 0:
+            # 图谱构建失败不阻断 atlas_query，留空占位
+            pass
+    return atlas_path, sem_path, graph_path
 
 
 # ---------------------------------------------------------------------------
@@ -1542,7 +1755,7 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
         },
         {
             "name": "pm725_export_and_freeze_arm",
-            "description": "一键导出本臂标准 responses.json + timing_audit.json；若服务端挂载了公开 pack.json 则同步执行 freeze 生成 frozen.json 与 SHA-256。",
+            "description": "一键导出本臂标准 responses.json + timing_audit.json + discovery_telemetry.json；若服务端挂载了公开 pack.json 则同步执行 freeze 生成 frozen.json 与 SHA-256。",
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id", "system_id"],
@@ -1550,6 +1763,76 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
                     "run_id": {"type": "string", "minLength": 1},
                     "system_id": {"type": "string", "minLength": 1},
                     "model_id": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_discover_bridges",
+            "description": "【仅 Arm C】调用 725 多前提语义桥接发现引擎（长链多跳闭包 BFS、合取子桥分解、未触发蕴含门与单侧界结构诊断）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "available_facts": {"type": "array", "items": {"type": "string"}},
+                    "max_bridge_premises": {"type": "integer", "minimum": 1, "maximum": 16, "default": 12},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                    "use_semantic_index": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_verify_free_statement",
+            "description": "【仅 Arm C】调用 Lean 4.36 自由陈述四重内核核验器（验证类型良构、前提支撑、实质消费 h_bridge 无绕过、公理纯净）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["case_id", "context", "bridge", "goal"],
+                "properties": {
+                    "case_id": {"type": "string", "minLength": 1},
+                    "var_binders": {"type": "array", "items": {"type": "object"}},
+                    "context": {"type": "array", "items": {"type": "object"}},
+                    "bridge": {"type": "object"},
+                    "goal": {"type": "string", "minLength": 1},
+                    "proof_hints": {"type": "object"},
+                    "verify_bridge_self_proof": {"type": "boolean", "default": True},
+                    "check_minimality": {"type": "boolean", "default": True},
+                    "check_premises_from_context": {"type": "boolean", "default": True},
+                    "require_bridge_used": {"type": "boolean", "default": True},
+                    "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 60, "default": 45},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_atlas_query",
+            "description": "【仅 Arm C】在受限脱敏 kb_root 沙箱内缓存索引并执行 pm-atlas query + 图谱邻接查询。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "minLength": 1},
+                    "item_id": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_parity_probe",
+            "description": "【仅 Arm C】调用 pm-parity-lab / pm-math-core 数值探针（白名单子命令，n<=200000，timeout<=60s）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["engine", "mode"],
+                "properties": {
+                    "engine": {"type": "string", "enum": ["pm-parity-lab", "pm-math-core"]},
+                    "mode": {"type": "string"},
+                    "item_id": {"type": "string"},
+                    "n": {"type": "integer", "minimum": 10, "maximum": 200000, "default": 200},
+                    "u": {"type": "integer", "minimum": 2, "maximum": 1000, "default": 10},
+                    "v": {"type": "integer", "minimum": 2, "maximum": 1000, "default": 10},
+                    "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 60, "default": 30},
                 },
                 "additionalProperties": False,
             },
@@ -1573,9 +1856,235 @@ def _mcp_call_tool(
     arguments: dict[str, Any],
     pack_doc: dict[str, Any] | None = None,
     export_dir: Path | None = None,
+    tool_cfg: dict[str, Path | None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         return _mcp_text_result({"error": "invalid_arguments"}, is_error=True)
+
+    # 协议层硬门：4 个 725 数学发现引擎工具仅允许 arm_c 调用
+    if name in ENGINE_TOOLS:
+        if actor.get("role") != "prover" or actor.get("arm_id") != "arm_c":
+            return _mcp_text_result(
+                {
+                    "error": "arm_tool_forbidden",
+                    "tool": name,
+                    "actor_arm": actor.get("arm_id"),
+                    "allowed_arm": "arm_c",
+                    "message": "三臂隔离红线：725 数学发现引擎工具仅允许 Arm C 调用。",
+                },
+                is_error=True,
+            )
+        cfg = tool_cfg or _default_tool_cfg()
+        t0 = time.perf_counter_ns()
+        item_id = str(arguments.get("item_id") or arguments.get("case_id") or "").strip()
+
+        if name == "pm725_discover_bridges":
+            from research.amplifier import multi_premise_discovery as mpd
+
+            goal_s = str(arguments.get("goal") or "").strip()
+            facts_in = arguments.get("available_facts")
+            if item_id and (not goal_s or not facts_in):
+                if pack_doc is not None:
+                    for it in pack_doc.get("items") or []:
+                        if it.get("item_id") == item_id:
+                            task = it.get("task") or {}
+                            if not goal_s:
+                                goal_s = _strip_top_level_prop(str(task.get("goal") or ""))
+                            if not facts_in:
+                                facts_in = [_strip_top_level_prop(str(c)) for c in (task.get("context") or [])]
+                            break
+            if not goal_s or not isinstance(facts_in, list) or not facts_in:
+                dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+                _record_engine_event(app, actor, project_id=project_id, tool=name, item_id=item_id, ok=False, duration_ms=dur)
+                return _mcp_text_result({"error": "missing_goal_or_facts"}, is_error=True)
+
+            sem_doc = None
+            if arguments.get("use_semantic_index", True):
+                sem_path = app.db_path.parent / "atlas_cache" / "kb_semantic.json"
+                if sem_path.is_file():
+                    try:
+                        sem_doc = json.loads(sem_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        sem_doc = None
+                elif cfg.get("kb_root") and cfg.get("pm_atlas_bin") and cfg["kb_root"].is_dir() and cfg["pm_atlas_bin"].is_file():
+                    try:
+                        _, sp, _ = _ensure_atlas_cache(
+                            data_dir=app.db_path.parent,
+                            kb_root=cfg["kb_root"],
+                            pm_atlas_bin=cfg["pm_atlas_bin"],
+                        )
+                        sem_doc = json.loads(sp.read_text(encoding="utf-8"))
+                    except Exception:
+                        sem_doc = None
+
+            max_p = max(1, min(16, int(arguments.get("max_bridge_premises", 12))))
+            top_k = max(1, min(10, int(arguments.get("top_k", 5))))
+            res = mpd.discover_multi_premise_bridges(
+                goal=goal_s,
+                available_facts=[str(x) for x in facts_in],
+                semantic_doc=sem_doc,
+                slot_id="v4.36.0_mathlib-fc4f59e5",
+                max_bridge_premises=max_p,
+                top_k=top_k,
+            )
+            dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+            _record_engine_event(
+                app, actor, project_id=project_id, tool=name, item_id=item_id, ok=bool(res.get("trajectory_ok")), duration_ms=dur,
+                extra={"candidates": len(res.get("candidates") or []), "sub_bridges": len(res.get("sub_bridges") or [])},
+            )
+            return _mcp_text_result(res, is_error=not bool(res.get("trajectory_ok")))
+
+        if name == "pm725_verify_free_statement":
+            from research.relation_evidence import free_statement as fs
+
+            req = {
+                "schema": fs.REQUEST_SCHEMA,
+                "case_id": str(arguments.get("case_id") or item_id or "mcp-case"),
+                "mode": "primitive",
+                "var_binders": list(arguments.get("var_binders") or []),
+                "context": list(arguments.get("context") or []),
+                "bridge": dict(arguments.get("bridge") or {}),
+                "goal": str(arguments.get("goal") or ""),
+                "proof_hints": dict(arguments.get("proof_hints") or {}),
+                "check_premises_from_context": bool(arguments.get("check_premises_from_context", True)),
+                "check_minimality": bool(arguments.get("check_minimality", True)),
+                "verify_bridge_self_proof": bool(arguments.get("verify_bridge_self_proof", True)),
+                "require_bridge_used": bool(arguments.get("require_bridge_used", True)),
+                "timeout_secs": max(5, min(60, int(arguments.get("timeout_secs", 45)))),
+            }
+            v_res = fs.verify_free_statement(req, lean_bin=cfg.get("lean_bin"), repo_root=REPO_ROOT)
+            dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+            k_ok = bool(v_res.get("kernel_verified"))
+            s_ok = bool(v_res.get("bridge_self_verified"))
+            _record_engine_event(
+                app, actor, project_id=project_id, tool=name, item_id=req["case_id"], ok=k_ok, duration_ms=dur,
+                extra={"kernel_verified": k_ok, "bridge_self_verified": s_ok, "reason": str(v_res.get("reason") or "")},
+            )
+            return _mcp_text_result(v_res, is_error=not k_ok)
+
+        if name == "pm725_atlas_query":
+            kb_root = cfg.get("kb_root")
+            atlas_bin = cfg.get("pm_atlas_bin")
+            query = str(arguments.get("query") or "").strip()
+            limit = max(1, min(20, int(arguments.get("limit", 8))))
+            if not kb_root or not kb_root.is_dir() or not atlas_bin or not atlas_bin.is_file():
+                dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+                _record_engine_event(app, actor, project_id=project_id, tool=name, item_id=item_id, ok=False, duration_ms=dur)
+                return _mcp_text_result({"error": "atlas_or_kb_root_not_configured"}, is_error=True)
+            if not query:
+                return _mcp_text_result({"error": "empty_query"}, is_error=True)
+            atlas_path, _, graph_path = _ensure_atlas_cache(
+                data_dir=app.db_path.parent,
+                kb_root=kb_root,
+                pm_atlas_bin=atlas_bin,
+            )
+            pq = subprocess.run(
+                [str(atlas_bin), "query", "--atlas", str(atlas_path), "--query", query, "--limit", str(limit)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            hits: list[Any] = []
+            if pq.returncode == 0 and pq.stdout.strip():
+                try:
+                    qd = json.loads(pq.stdout)
+                    if isinstance(qd, dict):
+                        for k in ("entries", "results", "hits", "items"):
+                            if isinstance(qd.get(k), list):
+                                hits = qd[k]
+                                break
+                    elif isinstance(qd, list):
+                        hits = qd
+                except json.JSONDecodeError:
+                    hits = []
+            neighbors: dict[str, list[str]] = {}
+            if graph_path.is_file() and hits:
+                try:
+                    gdoc = json.loads(graph_path.read_text(encoding="utf-8"))
+                    adj: dict[str, set[str]] = {}
+                    for e in gdoc.get("edges") or []:
+                        if isinstance(e, dict):
+                            s = e.get("from") or e.get("src") or e.get("source")
+                            t = e.get("to") or e.get("dst") or e.get("target")
+                            if isinstance(s, str) and isinstance(t, str):
+                                adj.setdefault(s, set()).add(t)
+                                adj.setdefault(t, set()).add(s)
+                    for h in hits:
+                        if isinstance(h, dict):
+                            qn = h.get("qualified_name") or h.get("decl_name") or h.get("id")
+                            if isinstance(qn, str) and qn in adj:
+                                neighbors[qn] = sorted(adj[qn])[:8]
+                except Exception:
+                    pass
+            dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+            ok = pq.returncode == 0
+            _record_engine_event(
+                app, actor, project_id=project_id, tool=name, item_id=item_id, ok=ok, duration_ms=dur,
+                extra={"hits": len(hits)},
+            )
+            return _mcp_text_result(
+                {"ok": ok, "query": query, "hits": hits, "graph_neighbors": neighbors, "duration_ms": dur},
+                is_error=not ok,
+            )
+
+        if name == "pm725_parity_probe":
+            import tempfile as _tf
+
+            engine = str(arguments.get("engine") or "")
+            mode = str(arguments.get("mode") or "")
+            n_val = max(10, min(200_000, int(arguments.get("n", 200))))
+            t_sec = max(5, min(60, int(arguments.get("timeout_secs", 30))))
+            cmd: list[str]
+            if engine == "pm-parity-lab":
+                bin_p = cfg.get("pm_parity_bin")
+                if not bin_p or not bin_p.is_file():
+                    return _mcp_text_result({"error": "pm_parity_lab_not_configured"}, is_error=True)
+                if mode == "bench":
+                    cmd = [str(bin_p), "bench", "--n", str(n_val), "--max-n", str(n_val), "--timeout-secs", str(t_sec)]
+                    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=t_sec + 5)
+                    raw_out = proc.stdout.strip()
+                elif mode == "run-anti-cheat":
+                    with _tf.TemporaryDirectory(prefix="pm725-ac-") as td:
+                        cmd = [str(bin_p), "run-anti-cheat", "--out-dir", td]
+                        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=t_sec + 5)
+                        raw_out = proc.stdout.strip()
+                else:
+                    return _mcp_text_result({"error": "unsupported_mode", "allowed": ["bench", "run-anti-cheat"]}, is_error=True)
+            elif engine == "pm-math-core":
+                bin_m = cfg.get("pm_math_core_bin")
+                if not bin_m or not bin_m.is_file():
+                    return _mcp_text_result({"error": "pm_math_core_not_configured"}, is_error=True)
+                if mode in ("parity-spectrum", "minor-arc-energy"):
+                    cmd = [str(bin_m), mode, "--n", str(n_val)]
+                elif mode == "vaughan-check":
+                    u_val = max(2, min(1000, int(arguments.get("u", 10))))
+                    v_val = max(2, min(1000, int(arguments.get("v", 10))))
+                    cmd = [str(bin_m), mode, "--n", str(n_val), "--u", str(u_val), "--v", str(v_val)]
+                else:
+                    return _mcp_text_result({"error": "unsupported_mode", "allowed": ["parity-spectrum", "vaughan-check", "minor-arc-energy"]}, is_error=True)
+                proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=t_sec + 5)
+                raw_out = proc.stdout.strip()
+            else:
+                return _mcp_text_result({"error": "unsupported_engine"}, is_error=True)
+
+            dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+            ok = proc.returncode == 0
+            parsed_out: Any
+            try:
+                parsed_out = json.loads(raw_out) if raw_out else {}
+            except json.JSONDecodeError:
+                parsed_out = {"raw_tail": raw_out[-1000:]}
+            out_sha = _sha256_text(raw_out)
+            _record_engine_event(
+                app, actor, project_id=project_id, tool=name, item_id=item_id, ok=ok, duration_ms=dur,
+                extra={"engine": engine, "mode": mode, "n": n_val},
+            )
+            return _mcp_text_result(
+                {"ok": ok, "engine": engine, "mode": mode, "exit_code": proc.returncode, "output_sha256": out_sha, "duration_ms": dur, "result": parsed_out, "stderr_tail": (proc.stderr or "")[-400:]},
+                is_error=not ok,
+            )
 
     if name == "pm725_list_items":
         st, data = app.handle_request("GET", f"/api/v4/projects/{project_id}/work?limit=50", actor, None)
@@ -1758,6 +2267,7 @@ def handle_mcp_rpc(
     project_id: str,
     pack_doc: dict[str, Any] | None = None,
     export_dir: Path | None = None,
+    tool_cfg: dict[str, Path | None] | None = None,
 ) -> dict[str, Any] | None:
     """处理单条 JSON-RPC 2.0 MCP 消息；通知（无 id）返回 None。"""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
@@ -1795,6 +2305,7 @@ def handle_mcp_rpc(
                 arguments=targs,
                 pack_doc=pack_doc,
                 export_dir=export_dir,
+                tool_cfg=tool_cfg,
             )
             return {"jsonrpc": "2.0", "id": rid, "result": res}
         except Exception as exc:  # noqa: BLE001
@@ -1841,19 +2352,22 @@ def run_mcp_stdio(
     pack_path: Path | None = None,
     export_dir: Path | None = None,
     allow_in_git: bool = False,
+    lease_ttl_secs: int = DEFAULT_LEASE_TTL_SECS,
+    tool_cfg: dict[str, Path | None] | None = None,
 ) -> int:
     if not allow_in_git:
         assert_not_in_git_dir(data_dir)
         if export_dir is not None:
             assert_not_in_git_dir(export_dir)
     pack_doc = _validate_seed_pack(pack_path) if pack_path is not None else None
-    app = StandaloneV4App(data_dir / "state.sqlite3")
+    app = StandaloneV4App(data_dir / "state.sqlite3", lease_ttl_secs=lease_ttl_secs)
     try:
         actor = app.authenticate_raw_token(raw_token)
         if actor is None:
             print("MCP auth failed: invalid token", file=sys.stderr)
             return 2
         eff_export = export_dir or (data_dir / "export")
+        eff_cfg = tool_cfg or _default_tool_cfg()
         stdin_buf = sys.stdin.buffer
         stdout_buf = sys.stdout.buffer
         while True:
@@ -1864,7 +2378,15 @@ def run_mcp_stdio(
                 continue
             if msg is None:
                 break
-            resp = handle_mcp_rpc(app, actor, msg, project_id=project_id, pack_doc=pack_doc, export_dir=eff_export)
+            resp = handle_mcp_rpc(
+                app,
+                actor,
+                msg,
+                project_id=project_id,
+                pack_doc=pack_doc,
+                export_dir=eff_export,
+                tool_cfg=eff_cfg,
+            )
             if resp is not None:
                 _write_stdio_message(stdout_buf, resp, mode)
     finally:
@@ -2024,6 +2546,12 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument("--token-file", type=Path, help="单角色隔离 Token 文件路径（优先于环境变量）")
     p_mcp.add_argument("--pack", type=Path, help="可选：挂载公开 pack.json 供预检与冻结使用")
     p_mcp.add_argument("--export-dir", type=Path, help="可选：导出目录（必须在 Git 外）")
+    p_mcp.add_argument("--lease-ttl-secs", type=int, default=DEFAULT_LEASE_TTL_SECS)
+    p_mcp.add_argument("--kb-root", type=Path, help="可选：Arm C 脱敏 KB 根目录（默认读取 PM_KB_ROOT）")
+    p_mcp.add_argument("--pm-atlas-bin", type=Path, help="可选：pm-atlas 可执行文件（默认读取 PM_ATLAS_BIN）")
+    p_mcp.add_argument("--pm-parity-bin", type=Path, help="可选：pm-parity-lab 可执行文件（默认读取 PM_PARITY_LAB_BIN）")
+    p_mcp.add_argument("--pm-math-core-bin", type=Path, help="可选：pm-math-core 可执行文件（默认读取 PM_MATH_CORE_BIN）")
+    p_mcp.add_argument("--lean-bin", type=Path, help="可选：lean 可执行文件（默认读取 PM_LEAN_BIN）")
 
     p_exp = sub.add_parser("export-responses", help="导出指定臂的 responses.json 与 timing_audit.json")
     p_exp.add_argument("--data-dir", required=True, type=Path)
@@ -2085,6 +2613,14 @@ def main(argv: list[str] | None = None) -> int:
             raw_token=raw_token,
             pack_path=args.pack,
             export_dir=args.export_dir,
+            lease_ttl_secs=args.lease_ttl_secs,
+            tool_cfg=_default_tool_cfg(
+                kb_root=args.kb_root,
+                pm_atlas_bin=args.pm_atlas_bin,
+                pm_parity_bin=args.pm_parity_bin,
+                pm_math_core_bin=args.pm_math_core_bin,
+                lean_bin=args.lean_bin,
+            ),
         )
     if args.cmd == "export-responses":
         summary = export_arm_responses(

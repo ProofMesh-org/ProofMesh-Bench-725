@@ -54,20 +54,34 @@ _OP_KEYWORDS = (
 )
 
 
+def _split_top_level_colon(raw: str) -> tuple[str, str] | None:
+    """仅在括号/花括号/方括号深度为 0 时按首个 `:` 切分，防止 `(x : Int) : P` 被误截断。"""
+    depth = 0
+    for idx, ch in enumerate(raw):
+        if ch in ("(", "{", "["):
+            depth += 1
+        elif ch in (")", "}", "]"):
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            if idx + 1 < len(raw) and raw[idx + 1] == "=":
+                continue
+            return raw[:idx].strip(), raw[idx + 1 :].strip()
+    return None
+
+
 def _strip_prop(raw: str) -> str:
     s = raw.strip()
     m_binder = _OUTER_BINDER_RE.match(s)
     if m_binder:
         s = m_binder.group(1).strip()
     if s.startswith(("theorem ", "lemma ", "axiom ", "def ", "example ")):
-        idx = s.find(":")
-        if idx != -1:
-            return s[idx + 1 :].strip()
-    # 处理 `h_pos : 0 < d`、`fact_1 : ...` 形式
-    m_head = re.match(r"^\s*([A-Za-z_][\w'!?₀-₉]*)\s*:\s*(.+)$", s)
-    if m_head:
-        left, right = m_head.group(1), m_head.group(2).strip()
-        if right not in ("Nat", "Int", "Rat", "Real", "Prop", "Type", "Bool"):
+        sp = _split_top_level_colon(s)
+        if sp is not None:
+            return sp[1]
+    sp = _split_top_level_colon(s)
+    if sp is not None:
+        left, right = sp
+        if left and right and right not in ("Nat", "Int", "Rat", "Real", "Prop", "Type", "Bool"):
             return right
     return s
 
@@ -189,6 +203,7 @@ def run_driver(
     repo_root: Path | None = None,
     limit: int = 5,
     enable_semantic: bool = False,
+    max_premises: int = 12,
 ) -> dict[str, Any]:
     total_t0 = time.perf_counter_ns()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -371,6 +386,8 @@ def run_driver(
 
         item_ms = max(1, (time.perf_counter_ns() - item_t0) // 1_000_000)
         mp_candidates: list[dict[str, Any]] = []
+        sub_bridges: list[dict[str, Any]] = []
+        structural_diagnostics: dict[str, Any] = {}
         mp_error: str | None = None
         if enable_semantic and repo_root is not None:
             try:
@@ -383,9 +400,12 @@ def run_driver(
                     available_facts=parsed_props,
                     semantic_doc=semantic_doc,
                     slot_id=slot_id,
-                    top_k=3,
+                    max_bridge_premises=max(1, min(16, int(max_premises))),
+                    top_k=5,
                 )
                 mp_candidates = mp_res["candidates"]
+                sub_bridges = mp_res.get("sub_bridges") or []
+                structural_diagnostics = mp_res.get("structural_diagnostics") or {}
             except Exception as exc:
                 mp_error = f"{exc.__class__.__name__}: {exc}"
 
@@ -399,6 +419,8 @@ def run_driver(
                 "atlas_hits_fallback": used_fallback,
                 "graph_neighbors": neighbors,
                 "multi_premise_candidates": mp_candidates,
+                "sub_bridges": sub_bridges,
+                "structural_diagnostics": structural_diagnostics,
                 "multi_premise_error": mp_error,
                 "tool_duration_ms": int(item_ms),
             }
@@ -462,6 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lean-bin", help="可选：lean 可执行文件路径")
     parser.add_argument("--repo-root", help="可选：ProofMesh-Bench-725 仓库根目录（用于 atlas-to-graph）")
     parser.add_argument("--limit", type=int, default=5, help="每题最多保留的检索命中数")
+    parser.add_argument("--max-premises", type=int, default=12, help="多前提发现引擎单桥最大前提数（默认 12，上限 16）")
     parser.add_argument("--semantic", action="store_true", help="启用 pm-atlas --semantic-out 与多前提发现建议")
     parser.add_argument("--out-dir", required=True, help="仓外输出目录")
     args = parser.parse_args(argv)
@@ -478,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=repo_root,
         limit=max(1, args.limit),
         enable_semantic=bool(args.semantic),
+        max_premises=max(1, min(16, args.max_premises)),
     )
     print(
         f"[c-arm-725] items={len(ev['items'])} atlas_entries={ev['atlas_entries_count']} "
