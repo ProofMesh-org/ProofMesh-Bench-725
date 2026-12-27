@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 import threading
@@ -730,10 +731,6 @@ class Bench1227V3Tests(unittest.TestCase):
                 self.assertEqual(parsed_tail["error_category"], "unknown_tool")
 
     def test_lean_three_way_replay_if_available(self) -> None:
-        cmd = detect_lean_command()
-        if not cmd or (cmd[0] != "lean" and not Path(cmd[0]).is_file()):
-            self.skipTest("本机未检测到 Lean 可执行文件")
-
         orig = (
             "def helper (n : Nat) : Nat := n + 0\n"
             "theorem demo (n : Nat) : helper n = n := by\n"
@@ -747,6 +744,24 @@ class Bench1227V3Tests(unittest.TestCase):
             "theorem demo (n : Nat) : n + 0 = n := by\n"
             "  simp\n"
         )
+
+        # 无 Lean 时必须 fail-closed 返回 unverified，绝不伪报通过。
+        missing_res = three_way_replay(
+            orig,
+            removed,
+            replacement,
+            declaration="demo",
+            command=["__pm1227_nonexistent_lean_binary__", "--stdin"],
+            timeout=10.0,
+        )
+        self.assertEqual(missing_res["verdict"], "unverified")
+
+        cmd = detect_lean_command()
+        exe = cmd[0] if cmd else ""
+        has_lean = bool(exe) and (Path(exe).is_file() or shutil.which(exe) is not None)
+        if not has_lean:
+            self.skipTest("本机未检测到可用 Lean 可执行文件")
+
         rep_res = three_way_replay(orig, removed, replacement, declaration="demo", command=cmd, timeout=60.0)
         self.assertEqual(rep_res["verdict"], "replaceable_wrapper")
 
