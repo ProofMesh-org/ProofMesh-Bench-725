@@ -8,9 +8,9 @@ import secrets
 import unicodedata
 from pathlib import Path
 
-from benchmarks.blind.blindlib.canonical import digest_obj, load_json
+from benchmarks.blind.blindlib.canonical import canonical_bytes, digest_obj, load_json
 
-from .leakcheck import CAMEL_BOUNDARY, decoded_forms, folded, scan_tree
+from .leakcheck import CAMEL_BOUNDARY, _location_view, _scan_text, decoded_forms, folded, scan_text
 from .manifest import checked, commit, inventory, read_run, seal_dir, stage, write
 from .schema import ARMS, fields, now, require
 from .workspace import history
@@ -160,19 +160,26 @@ def scrub(value: str, identities: re.Pattern | None = None) -> str:
     return "\n".join(output)
 
 
-def _project(root: Path, rows: list[dict], identities: re.Pattern) -> dict:
-    work = []
+def _project(root: Path, rows: list[dict], identities: re.Pattern) -> tuple[dict, str]:
+    """Build a private acronym-only view before joining Lean and prose sections."""
+    work, views = [], []
     for row in rows:
         base = seal_dir(root, row["arm"], row["baton_id"]) / "snapshot/work"
-        sections = []
+        sections, masked = [], []
         for name in row["review_files"]:
             path = base / name
             parts = _content(load_json(path)) if path.suffix.lower() == ".json" else [path.read_text("utf-8")]
-            sections.extend(scrub(s, identities) for s in parts)
-        body = "\n\n".join(filter(None, sections))
+            for part in parts:
+                section = scrub(part, identities)
+                if section:
+                    sections.append(section)
+                    masked.append(_location_view(section) if path.suffix == ".lean" else section)
+        body = "\n\n".join(sections)
         require(body or row["truncated"], "projection empty after scrubbing")
         work.append(body)
-    return {"problem": (root / "frozen/problem.md").read_text("utf-8"), "work": work}
+        views.append("\n\n".join(masked))
+    submission = {"problem": (root / "frozen/problem.md").read_text("utf-8"), "work": work}
+    return submission, canonical_bytes(dict(submission, work=views)).decode() + "\n"
 
 
 def _audit_rendered(text: str, *, work: bool) -> None:
@@ -194,21 +201,34 @@ def _audit_rendered(text: str, *, work: bool) -> None:
 
 
 def audit_packets(directory: Path, terms: list[str], count: int,
-                  identities: re.Pattern | None = None) -> dict:
-    scan_tree(directory, terms)
+                  identities: re.Pattern | None = None, *,
+                  projections: dict[str, tuple[dict, str]] | None = None) -> dict:
+    hashes = inventory(directory)  # Reject links and special files before reading.
+    for name in hashes:
+        scan_text(name, terms)
     require(sorted(p.name for p in directory.iterdir()) == list(PACKETS), "unexpected packet layout")
     for packet in PACKETS:
         base = directory / packet
         require([p.name for p in base.iterdir()] == ["submission.json"], "packet side channel")
-        submission = load_json(base / "submission.json")
+        path = base / "submission.json"
+        submission = load_json(path)
         fields(submission, "problem work")
         require(isinstance(submission["work"], list) and len(submission["work"]) == count, "packet shape")
+        raw = path.read_bytes().decode("utf-8")
+        view = raw
+        if projections is not None:
+            expected, view = projections[packet]
+            # Never grant exceptions based on a rater-visible tag or on text
+            # that merely looks like Lean. Require the exact sealed projection.
+            require(submission == expected and raw == canonical_bytes(expected).decode() + "\n",
+                    "changed reviewer packet")
+        _scan_text(raw, terms, chat=True, acronym_view=view)
         for index, s in enumerate([submission["problem"], *submission["work"]]):
             require(isinstance(s, str), "text-only packets required")
             _audit_rendered(s, work=index > 0)
         require(not identities or not any(identities.search(s) for s in submission["work"]),
                 "worker identity in reviewer packet")
-    return {"leak_audit_passed": True, "artifact_hashes": inventory(directory)}
+    return {"leak_audit_passed": True, "artifact_hashes": hashes}
 
 
 def blind(root: Path) -> dict:
@@ -219,9 +239,10 @@ def blind(root: Path) -> dict:
     secrets.SystemRandom().shuffle(order)
     mapping = dict(zip(PACKETS, order))
     with stage(root / "packets") as tmp:
-        for packet, arm in mapping.items():
-            write(tmp / packet / "submission.json", _project(root, events[arm], identities))
-        report = audit_packets(tmp, terms, len(plan["baton_ids"]), identities)
+        projections = {p: _project(root, events[a], identities) for p, a in mapping.items()}
+        for packet, (submission, _) in projections.items():
+            write(tmp / packet / "submission.json", submission)
+        report = audit_packets(tmp, terms, len(plan["baton_ids"]), identities, projections=projections)
         key = dict(report, mapping=mapping, salt=secrets.token_hex(32), blinded_at=now(),
                    run_sha256=digest_obj(plan), seal_sha256=digest_obj(events))
         commit(root / "custodian/blind_key.json", key)
@@ -242,10 +263,8 @@ def verify_blind(root: Path) -> dict:
             and set(key["mapping"]) == set(PACKETS) and set(key["mapping"].values()) == set(ARMS),
             "mismatched blind key")
     ids = _identities(events)
-    report = audit_packets(root / "packets", terms, len(plan["baton_ids"]), ids)
+    projections = {p: _project(root, events[a], ids) for p, a in key["mapping"].items()}
+    report = audit_packets(root / "packets", terms, len(plan["baton_ids"]), ids, projections=projections)
     require(key["leak_audit_passed"] and key["artifact_hashes"] == report["artifact_hashes"],
             "changed reviewer packet")
-    for packet, arm in key["mapping"].items():
-        require(load_json(root / "packets" / packet / "submission.json") == _project(root, events[arm], ids),
-                "packet projection mismatch")
     return key

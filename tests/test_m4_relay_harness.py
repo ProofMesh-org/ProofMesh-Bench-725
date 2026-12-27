@@ -49,10 +49,12 @@ def alter(path: Path, data: bytes) -> None:
 class ValidationTests(unittest.TestCase):
     def test_lean_at_g_is_not_an_acronym(self):
         for tactic in ("rw [h] at g", "simp at g", "rcases h at g", "exact g", "simp at g h",
-                       "rw [h] at g h", "rw [h] at g <;> exact g", "rwa [h] at g", "simp only [h] at g"):
+                       "rw [h] at g h", "rw [h] at g <;> exact g", "rwa [h] at g", "rwa [h] at   g",
+                       "simp only [h] at g"):
             with self.subTest(tactic=tactic):
                 scan_text(tactic, [], lean_source=True)
-        for text in ("at g", "look at g", "rwa [pr] at   g", "simp at\tg", "simp at%20g",
+        for text in ("at g", "look at g", "rwa [pr] at \tg", "simp at\tg", "simp at%20g",
+                     "simp at\u00a0g", "rw [h] at /--/ g", "simp at &#32;g",
                      "rw [h] at&#32;g", "simp at\ng", r"simp at\u0020g", "-- rw [h] at g",
                      "/- simp at g -/", 'def s := "simp at g"', 'def t := r#"rw [h] at g"#',
                      'def «a; simp at g» := 1', "simp at g -- at g", "simp at g\n-- at  g"):
@@ -317,6 +319,57 @@ class CustodyTests(unittest.TestCase):
         self.seal("A", 1, self.obs(second, index=1))
         final = self.start(index=2)
         self.assertFalse(any("canary" in p.read_text() for p in final.rglob("*") if p.is_file()))
+
+    @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
+    def test_blind_lean_locations_keep_private_file_boundaries(self):
+        source = """theorem loc (a b : Nat) (h : a = b) (g : a = 0) : b = 0 := by
+  rw [h] at g
+  exact g
+theorem multi (a : Nat) (g h : a + 0 = 0) : a = 0 := by
+  simp at g h
+  exact g
+theorem spaced (a b : Nat) (h : a = b) (g : a = 0) : b = 0 := by
+  rwa [h] at   g
+"""
+        self.assertTrue(lean.checked_lean(lean.audit_source(source)))
+        for arm in ARMS:
+            for i in range(3):
+                work = self.start(arm, i)
+                obs = self.obs(work, arm, i)
+                if i == 0:
+                    (work / "Valid.lean").write_text(source)
+                    (work / "result.json").write_text('{"summary":"Conclusion."}')
+                    obs["review_files"] += ["Valid.lean", "result.json"]
+                self.seal(arm, i, obs)
+
+        # Inject at projection time so the release gate is exercised independently of sealing.
+        scrub = blinding.scrub
+        for token in ("at g", "at  g", "at%20g"):
+            for part in ("An observation.", "Conclusion.", source):
+                def inject(value, identities):
+                    text = scrub(value, identities)
+                    if value == part:
+                        text += "\n" + ("-- " if part == source else "") + "simp " + token
+                    return text
+
+                with self.subTest(token=token, part=part[:10]), patch.object(blinding, "scrub", inject):
+                    with self.assertRaisesRegex(ValueError, "prohibited"):
+                        blinding.blind(self.root)
+                    self.assertFalse((self.root / "packets").exists())
+                    self.assertFalse((self.root / "custodian/blind_key.json").exists())
+
+        self.assertTrue(blinding.blind(self.root)["leak_audit_passed"])
+        self.assertTrue(blinding.verify_blind(self.root)["leak_audit_passed"])
+        for packet in blinding.PACKETS:
+            path = self.root / "packets" / packet / "submission.json"
+            doc = load_json(path)
+            self.assertEqual(set(doc), {"problem", "work"})
+            self.assertEqual(doc["work"][0], "An observation.\n\n" + source.rstrip() + "\n\nConclusion.")
+        # A JSON escape must not be mistaken for the original ASCII spacing.
+        alter(path, path.read_bytes().replace(b"at g", br"at\u0020g"))
+        self.assertEqual(load_json(path), doc)
+        with self.assertRaisesRegex(ValueError, "changed reviewer packet"):
+            blinding.verify_blind(self.root)
 
     def test_p0_3_original_metadata_scrub_and_independent_release_audit(self):
         for arm in ARMS:

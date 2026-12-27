@@ -19,12 +19,13 @@ from .lean import _strip_comments_and_strings
 from .schema import require, strings
 
 _ATG = re.compile(r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))", re.I)
+_LOCATION_BYTES = re.compile(rb"at +g")
 # Recognize locations on the original lexical code only. In particular, no
 # whitespace folding, Unicode normalization or unescaping may create a location.
 _LOCATION = re.compile(
     r"(?m)(?:^|:=[ \t]*by\b|=>|[;·|]|<;>)[ \t]*"
     r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:[ \t]+only)?)[ \t]*\[[^\n;]*\]"
-    r"|simp|dsimp|rcases[ \t]+[\w']+)[ \t]+at (?P<hyp>g)(?=$|[\s;,<)])"
+    r"|simp|dsimp|rcases[ \t]+[\w']+)[ \t]+(?P<location>at +g)(?=$|[\s;,<)])"
 )
 
 _OTHER = re.compile(
@@ -108,23 +109,28 @@ def _excluded_family(text: str) -> bool:
 
 
 def _location_view(source: str) -> str:
+    if not re.search(r"at +g", source):
+        return source
     code = _strip_comments_and_strings(source)
     code = re.sub(r"«[^»]*»", lambda m: " " * len(m[0]), code)
     view = list(source)
     for match in _LOCATION.finditer(code):
         # A masked literal/comment may look like whitespace. Require an exact
         # raw spelling too, and leave every other byte of prose visible.
-        end = match.end("hyp")
-        if source[end - 4:end] == "at g":
+        start, end = match.span("location")
+        if source[start:end] == match["location"]:
             view[end - 1] = "0"
     return "".join(view)
 
 
 def scan_text(s: str, terms: list[str], *, chat: bool = True, lean_source: bool = False) -> None:
+    _scan_text(s, terms, chat=chat, acronym_view=_location_view(s) if lean_source else s)
+
+
+def _scan_text(s: str, terms: list[str], *, chat: bool, acronym_view: str) -> None:
     # Never echo a matched answer (even when the match is in a filename).
     pattern = FORBIDDEN
-    if lean_source and "at g" in s:
-        acronym_view = _location_view(s)
+    if acronym_view != s:
         for layer in decoded_forms(acronym_view):
             require(not _ATG.search(layer) and not _ATG.search(CAMEL_BOUNDARY.sub(" ", layer)),
                     "leakcheck: prohibited or binary material")
@@ -216,12 +222,12 @@ def scan_tree(root: Path, terms: list[str], *, git: bool = False, chat: bool = T
         if ".git" in Path(rel).parts:
             require(git and rel.startswith(".git/"), "unexpected Git metadata")
             raw, oid = _git_text(rel, raw, blob_types)
-            if oid is not None and b"at g" in raw:
+            if oid is not None and _LOCATION_BYTES.search(raw):
                 pending.append((oid, raw))
                 continue
             scan_text(raw.decode("utf-8"), terms, chat=chat)
         else:
-            if git and b"at g" in raw:
+            if git and _LOCATION_BYTES.search(raw):
                 oid = hashlib.sha1(b"blob %d\0" % len(raw) + raw, usedforsecurity=False).digest()
                 blob_types.setdefault(oid, set()).add(path.suffix == ".lean")
             scan_text(raw.decode("utf-8"), terms, chat=chat, lean_source=path.suffix == ".lean")
