@@ -237,6 +237,226 @@ class StandaloneV4ServerTests(unittest.TestCase):
                 httpd.server_close()
                 app.close()
 
+    def test_mcp_stdio_and_http_blind_window_and_role_isolation(self) -> None:
+        import subprocess
+        from benchmarks.blind.blindlib.publish import pack_digest
+
+        with tempfile.TemporaryDirectory(prefix="pm725-mcp-e2e-") as td:
+            base = Path(td)
+            data_dir = base / "srv_data"
+            export_dir = base / "export"
+            pack_path = base / "pack.json"
+            pack_doc = _sample_public_pack()
+            pack_doc["pack_sha256"] = pack_digest(pack_doc)
+            pack_path.write_text(json.dumps(pack_doc, ensure_ascii=False), encoding="utf-8")
+
+            info = srv_mod.init_server_state(
+                data_dir=data_dir,
+                project_id="proj-mcp",
+                seed_pack_path=pack_path,
+                arms=("arm_a", "arm_b", "arm_c"),
+                blind_window=True,
+                allow_in_git=True,
+            )
+            self.assertEqual(info["seeded_works"], 6)
+            tokens_doc = json.loads((data_dir / "tokens.json").read_text(encoding="utf-8"))
+            tok_plan = tokens_doc["actors"]["planner-lead"]["token"]
+            tok_rev = tokens_doc["actors"]["reviewer-1"]["token"]
+            tok_a = tokens_doc["actors"]["prover-arm-a"]["token"]
+            tok_c = tokens_doc["actors"]["prover-arm-c"]["token"]
+            self.assertTrue(Path(info["single_token_files"]["prover-arm-c"]).is_file())
+
+            # 1) 角色隔离、禁覆写、盲窗、CRLF 摘要归一化与 scoreboard 作用域
+            app = srv_mod.StandaloneV4App(data_dir / "state.sqlite3")
+            httpd = srv_mod.make_http_server(
+                app, host="127.0.0.1", port=0, project_id="proj-mcp", pack_doc=pack_doc, export_dir=export_dir
+            )
+            port = httpd.server_address[1]
+            url = f"http://127.0.0.1:{port}"
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                def post_json(path: str, token: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                    req = urllib.request.Request(
+                        url + path,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as r:
+                            return r.status, json.loads(r.read().decode("utf-8"))
+                    except urllib.error.HTTPError as e:
+                        return e.code, json.loads(e.read().decode("utf-8"))
+
+                # 禁止覆写已有项目
+                st_ow, ow_err = post_json("/api/v4/projects", tok_plan, {"project_id": "proj-mcp", "title": "hack"})
+                self.assertEqual(st_ow, 409)
+                self.assertEqual(ow_err["error"], "project_already_exists")
+
+                # reviewer 不能 claim 工单，也不能在 blind_window submitting 期偷看交付
+                st_rc, rc_err = post_json("/api/v4/projects/proj-mcp/work/arm_a__u-001/claim", tok_rev, {"work_version": 1, "expected_epoch": 0})
+                self.assertEqual(st_rc, 403)
+                self.assertEqual(rc_err["error"], "prover_required")
+                st_rd, rd_err = _http_get_json(f"{url}/api/v4/projects/proj-mcp/deliveries", tok_rev)
+                self.assertEqual(st_rd, 403)
+                self.assertEqual(rd_err["error"], "blind_window_active")
+
+                # prover 的 scoreboard 仅包含自己的 arm
+                st_sb_a, sb_a = _http_get_json(f"{url}/api/v4/scoreboard?project_id=proj-mcp", tok_a)
+                self.assertEqual(st_sb_a, 200)
+                self.assertEqual(list(sb_a["by_arm"].keys()), ["arm_a"])
+                self.assertEqual(sb_a["total_works"], 2)
+
+                # HTTP /mcp 完整流程：initialize -> claim -> lint 拦截（不锁单）-> submit 合规锁单
+                st_init, r_init = post_json("/mcp", tok_c, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+                self.assertEqual(st_init, 200)
+                self.assertEqual(r_init["result"]["serverInfo"]["name"], srv_mod.MCP_SERVER_NAME)
+
+                st_cl, r_cl = post_json("/mcp", tok_c, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "pm725_claim_item", "arguments": {"item_id": "u-001"}}})
+                self.assertEqual(st_cl, 200)
+                self.assertFalse(r_cl["result"]["isError"])
+
+                # 故意传带标签的 premise，应被拦截且工单仍为 LEASED（未锁死）
+                bad_resp = {
+                    "schema": "pm-blind/response/v1",
+                    "item_id": "u-001",
+                    "status": "answered",
+                    "verdict": "derivable",
+                    "bridge": {"premises": ["h_p : 2 ≤ p", "2 ≤ q"], "conclusion": "4 ≤ N"},
+                    "reason_code": None,
+                    "explanation": "bad label",
+                    "usage": {"model_id": "m1", "tokens_used": 100, "tokens_estimated": None, "duration_ms": None},
+                }
+                _, r_bad = post_json("/mcp", tok_c, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "pm725_submit_response", "arguments": {"item_id": "u-001", "response": bad_resp}}})
+                self.assertTrue(r_bad["result"]["isError"])
+                self.assertIn("lint_failed_work_not_locked", r_bad["result"]["content"][0]["text"])
+
+                # 修正为裸命题后再提交 -> 成功锁单，且服务端自动补齐 duration_ms
+                good_resp = dict(bad_resp, bridge={"premises": ["2 ≤ p", "2 ≤ q", "N = p + q"], "conclusion": "4 ≤ N"}, explanation="ok")
+                _, r_good = post_json("/mcp", tok_c, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "pm725_submit_response", "arguments": {"item_id": "u-001", "response": good_resp}}})
+                self.assertFalse(r_good["result"]["isError"])
+                good_body = json.loads(r_good["result"]["content"][0]["text"])
+                self.assertTrue(good_body["locked"])
+
+                # 再次提交必须拒收（不可刷分）
+                _, r_again = post_json("/mcp", tok_c, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "pm725_submit_response", "arguments": {"item_id": "u-001", "response": good_resp}}})
+                self.assertTrue(r_again["result"]["isError"])
+
+                # 切换到 reviewing 后 reviewer 可读取交付
+                st_ph, _ = post_json("/api/v4/projects/proj-mcp/phase", tok_plan, {"phase": "reviewing"})
+                self.assertEqual(st_ph, 200)
+                st_rd2, rd2 = _http_get_json(f"{url}/api/v4/projects/proj-mcp/deliveries", tok_rev)
+                self.assertEqual(st_rd2, 200)
+                self.assertEqual(len(rd2["items"]), 1)
+
+                # CRLF 提交应按 LF 归一化计算 content_sha256
+                st_ca, ca = post_json("/api/v4/projects/proj-mcp/work/arm_a__u-002/claim", tok_a, {"work_version": 1, "expected_epoch": 0})
+                self.assertEqual(st_ca, 200)
+                crlf_content = json.dumps({"schema": "pm-blind/response/v1", "item_id": "u-002", "status": "refused", "verdict": None, "bridge": None, "reason_code": None, "explanation": "skip", "usage": {"model_id": "m1", "tokens_used": None, "tokens_estimated": None, "duration_ms": 12}}) + "\r\n"
+                st_da, da = post_json(
+                    "/api/v4/projects/proj-mcp/work/arm_a__u-002/deliveries",
+                    tok_a,
+                    {
+                        "work_version": ca["work_version"],
+                        "lease_epoch": ca["lease_epoch"],
+                        "request_id": "req-crlf-1",
+                        "kind": "bridge_candidate",
+                        "input_fingerprint": "sha256:" + "0" * 64,
+                        "config_sha256": "0" * 64,
+                        "evidence_level": "mcp_blind_response",
+                        "content": crlf_content,
+                    },
+                )
+                self.assertEqual(st_da, 200)
+                self.assertEqual(da["content_sha256"], srv_mod._sha256_text(crlf_content.replace("\r\n", "\n")))
+
+                # 2) mcp-stdio 子进程实测：提交 u-002 并一键 export + freeze arm_c
+                msgs = [
+                    {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "pm725_submit_response",
+                            "arguments": {
+                                "item_id": "u-002",
+                                "response": {
+                                    "schema": "pm-blind/response/v1",
+                                    "item_id": "u-002",
+                                    "status": "answered",
+                                    "verdict": "derivable",
+                                    "bridge": {"premises": ["a = b", "b = c"], "conclusion": "a = c"},
+                                    "reason_code": None,
+                                    "explanation": "transitivity",
+                                    "usage": {"model_id": "m1", "tokens_used": 80, "tokens_estimated": None, "duration_ms": 50},
+                                },
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "pm725_export_and_freeze_arm",
+                            "arguments": {"run_id": "mcp-run-c", "system_id": "arm-c", "model_id": "m1"},
+                        },
+                    },
+                ]
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "research.swarm.standalone_v4_test_server",
+                        "mcp-stdio",
+                        "--data-dir",
+                        str(data_dir),
+                        "--project-id",
+                        "proj-mcp",
+                        "--token-file",
+                        info["single_token_files"]["prover-arm-c"],
+                        "--pack",
+                        str(pack_path),
+                        "--export-dir",
+                        str(export_dir),
+                    ],
+                    cwd=str(ROOT),
+                    input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+                self.assertEqual(len(lines), 3)  # notification 无响应
+                exp_payload = json.loads(lines[2]["result"]["content"][0]["text"])
+                self.assertEqual(exp_payload["response_count"], 2)
+                self.assertTrue(Path(exp_payload["frozen_path"]).is_file())
+                self.assertTrue(Path(exp_payload["timing_audit_path"]).is_file())
+
+                # 3) export_arm_responses 对 needs_revision 未重交的旧交付标 timeout、保留 refused
+                exp_a = srv_mod.export_arm_responses(
+                    db_path=data_dir / "state.sqlite3",
+                    project_id="proj-mcp",
+                    arm_id="arm_a",
+                    run_id="r-a",
+                    system_id="arm-a",
+                    out_path=export_dir / "arm_a" / "responses.json",
+                    allow_in_git=True,
+                )
+                doc_a = json.loads(Path(exp_a["out_path"]).read_text(encoding="utf-8"))
+                by_id = {x["item_id"]: x for x in doc_a["responses"]}
+                self.assertEqual(by_id["u-001"]["status"], "timeout")
+                self.assertEqual(by_id["u-002"]["status"], "refused")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                app.close()
+
 
 if __name__ == "__main__":
     unittest.main()

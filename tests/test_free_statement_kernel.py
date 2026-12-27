@@ -43,6 +43,9 @@ class FreeStatementStaticTests(unittest.TestCase):
             {"goal_proof": "exact h_bridge -- comment"},
             {"goal_proof": "exact?"},
             {"goal": "1 = 1) := by exact h_bridge hp\r#eval (Nat.succ 41)"},
+            {"goal_proof": "run_tac Lean.logInfo m!\"pwn\""},
+            {"goal_proof": "dbg_trace \"hi\"; omega"},
+            {"goal_proof": "exact «IO».println \"pwn\""},
             {"bridge_conc": "P) (h : sorry) : (P"},
             {"bridge_conc": "P) (Q"},
         ]
@@ -59,6 +62,12 @@ class FreeStatementStaticTests(unittest.TestCase):
             }
             valid = fs.validate_request(req)
             self.assertTrue(fs.static_security_findings(valid), f"expected security block for {patch}")
+
+    def test_parse_audit_json_requires_unique_nonce_marker(self) -> None:
+        marker = "PM725_AUDIT_deadbeef:"
+        self.assertIsNone(fs._parse_audit_json('PM725_AUDIT_JSON:{"ok":true}', audit_marker=marker))
+        self.assertIsNone(fs._parse_audit_json(f'{marker}{{"a":1}}\n{marker}{{"a":2}}', audit_marker=marker))
+        self.assertEqual(fs._parse_audit_json(f'noise\n{marker}{{"ok":true}}', audit_marker=marker), {"ok": True})
 
     def test_v4_blocks_full_context_restatement_and_premise_echo(self) -> None:
         base = {
@@ -151,6 +160,8 @@ class FreeStatementLeanKernelTests(unittest.TestCase):
             "let_used_in_dead_branch": "let h := h_bridge; exact (fun _ => by omega) h",
             "have_used_in_eq_refl": "have _ := @Eq.refl _ h_bridge; omega",
             "let_shadow": "let x := h_bridge; let y := (fun _ => (by omega : (4 : Int) ≤ (N : Int))) x; exact y",
+            "and_proj_discard": "exact (And.intro (by omega : (4 : Int) ≤ (N : Int)) h_bridge).1",
+            "pprod_proj_discard": "let x := PProd.mk (by omega : (4 : Int) ≤ (N : Int)) h_bridge; exact x.1",
         }
         for name, tactic in bypasses.items():
             with self.subTest(bypass=name):

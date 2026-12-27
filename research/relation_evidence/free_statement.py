@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -73,7 +74,8 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("section", re.compile(r"\bsection\b")),
     ("end_kw", re.compile(r"\bend\b")),
     ("set_option", re.compile(r"\bset_option\b")),
-    ("meta_cmd", re.compile(r"\b(?:run_cmd|run_meta|elab|elab_rules|macro|macro_rules|syntax|declare_syntax_cat|register_simp_attr|attribute|initialize|deriving)\b")),
+    ("meta_cmd", re.compile(r"\b(?:run_cmd|run_meta|run_tac|dbg_trace|logInfo|logWarning|logError|elab|elab_rules|macro|macro_rules|syntax|declare_syntax_cat|register_simp_attr|attribute|initialize|deriving)\b")),
+    ("guillemet_escape", re.compile(r"[«»]")),
     ("notation_cmd", re.compile(r"\b(?:local\s+(?:notation|infix|infixl|infixr|prefix|postfix|macro|elab|instance|attribute)|notation|infix|infixl|infixr|prefix|postfix)\b")),
     ("decl_kw", re.compile(r"\b(?:theorem|lemma|def|abbrev|example|inductive|structure|class|instance|variable|noncomputable|private|protected)\b")),
     ("interactive_search", re.compile(r"\b(?:exact|apply|rw|simp)\?")),
@@ -517,6 +519,10 @@ private partial def collectClosure (env : Environment) (roots : Array Name) : Na
 private def isTransparentWrapper (n : Name) : Bool :=
   n == `id || n == `Function.id || n == `Function.const || n == `Function.comp || n == `flip
     || n == `dite || n == `ite || n == `Eq.ndrec || n == `Eq.rec
+    || n == `And.left || n == `And.right
+    || n == `Prod.fst || n == `Prod.snd
+    || n == `PProd.fst || n == `PProd.snd
+    || n == `Subtype.val
     || n.components.any (fun p => p.toString.startsWith "match_")
 
 /-- 强 βδζ 不动点化简：对 `letE` 做 ζ-展开、对 `lam` 应用做 β-归约、
@@ -542,11 +548,14 @@ private partial def stripNoise (env : Environment) (e : Expr) : Expr :=
       else head'
     | .const n ls =>
       if isTransparentWrapper n then
-        if let some (.defnInfo d) := env.find? n then
+        match env.find? n with
+        | some (.defnInfo d) =>
           let body := d.value.instantiateLevelParams d.levelParams ls
           stripNoise env (mkAppN body args)
-        else
-          mkAppN head' args
+        | some (.thmInfo t) =>
+          let body := t.value.instantiateLevelParams t.levelParams ls
+          stripNoise env (mkAppN body args)
+        | _ => mkAppN head' args
       else
         mkAppN head' args
     | _ =>
@@ -556,7 +565,20 @@ private partial def stripNoise (env : Environment) (e : Expr) : Expr :=
   | .forallE n t b bi =>
     .forallE n (stripNoise env t) (stripNoise env b) bi
   | .proj s i inner =>
-    .proj s i (stripNoise env inner)
+    let inner' := stripNoise env inner
+    let head := inner'.getAppFn
+    let args := inner'.getAppArgs
+    match head with
+    | .const ctorName _ =>
+      match env.find? ctorName with
+      | some (.ctorInfo ci) =>
+        let fieldIdx := ci.numParams + i
+        if fieldIdx < args.size then
+          stripNoise env args[fieldIdx]!
+        else
+          .proj s i inner'
+      | _ => .proj s i inner'
+    | _ => .proj s i inner'
   | other => other
 
 private partial def stripNoiseFix (env : Environment) (e : Expr) (fuel : Nat := 24) : Expr :=
@@ -629,7 +651,13 @@ private def checkDecl (env : Environment) (declName : Name) (hidden : Array Name
 """
 
 
-def generate_lean_check_source(req: dict[str, Any], slot_modules: list[str], *, self_only: bool = False) -> str:
+def generate_lean_check_source(
+    req: dict[str, Any],
+    slot_modules: list[str],
+    *,
+    self_only: bool = False,
+    audit_marker: str = "PM725_AUDIT_JSON:",
+) -> str:
     """生成受控的 Lean 4.36 内核核验脚本。`self_only=True` 仅验证桥接引理自身（用于最小性消融）。"""
     vb = _var_binder_str(req["var_binders"])
     cb = _ctx_binder_str(req["context"])
@@ -640,7 +668,7 @@ def generate_lean_check_source(req: dict[str, Any], slot_modules: list[str], *, 
     hints = req["proof_hints"]
     default_tac = "first | assumption | rfl | omega | decide | simp_all"
 
-    header = "\n".join(["import Lean", *[f"import {m}" for m in slot_modules], "open Lean Meta"])
+    header = "\n".join(["import Lean", *[f"import {m}" for m in slot_modules]])
     hidden_arr = _lean_name_list(req["hidden_declarations"])
     allowed_axioms_arr = _lean_name_list(sorted(ALLOWED_AXIOMS))
 
@@ -656,6 +684,8 @@ namespace PM725FreeCheck
 theorem pm725_bridge_self {vb} : {bridge_prop} := by
 {_format_tactic_block(btac)}
 
+section PM725AuditInternal
+open Lean Meta
 {_LEAN_AUDIT_HELPERS}
 
 #eval show MetaM Unit from do
@@ -669,7 +699,8 @@ theorem pm725_bridge_self {vb} : {bridge_prop} := by
     ("disallowed_axioms", toJson sBad),
     ("hidden_hits", toJson sHid)
   ]
-  IO.println ("PM725_AUDIT_JSON:" ++ j.compress)
+  IO.println ("{audit_marker}" ++ j.compress)
+end PM725AuditInternal
 
 end PM725FreeCheck
 """
@@ -716,6 +747,8 @@ theorem pm725_goal_check {vb} {cb} (h_bridge : {bridge_prop}) : ({goal}) := by
 
 {bridge_self_block}
 
+section PM725AuditInternal
+open Lean Meta
 {_LEAN_AUDIT_HELPERS}
 
 #eval show MetaM Unit from do
@@ -753,18 +786,23 @@ theorem pm725_goal_check {vb} {cb} (h_bridge : {bridge_prop}) : ({goal}) := by
     ("disallowed_axioms", toJson allBadAx),
     ("hidden_hits", toJson allHid)
   ]
-  IO.println ("PM725_AUDIT_JSON:" ++ j.compress)
+  IO.println ("{audit_marker}" ++ j.compress)
+end PM725AuditInternal
 
 end PM725FreeCheck
 """
 
 
-def _parse_audit_json(stdout: str) -> dict[str, Any] | None:
-    for line in stdout.splitlines():
-        if line.startswith("PM725_AUDIT_JSON:"):
-            raw = line.split("PM725_AUDIT_JSON:", 1)[1].strip()
-            return json.loads(raw)
-    return None
+def _parse_audit_json(stdout: str, audit_marker: str = "PM725_AUDIT_JSON:") -> dict[str, Any] | None:
+    hits = [line for line in stdout.splitlines() if line.startswith(audit_marker)]
+    if len(hits) != 1:
+        return None
+    raw = hits[0][len(audit_marker):].strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def _adapt_intro_proof_drop(orig_proof: str | None, drop_index: int) -> str | None:
@@ -804,7 +842,8 @@ def _run_minimality_probe(
         reduced["bridge"] = {"premises": [p for j, p in enumerate(prems) if j != i], "conclusion": req["bridge"]["conclusion"]}
         adapted = _adapt_intro_proof_drop(orig_bproof, i)
         reduced["proof_hints"] = {"bridge_proof": adapted} if adapted else {}
-        lean_src = generate_lean_check_source(reduced, slot_modules, self_only=True)
+        audit_marker = f"PM725_AUDIT_{secrets.token_hex(16)}:"
+        lean_src = generate_lean_check_source(reduced, slot_modules, self_only=True, audit_marker=audit_marker)
         probe_file = work_dir / f"min_probe_{i}.lean"
         probe_file.write_text(lean_src, encoding="utf-8", newline="\n")
         try:
@@ -821,7 +860,7 @@ def _run_minimality_probe(
             results.append({"index": i, "necessary": None, "status": "inconclusive_timeout"})
             continue
         if run.returncode == 0:
-            audit = _parse_audit_json(run.stdout)
+            audit = _parse_audit_json(run.stdout, audit_marker=audit_marker)
             if audit and bool(audit.get("bridge_self_ok")) and not (audit.get("disallowed_axioms") or []) and not (audit.get("hidden_hits") or []):
                 results.append({"index": i, "necessary": False, "status": "redundant_proved_without_premise", "dropped_probe_rc": 0})
                 continue
@@ -939,7 +978,8 @@ def verify_free_statement(
         if slot is not None:
             slot_modules = _prepare_cached_oleans(cmd, slot, repo_root, work_dir, olean_cache_dir, req["timeout_secs"])
 
-        lean_src = generate_lean_check_source(req, slot_modules)
+        audit_marker = f"PM725_AUDIT_{secrets.token_hex(16)}:"
+        lean_src = generate_lean_check_source(req, slot_modules, audit_marker=audit_marker)
         src_path = work_dir / "FreeCheck.lean"
         src_path.write_text(lean_src, encoding="utf-8", newline="\n")
         try:
@@ -963,7 +1003,7 @@ def verify_free_statement(
                 {"security_findings": [], "axioms": [], "hidden_hits": [], "lean_error": err_tail},
             )
 
-        audit = _parse_audit_json(proc.stdout)
+        audit = _parse_audit_json(proc.stdout, audit_marker=audit_marker)
         if audit is None:
             return finalize("insufficient", "missing_audit_output", {"security_findings": [], "axioms": [], "hidden_hits": []})
 

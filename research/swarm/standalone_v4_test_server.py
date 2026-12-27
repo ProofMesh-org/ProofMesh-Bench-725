@@ -1,30 +1,27 @@
 #!/usr/bin/env python3
-"""独立隔离的 ProofMesh v4 联网测试服务（纯 Python 标准库，零侵入正式服与 Staging）。
+"""独立隔离的 ProofMesh v4 / MCP 双模盲测服务（纯 Python 标准库，零侵入正式服与 Staging）。
 
 设计目标：
 1. 100% 不触碰线上 `proofmesh.goldbach.tech` 与 Staging `proofmesh.dwknowledge.cloud`；
 2. 零外部依赖（`sqlite3` + `http.server.ThreadingHTTPServer` + `secrets`），数据目录
    强制在 Git 工作树之外（防止运行态数据库、Token 或测试交付物误入仓库）；
-3. 严格兼容 `ProofMesh/docs/PROJECT_WORKBENCHES.md` 与 `contracts/pm-bridge/client.py`
-   的 `/api/v4/projects` 契约：
-   - 具名 Bearer Token 鉴权（`planner` / `prover` / `reviewer`）；
-   - 集合分页（`claimable=true`、`pending=true`、`limit`、`after`）；
-   - 租约轮次 `lease_epoch` 与过期自动释放；
-   - `request_id` 严格幂等（同内容回放原回执，异内容 `409 request_id_conflict`）；
-   - 正文 64 KiB 上限（`413 project_body_too_large`）；
-   - 禁同人自审（`403 self_review_forbidden`）；
-   - `needs_revision` 递增 `work_version` 重开、`accepted` 进入 `ACCEPTED` 且
-     `verification_status` 始终保持 `unverified`（绝不伪造 `verified`）；
-   - 全部响应带 `Cache-Control: no-store`。
-4. 盲测安全硬门：
+3. 双模接入：
+   - **MCP 协议**（推荐）：`mcp-stdio` 子命令（供 Codex / Claude Code / Antigravity / Cursor
+     直接挂入 `mcpServers`）与 HTTP `POST /mcp`（Bearer Token 鉴权）；
+   - **HTTP `/api/v4/projects` 契约**：兼容 `contracts/pm-bridge/client.py` 与
+     `OnlineEngineWorker`。
+4. 安全与防作弊硬门：
    - `init --seed-pack <pack.json>` 只接受公开可见包 `pm-blind/public-pack/v1`，
-     检测到 `sealed_bundle` 或任何 `answer`/`salt`/`order_seed`/`proof_body` 键立即
-     fail-closed 拒收，从物理上防止测试服务泄题；
-   - 生成的 `tokens.json` 含随机高熵令牌，控制台仅打印角色名与文件路径，**绝不打印明文**。
-5. 完整闭环：
-   - `GET /api/v4/scoreboard?project_id=...`：脱敏多臂实时进度榜；
-   - `export-responses --arm ...`：导出标准 `pm-blind/responses/v1` `responses.json`，
-     无缝衔接 `bridge_lint.py` → `blind.py freeze` → 保管端 `blind.py score` / `verify`。
+     强制校验 `pack_sha256`、`item_count`、无重复 `item_id`，遇到任何敏感键立即拒收；
+   - `planner` / `reviewer` / `prover-arm-{a,b,c}` 三类角色严格分离；`claim`/`deliveries`
+     强制限定 `role == 'prover'` 且与 `arm_id` 严格相等（缺失 `arm_id` 一律 fail-closed）；
+   - 支持 `--blind-window` 盲窗门禁：`submitting` 阶段禁止 `reviewer` 偷看正文或提前退回，
+     须由 `planner` 显式切到 `reviewing` 后再开放复核；
+   - 另生成单角色独立令牌文件 `<data_dir>/tokens/<actor_id>.token`，避免把总表 `tokens.json`
+     暴露给任何参测子代理；
+   - 服务端显式 SQLite 事务 + `busy_timeout=5000` + `\r\n -> \n` 统一规范化摘要 +
+     `claim_to_submit_ms` 服务端实测计时审计侧车；
+   - 人工 `accepted` 后 `verification_status` 始终保持 `unverified`（绝不伪造 `verified`）。
 """
 
 from __future__ import annotations
@@ -42,14 +39,23 @@ import sys
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 MAX_BODY_BYTES = 131_072  # 128 KiB JSON request body cap
 MAX_CONTENT_BYTES = 65_536  # 64 KiB delivery content cap
 DEFAULT_LEASE_TTL_SECS = 1800
 SERVER_SCHEMA = "pm725.standalone-v4-test-server/v1"
+TIMING_AUDIT_SCHEMA = "pm725.timing-audit/v1"
+MCP_SERVER_NAME = "pm725-blind-test-server"
+MCP_SERVER_VERSION = "1.1.0"
+MCP_DEFAULT_PROTOCOL = "2024-11-05"
 FORBIDDEN_SEED_KEYS = frozenset(
     {
         "answer", "answers", "answer_key", "salt", "salts", "order_seed",
@@ -62,16 +68,53 @@ ALLOWED_PACK_KEYS = frozenset(
 )
 ALLOWED_PUBLIC_ITEM_KEYS = frozenset({"schema", "item_id", "license", "source_version", "task"})
 ALLOWED_TASK_KEYS = frozenset({"question_id", "question", "goal", "context"})
+VALID_PHASES = frozenset({"submitting", "reviewing", "frozen"})
+VALID_STATUSES = frozenset({"answered", "refused", "timeout", "error"})
+VALID_REASON_CODES = frozenset(
+    {"missing_premise", "equivalence_bypass", "circular", "cross_version", "invalid_generalization", "other"}
+)
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+BARE_PROP_NOTICE = (
+    "作答格式硬性规范（以本说明为准，覆盖旧题面中“与上下文保持一致”的表述）："
+    "1) bridge.premises 与 bridge.conclusion 一律只写去标签后的简洁裸命题"
+    "（例如 context 写 `h_pos : 0 < d`，这里必须写 `0 < d`，严禁带 `theorem ... :`、"
+    "`h_pos :` 或外层 `(h_pos : ...)`）；"
+    "2) 缺失前提类负例也可能表现为条件削弱（不一定出现 `?` 占位符）；"
+    "3) 提交前请先调用 `pm725_lint_response` 确保 0 error / 0 warning；"
+    "4) `pm725_submit_response` 仅在格式完全合规时锁定工单，提交后不可撤回重刷；"
+    "5) `tokens_used` 须填真实调用日志整数，无法精确归因请填 null（严禁填 0 或编造）。"
+)
 
 
 def _is_exact_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_nonneg_int(val: Any) -> bool:
+    return _is_exact_int(val) and val >= 0
+
+
 class ServerConfigError(ValueError):
     """配置或导入安全错误（fail-closed）。"""
+
+
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_nonfinite(constant: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {constant}")
+
+
+def _loads_strict(raw: str) -> Any:
+    return json.loads(raw, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_nonfinite)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -88,6 +131,10 @@ def _canonical(obj: Any) -> str:
 
 def _now_ts() -> int:
     return int(time.time())
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
 
 
 def _is_inside_git_tree(path: Path) -> bool:
@@ -108,7 +155,6 @@ def _is_inside_git_tree(path: Path) -> bool:
 def assert_not_in_git_dir(data_dir: Path) -> None:
     if data_dir.is_symlink():
         raise ServerConfigError(f"data_dir must not be a symlink: {data_dir}")
-    # 即使目录尚未创建，也向上找到最近已存在的父目录检查
     probe = data_dir.resolve()
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
@@ -138,10 +184,69 @@ def _validate_id(name: str, val: Any) -> str:
     return val
 
 
-def _init_db(db_path: Path) -> sqlite3.Connection:
+def _validate_seed_pack(pack_path: Path, *, require_pack_sha256: bool = True) -> dict[str, Any]:
+    if pack_path.is_symlink() or not pack_path.is_file():
+        raise ServerConfigError(f"seed pack not a regular file: {pack_path}")
+    try:
+        pack = _loads_strict(pack_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise ServerConfigError(f"invalid seed pack JSON: {exc}") from exc
+    if not isinstance(pack, dict) or pack.get("schema") != "pm-blind/public-pack/v1":
+        raise ServerConfigError(
+            f"seed pack must have schema 'pm-blind/public-pack/v1', got {pack.get('schema') if isinstance(pack, dict) else type(pack).__name__!r}"
+        )
+    leak = _scan_forbidden_keys(pack)
+    if leak is not None:
+        raise ServerConfigError(f"refusing to seed pack containing forbidden key {leak} (possible sealed bundle leak)")
+    extra_pack = set(pack) - ALLOWED_PACK_KEYS
+    if extra_pack:
+        raise ServerConfigError(f"seed pack contains unexpected keys: {sorted(extra_pack)}")
+    pack_items = pack.get("items")
+    if not isinstance(pack_items, list):
+        raise ServerConfigError("seed pack items must be a list")
+    if "item_count" in pack and (not _is_exact_int(pack["item_count"]) or pack["item_count"] != len(pack_items)):
+        raise ServerConfigError(f"seed pack item_count mismatch: {pack.get('item_count')!r} != {len(pack_items)}")
+    seen_ids: set[str] = set()
+    for idx, it in enumerate(pack_items):
+        if not isinstance(it, dict) or (set(it) - ALLOWED_PUBLIC_ITEM_KEYS):
+            raise ServerConfigError(f"seed pack items[{idx}] contains unexpected keys")
+        iid = _validate_id(f"items[{idx}].item_id", it.get("item_id"))
+        if iid in seen_ids:
+            raise ServerConfigError(f"seed pack contains duplicate item_id: {iid!r}")
+        seen_ids.add(iid)
+        task = it.get("task")
+        if not isinstance(task, dict) or (set(task) - ALLOWED_TASK_KEYS):
+            raise ServerConfigError(f"seed pack items[{idx}].task contains unexpected keys")
+    if require_pack_sha256 or "pack_sha256" in pack:
+        recorded_sha = pack.get("pack_sha256")
+        if not isinstance(recorded_sha, str) or not SHA256_RE.match(recorded_sha):
+            raise ServerConfigError("seed pack missing valid pack_sha256")
+        expected_sha = _sha256_text(_canonical({k: v for k, v in pack.items() if k != "pack_sha256"}))
+        if recorded_sha != expected_sha:
+            raise ServerConfigError(f"seed pack pack_sha256 mismatch: {recorded_sha!r} != {expected_sha}")
+    return pack
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+def _init_db(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+    if readonly:
+        if not db_path.is_file():
+            raise ServerConfigError(f"database not found: {db_path}")
+        uri = f"file:{urllib.parse.quote(str(db_path.resolve()), safe='/:')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(
@@ -158,6 +263,8 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             owner_id TEXT NOT NULL,
             visibility TEXT NOT NULL DEFAULT 'private',
             members_json TEXT NOT NULL,
+            phase TEXT NOT NULL DEFAULT 'submitting',
+            blind_window INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS benches (
@@ -186,6 +293,9 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
             current_delivery_id TEXT,
             arm_id TEXT,
             item_id TEXT,
+            claimed_at_ms INTEGER,
+            submitted_at_ms INTEGER,
+            claim_to_submit_ms INTEGER,
             created_by TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             PRIMARY KEY (project_id, work_id)
@@ -223,6 +333,17 @@ def _init_db(db_path: Path) -> sqlite3.Connection:
         );
         """
     )
+    # 兼容既有旧库增量迁移
+    _ensure_column(conn, "projects", "phase", "TEXT NOT NULL DEFAULT 'submitting'")
+    _ensure_column(conn, "projects", "blind_window", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "works", "claimed_at_ms", "INTEGER")
+    _ensure_column(conn, "works", "submitted_at_ms", "INTEGER")
+    _ensure_column(conn, "works", "claim_to_submit_ms", "INTEGER")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_works_arm_item "
+        "ON works (project_id, arm_id, item_id) "
+        "WHERE arm_id IS NOT NULL AND item_id IS NOT NULL"
+    )
     return conn
 
 
@@ -234,60 +355,41 @@ def init_server_state(
     arms: tuple[str, ...] = ("arm_a", "arm_b", "arm_c"),
     allow_in_git: bool = False,
     force: bool = False,
+    blind_window: bool = False,
 ) -> dict[str, Any]:
-    """初始化仓外 SQLite 数据库、随机多角色 Token 文件与可选公开盲包工单。"""
+    """初始化仓外 SQLite 数据库、随机多角色 Token 文件（含单角色隔离文件）与可选公开盲包工单。"""
     if not allow_in_git:
         assert_not_in_git_dir(data_dir)
     _validate_id("project_id", project_id)
+    if len(set(arms)) != len(arms):
+        raise ServerConfigError(f"duplicate arm ids: {arms!r}")
     data_dir.mkdir(parents=True, exist_ok=True)
     db_path = data_dir / "state.sqlite3"
     tokens_path = data_dir / "tokens.json"
+    single_tokens_dir = data_dir / "tokens"
     if not force and (db_path.exists() or tokens_path.exists()):
         raise ServerConfigError(f"data_dir already initialized (pass --force to overwrite): {data_dir}")
 
-    if seed_pack_path is not None:
-        if seed_pack_path.is_symlink() or not seed_pack_path.is_file():
-            raise ServerConfigError(f"seed pack not a regular file: {seed_pack_path}")
-        pack = json.loads(seed_pack_path.read_text(encoding="utf-8"))
-        if not isinstance(pack, dict) or pack.get("schema") != "pm-blind/public-pack/v1":
-            raise ServerConfigError(
-                f"seed pack must have schema 'pm-blind/public-pack/v1', got {pack.get('schema') if isinstance(pack, dict) else type(pack).__name__!r}"
-            )
-        leak = _scan_forbidden_keys(pack)
-        if leak is not None:
-            raise ServerConfigError(f"refusing to seed pack containing forbidden key {leak} (possible sealed bundle leak)")
-        extra_pack = set(pack) - ALLOWED_PACK_KEYS
-        if extra_pack:
-            raise ServerConfigError(f"seed pack contains unexpected keys: {sorted(extra_pack)}")
-        pack_items = pack.get("items")
-        if not isinstance(pack_items, list):
-            raise ServerConfigError("seed pack items must be a list")
-        for idx, it in enumerate(pack_items):
-            if not isinstance(it, dict) or (set(it) - ALLOWED_PUBLIC_ITEM_KEYS):
-                raise ServerConfigError(f"seed pack items[{idx}] contains unexpected keys")
-            task = it.get("task")
-            if not isinstance(task, dict) or (set(task) - ALLOWED_TASK_KEYS):
-                raise ServerConfigError(f"seed pack items[{idx}].task contains unexpected keys")
-        if "pack_sha256" in pack:
-            expected_sha = _sha256_text(_canonical({k: v for k, v in pack.items() if k != "pack_sha256"}))
-            if pack["pack_sha256"] != expected_sha:
-                raise ServerConfigError(f"seed pack pack_sha256 mismatch: {pack['pack_sha256']!r} != {expected_sha}")
-    else:
-        pack = None
+    pack = _validate_seed_pack(seed_pack_path) if seed_pack_path is not None else None
+
+    roster = [
+        ("planner-lead", "planner", None),
+        ("reviewer-1", "reviewer", None),
+        ("reviewer-2", "reviewer", None),
+        ("prover-arm-a", "prover", "arm_a"),
+        ("prover-arm-b", "prover", "arm_b"),
+        ("prover-arm-c", "prover", "arm_c"),
+    ]
+    known_arms = {arm for _, role, arm in roster if role == "prover" and arm}
+    for arm in arms:
+        _validate_id("arm_id", arm)
+        if arm not in known_arms:
+            raise ServerConfigError(f"unknown arm_id {arm!r}; supported arms: {sorted(known_arms)}")
 
     conn = _init_db(db_path)
-    lock = threading.Lock()
     try:
-        with lock:
-            # 生成固定多角色测试身份（每次 init 生成高熵随机令牌）
-            roster = [
-                ("planner-lead", "planner", None),
-                ("reviewer-1", "planner", None),
-                ("reviewer-2", "planner", None),
-                ("prover-arm-a", "prover", "arm_a"),
-                ("prover-arm-b", "prover", "arm_b"),
-                ("prover-arm-c", "prover", "arm_c"),
-            ]
+        conn.execute("BEGIN IMMEDIATE")
+        try:
             token_records: dict[str, dict[str, Any]] = {}
             member_ids: list[str] = []
             for uid, role, arm_id in roster:
@@ -302,9 +404,17 @@ def init_server_state(
 
             now = _now_ts()
             conn.execute(
-                "INSERT OR REPLACE INTO projects (project_id, title, owner_id, visibility, members_json, created_at) "
-                "VALUES (?, ?, ?, 'private', ?, ?)",
-                (project_id, f"ProofMesh-725 Standalone Test ({project_id})", "planner-lead", _canonical(member_ids), now),
+                "INSERT OR REPLACE INTO projects "
+                "(project_id, title, owner_id, visibility, members_json, phase, blind_window, created_at) "
+                "VALUES (?, ?, ?, 'private', ?, 'submitting', ?, ?)",
+                (
+                    project_id,
+                    f"ProofMesh-725 Standalone Test ({project_id})",
+                    "planner-lead",
+                    _canonical(member_ids),
+                    1 if blind_window else 0,
+                    now,
+                ),
             )
             manifest = {
                 "schema_version": 1,
@@ -322,10 +432,12 @@ def init_server_state(
 
             seeded_works = 0
             if pack is not None:
+                if force:
+                    conn.execute("DELETE FROM works WHERE project_id = ?", (project_id,))
+                    conn.execute("DELETE FROM deliveries WHERE project_id = ?", (project_id,))
                 for arm in arms:
-                    _validate_id("arm_id", arm)
                     for item in pack.get("items") or []:
-                        iid = _validate_id("item_id", item["item_id"])
+                        iid = item["item_id"]
                         wid = _validate_id("work_id", f"{arm}__{iid}")
                         spec = {
                             "item_id": iid,
@@ -337,24 +449,39 @@ def init_server_state(
                             "source_version": item.get("source_version"),
                         }
                         conn.execute(
-                            "INSERT OR REPLACE INTO works "
+                            "INSERT INTO works "
                             "(project_id, work_id, bench_id, manifest_version, kind, title, spec_json, source_json, "
                             "status, work_version, lease_epoch, holder_id, lease_expires_at, current_delivery_id, "
-                            "arm_id, item_id, created_by, created_at) "
-                            "VALUES (?, ?, 'parity-725', '1.0.0', 'blind_bridge', ?, ?, NULL, 'OPEN', 1, 0, NULL, NULL, NULL, ?, ?, 'planner-lead', ?)",
+                            "arm_id, item_id, claimed_at_ms, submitted_at_ms, claim_to_submit_ms, created_by, created_at) "
+                            "VALUES (?, ?, 'parity-725', '1.0.0', 'blind_bridge', ?, ?, NULL, 'OPEN', 1, 0, NULL, NULL, NULL, ?, ?, NULL, NULL, NULL, 'planner-lead', ?)",
                             (project_id, wid, f"[{arm}] {iid}", _canonical(spec), arm, iid, now),
                         )
                         seeded_works += 1
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
     finally:
         conn.close()
 
     tokens_doc = {
         "schema": SERVER_SCHEMA,
         "project_id": project_id,
+        "blind_window": bool(blind_window),
         "warning": "此文件含测试服 Bearer Token 明文，严禁提交 Git 或发到公开群；仅按角色私发。",
         "actors": token_records,
     }
     tokens_path.write_text(json.dumps(tokens_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    single_tokens_dir.mkdir(parents=True, exist_ok=True)
+    token_files: dict[str, str] = {}
+    for uid, rec in token_records.items():
+        tf = single_tokens_dir / f"{uid}.token"
+        tf.write_text(rec["token"] + "\n", encoding="utf-8", newline="\n")
+        token_files[uid] = str(tf)
+        try:
+            os.chmod(tf, 0o600)
+        except OSError:
+            pass
     try:
         os.chmod(tokens_path, 0o600)
     except OSError:
@@ -365,14 +492,20 @@ def init_server_state(
         "data_dir": str(data_dir),
         "db_path": str(db_path),
         "tokens_file": str(tokens_path),
+        "single_token_files": token_files,
         "project_id": project_id,
+        "blind_window": bool(blind_window),
         "actors": sorted(token_records.keys()),
         "seeded_works": seeded_works,
     }
 
 
+def _normalize_delivery_content(content: str) -> str:
+    return content.replace("\r\n", "\n")
+
+
 class StandaloneV4App:
-    """线程安全的 SQLite 版 `/api/v4/projects` 状态机。"""
+    """线程安全的 SQLite 版 `/api/v4/projects` + MCP 状态机。"""
 
     def __init__(self, db_path: Path, *, lease_ttl_secs: int = DEFAULT_LEASE_TTL_SECS) -> None:
         self.db_path = db_path
@@ -384,10 +517,29 @@ class StandaloneV4App:
         with self.lock:
             self.conn.close()
 
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.conn.execute("COMMIT")
+        except Exception:
+            try:
+                self.conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
     def authenticate(self, auth_header: str) -> dict[str, Any] | None:
         if not auth_header.startswith("Bearer "):
             return None
         raw = auth_header[7:].strip()
+        if not raw:
+            return None
+        return self.authenticate_raw_token(raw)
+
+    def authenticate_raw_token(self, raw: str) -> dict[str, Any] | None:
+        raw = raw.strip()
         if not raw:
             return None
         cand_hash = _sha256_text(raw)
@@ -416,6 +568,21 @@ class StandaloneV4App:
     def _is_member(self, proj: sqlite3.Row, uid: str) -> bool:
         return uid in set(json.loads(proj["members_json"]))
 
+    def _arm_visible_to_prover(self, actor: dict[str, Any], work_arm: Any) -> bool:
+        if actor["role"] != "prover":
+            return True
+        actor_arm = actor.get("arm_id")
+        if not actor_arm or not work_arm:
+            return False
+        return str(work_arm) == str(actor_arm)
+
+    def _blind_window_blocks_reviewer(self, proj: sqlite3.Row, actor: dict[str, Any]) -> bool:
+        return (
+            bool(proj["blind_window"])
+            and str(proj["phase"]) == "submitting"
+            and actor["role"] == "reviewer"
+        )
+
     def _add_event(self, pid: str, wid: str, kind: str, actor_id: str, detail: dict[str, Any]) -> None:
         self.conn.execute(
             "INSERT INTO events (project_id, work_id, kind, actor_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -428,11 +595,29 @@ class StandaloneV4App:
             if err or proj is None:
                 return err[0], {"error": err[1]}
             now = _now_ts()
-            w_rows = self.conn.execute("SELECT * FROM works WHERE project_id = ?", (pid,)).fetchall()
-            d_rows = self.conn.execute("SELECT * FROM deliveries WHERE project_id = ?", (pid,)).fetchall()
+            # 仅查询元数据列，绝不全表读取 content / spec_json
+            w_rows = self.conn.execute(
+                "SELECT work_id, arm_id, status, lease_expires_at FROM works WHERE project_id = ?",
+                (pid,),
+            ).fetchall()
+            d_rows = self.conn.execute(
+                "SELECT work_id, review_status, verification_status FROM deliveries WHERE project_id = ?",
+                (pid,),
+            ).fetchall()
+
+        restrict_arm = actor.get("arm_id") if actor["role"] == "prover" else None
+        if actor["role"] == "prover" and not restrict_arm:
+            return 403, {"error": "arm_isolation_forbidden"}
+
         by_arm: dict[str, dict[str, Any]] = {}
+        work_arm: dict[str, str] = {}
+        total_works = 0
         for w in w_rows:
             arm = w["arm_id"] or "unassigned"
+            work_arm[w["work_id"]] = arm
+            if restrict_arm and arm != restrict_arm:
+                continue
+            total_works += 1
             st = self._effective_status(w, now)
             slot = by_arm.setdefault(arm, {"total": 0, "open": 0, "leased": 0, "submitted": 0, "accepted": 0, "deliveries": 0, "pending_reviews": 0, "verified": 0})
             slot["total"] += 1
@@ -444,10 +629,12 @@ class StandaloneV4App:
                 slot["submitted"] += 1
             elif st == "ACCEPTED":
                 slot["accepted"] += 1
-        d_by_work = {d["delivery_id"]: d for d in d_rows}
-        work_arm = {w["work_id"]: (w["arm_id"] or "unassigned") for w in w_rows}
+        total_deliveries = 0
         for d in d_rows:
             arm = work_arm.get(d["work_id"], "unassigned")
+            if restrict_arm and arm != restrict_arm:
+                continue
+            total_deliveries += 1
             slot = by_arm.setdefault(arm, {"total": 0, "open": 0, "leased": 0, "submitted": 0, "accepted": 0, "deliveries": 0, "pending_reviews": 0, "verified": 0})
             slot["deliveries"] += 1
             if d["review_status"] == "pending":
@@ -457,8 +644,11 @@ class StandaloneV4App:
         return 200, {
             "schema": "pm725.standalone-v4-scoreboard/v1",
             "project_id": pid,
-            "total_works": len(w_rows),
-            "total_deliveries": len(d_by_work),
+            "phase": proj["phase"],
+            "blind_window": bool(proj["blind_window"]),
+            "scoped_arm": restrict_arm,
+            "total_works": total_works,
+            "total_deliveries": total_deliveries,
             "by_arm": by_arm,
             "note": "脱敏进度榜：仅反映流转状态，不含盲题答案或评分结论。",
         }
@@ -468,8 +658,8 @@ class StandaloneV4App:
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
 
-        if method == "GET" and path == "/api/health":
-            return 200, {"status": "ok", "service": "pm725-standalone-v4-test-server", "isolated": True}
+        if method in ("GET", "HEAD") and path == "/api/health":
+            return 200, {"status": "ok", "service": "pm725-standalone-v4-test-server", "isolated": True, "mcp": True}
 
         if actor is None:
             return 401, {"error": "unauthorized"}
@@ -486,7 +676,6 @@ class StandaloneV4App:
         rel = path[len("/api/v4/projects"):].strip("/")
         parts = rel.split("/") if rel else []
 
-        # Query param strictness
         is_collection = (method == "GET") and (len(parts) in (0, 2) and (not parts or parts[1] in ("work", "deliveries")))
         if not is_collection and parsed.query:
             return 400, {"error": "unexpected_query"}
@@ -495,7 +684,7 @@ class StandaloneV4App:
             allowed = {"limit", "after"} | ({allowed_flag} if allowed_flag else set())
             if set(qs) - allowed:
                 return None
-            for k, v in qs.items():
+            for v in qs.values():
                 if len(v) != 1:
                     return None
             try:
@@ -522,7 +711,7 @@ class StandaloneV4App:
                 if pp is None:
                     return 400, {"error": "invalid_project_query"}
                 limit, after, _ = pp
-                rows = self.conn.execute("SELECT * FROM projects ORDER BY project_id ASC").fetchall()
+                rows = self.conn.execute("SELECT project_id, title, visibility, members_json, phase, blind_window FROM projects ORDER BY project_id ASC").fetchall()
                 vis = [
                     r for r in rows
                     if (self._is_member(r, actor["user_id"]) or r["visibility"] == "public")
@@ -530,32 +719,56 @@ class StandaloneV4App:
                 ]
                 page = vis[:limit]
                 return 200, {
-                    "items": [{"project_id": r["project_id"], "title": r["title"], "visibility": r["visibility"]} for r in page],
+                    "items": [
+                        {
+                            "project_id": r["project_id"],
+                            "title": r["title"],
+                            "visibility": r["visibility"],
+                            "phase": r["phase"],
+                            "blind_window": bool(r["blind_window"]),
+                        }
+                        for r in page
+                    ],
                     "next_after": page[-1]["project_id"] if len(vis) > limit else None,
                 }
 
-            # POST /api/v4/projects
+            # POST /api/v4/projects（禁止覆写既有项目）
             if method == "POST" and len(parts) == 0:
                 if actor["role"] not in ("planner", "admin"):
                     return 403, {"error": "planner_required"}
                 pid = (body or {}).get("project_id", "")
                 title = (body or {}).get("title", "")
-                if not ID_RE.match(str(pid)) or not isinstance(title, str) or not title.strip():
+                if not isinstance(pid, str) or not ID_RE.match(pid) or ".." in pid or not isinstance(title, str) or not title.strip():
                     return 400, {"error": "invalid_project_request"}
                 members = list({actor["user_id"], *(str(x) for x in ((body or {}).get("members") or []))})
                 vis = (body or {}).get("visibility", "private")
                 if vis not in ("private", "public"):
                     return 400, {"error": "invalid_project_request"}
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO projects (project_id, title, owner_id, visibility, members_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (pid, title.strip(), actor["user_id"], vis, _canonical(members), now),
-                )
-                return 200, {"project_id": pid, "owner_id": actor["user_id"], "visibility": vis}
+                bw = bool((body or {}).get("blind_window", False))
+                try:
+                    self.conn.execute(
+                        "INSERT INTO projects (project_id, title, owner_id, visibility, members_json, phase, blind_window, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, 'submitting', ?, ?)",
+                        (pid, title.strip(), actor["user_id"], vis, _canonical(members), 1 if bw else 0, now),
+                    )
+                except sqlite3.IntegrityError:
+                    return 409, {"error": "project_already_exists"}
+                return 200, {"project_id": pid, "owner_id": actor["user_id"], "visibility": vis, "phase": "submitting", "blind_window": bw}
 
             pid = parts[0]
             proj, err = self._get_project_checked(pid, actor)
             if err or proj is None:
                 return err[0], {"error": err[1]}
+
+            # POST /api/v4/projects/{p}/phase
+            if method == "POST" and len(parts) == 2 and parts[1] == "phase":
+                if actor["role"] not in ("planner", "admin") or not self._is_member(proj, actor["user_id"]):
+                    return 403, {"error": "planner_required"}
+                phase = (body or {}).get("phase")
+                if phase not in VALID_PHASES:
+                    return 400, {"error": "invalid_project_phase"}
+                self.conn.execute("UPDATE projects SET phase = ? WHERE project_id = ?", (phase, pid))
+                return 200, {"project_id": pid, "phase": phase, "blind_window": bool(proj["blind_window"])}
 
             # GET /api/v4/projects/{p}
             if method == "GET" and len(parts) == 1:
@@ -565,6 +778,8 @@ class StandaloneV4App:
                     "title": proj["title"],
                     "owner_id": proj["owner_id"],
                     "visibility": proj["visibility"],
+                    "phase": proj["phase"],
+                    "blind_window": bool(proj["blind_window"]),
                     "benches": [
                         {
                             "bench_id": b["bench_id"],
@@ -582,8 +797,12 @@ class StandaloneV4App:
                 if proj["owner_id"] != actor["user_id"] or actor["role"] not in ("planner", "admin"):
                     return 403, {"error": "project_owner_required"}
                 bid = parts[2]
+                if not ID_RE.match(bid) or ".." in bid:
+                    return 400, {"error": "invalid_project_request"}
                 b = body or {}
                 exp_rev = b.get("expected_revision")
+                if not _is_exact_int(exp_rev):
+                    return 400, {"error": "invalid_project_request"}
                 enabled = bool(b.get("enabled", True))
                 existing = self.conn.execute("SELECT * FROM benches WHERE project_id = ? AND bench_id = ?", (pid, bid)).fetchone()
                 cur_rev = existing["revision"] if existing else 0
@@ -605,13 +824,17 @@ class StandaloneV4App:
                 if pp is None:
                     return 400, {"error": "invalid_project_query"}
                 limit, after, claimable_only = pp
-                rows = self.conn.execute("SELECT * FROM works WHERE project_id = ? ORDER BY work_id ASC", (pid,)).fetchall()
+                rows = self.conn.execute(
+                    "SELECT project_id, work_id, bench_id, manifest_version, kind, title, status, "
+                    "work_version, lease_epoch, lease_expires_at, arm_id, item_id "
+                    "FROM works WHERE project_id = ? ORDER BY work_id ASC",
+                    (pid,),
+                ).fetchall()
                 out_items = []
                 for w in rows:
                     if after is not None and w["work_id"] <= after:
                         continue
-                    # 多臂硬隔离：prover 只能看见自己所属 arm 的工单
-                    if actor["role"] == "prover" and actor.get("arm_id") and w["arm_id"] and w["arm_id"] != actor["arm_id"]:
+                    if not self._arm_visible_to_prover(actor, w["arm_id"]):
                         continue
                     st = self._effective_status(w, now)
                     if claimable_only and st != "OPEN":
@@ -640,29 +863,36 @@ class StandaloneV4App:
                     return 403, {"error": "planner_required"}
                 b = body or {}
                 wid = str(b.get("work_id", ""))
-                if not ID_RE.match(wid):
+                if not ID_RE.match(wid) or ".." in wid:
                     return 400, {"error": "invalid_project_request"}
                 spec = b.get("spec")
                 if not isinstance(spec, dict):
                     return 400, {"error": "invalid_project_request"}
+                if _scan_forbidden_keys(spec) is not None:
+                    return 400, {"error": "forbidden_spec_key"}
+                arm_id = spec.get("arm_id")
+                item_id = spec.get("item_id")
+                if proj["blind_window"] and (not isinstance(arm_id, str) or not arm_id or not isinstance(item_id, str) or not item_id):
+                    return 400, {"error": "arm_and_item_required"}
                 bid = str(b.get("bench_id", "parity-725"))
                 mver = str(b.get("manifest_version", "1.0.0"))
                 kind = str(b.get("kind", "blind_bridge"))
                 title = str(b.get("title", wid))
-                self.conn.execute(
-                    "INSERT INTO works (project_id, work_id, bench_id, manifest_version, kind, title, spec_json, source_json, status, work_version, lease_epoch, arm_id, item_id, created_by, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 1, 0, ?, ?, ?, ?)",
-                    (pid, wid, bid, mver, kind, title, _canonical(spec), _canonical(b["source"]) if b.get("source") else None, spec.get("arm_id"), spec.get("item_id"), actor["user_id"], now),
-                )
+                try:
+                    self.conn.execute(
+                        "INSERT INTO works (project_id, work_id, bench_id, manifest_version, kind, title, spec_json, source_json, status, work_version, lease_epoch, arm_id, item_id, created_by, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 1, 0, ?, ?, ?, ?)",
+                        (pid, wid, bid, mver, kind, title, _canonical(spec), _canonical(b["source"]) if b.get("source") else None, arm_id, item_id, actor["user_id"], now),
+                    )
+                except sqlite3.IntegrityError:
+                    return 409, {"error": "work_id_conflict"}
                 return 200, {"project_id": pid, "work_id": wid, "bench_id": bid, "manifest_version": mver, "source": b.get("source")}
 
             # GET /api/v4/projects/{p}/work/{w}
             if method == "GET" and len(parts) == 3 and parts[1] == "work":
                 wid = parts[2]
                 w = self.conn.execute("SELECT * FROM works WHERE project_id = ? AND work_id = ?", (pid, wid)).fetchone()
-                if w is None:
-                    return 404, {"error": "project_resource_not_found"}
-                if actor["role"] == "prover" and actor.get("arm_id") and w["arm_id"] and w["arm_id"] != actor["arm_id"]:
+                if w is None or not self._arm_visible_to_prover(actor, w["arm_id"]):
                     return 404, {"error": "project_resource_not_found"}
                 ev_rows = self.conn.execute(
                     "SELECT event_id, kind, actor_id, detail_json, created_at FROM events WHERE project_id = ? AND work_id = ? ORDER BY event_id DESC LIMIT 64",
@@ -682,6 +912,8 @@ class StandaloneV4App:
                     "lease_epoch": w["lease_epoch"],
                     "holder_id": w["holder_id"] if self._effective_status(w, now) == "LEASED" else None,
                     "current_delivery_id": w["current_delivery_id"],
+                    "claimed_at_ms": w["claimed_at_ms"],
+                    "claim_to_submit_ms": w["claim_to_submit_ms"],
                     "verification_status": "unverified",
                     "events": [{"event_id": e["event_id"], "kind": e["kind"], "actor_id": e["actor_id"], "detail": json.loads(e["detail_json"]), "created_at": e["created_at"]} for e in ev_rows],
                 }
@@ -690,15 +922,13 @@ class StandaloneV4App:
             if method == "POST" and len(parts) == 4 and parts[1] == "work" and parts[3] == "claim":
                 if not self._is_member(proj, actor["user_id"]):
                     return 403, {"error": "named_member_required"}
+                if actor["role"] != "prover":
+                    return 403, {"error": "prover_required"}
                 wid = parts[2]
                 w = self.conn.execute("SELECT * FROM works WHERE project_id = ? AND work_id = ?", (pid, wid)).fetchone()
-                if w is None:
-                    return 404, {"error": "project_resource_not_found"}
-                if actor["role"] == "prover" and actor.get("arm_id") and w["arm_id"] and w["arm_id"] != actor["arm_id"]:
+                if w is None or not self._arm_visible_to_prover(actor, w["arm_id"]):
                     return 404, {"error": "project_resource_not_found"}
                 b = body or {}
-                if actor["role"] == "prover" and actor.get("arm_id") and w["arm_id"] and w["arm_id"] != actor["arm_id"]:
-                    return 403, {"error": "arm_isolation_forbidden"}
                 st = self._effective_status(w, now)
                 if st != "OPEN":
                     return 409, {"error": "work_not_claimable"}
@@ -711,11 +941,14 @@ class StandaloneV4App:
                     return 409, {"error": "stale_work_or_lease"}
                 new_epoch = int(w["lease_epoch"]) + 1
                 exp_at = now + self.lease_ttl_secs
-                self.conn.execute(
-                    "UPDATE works SET status = 'LEASED', lease_epoch = ?, holder_id = ?, lease_expires_at = ? WHERE project_id = ? AND work_id = ?",
-                    (new_epoch, actor["user_id"], exp_at, pid, wid),
-                )
-                self._add_event(pid, wid, "claim", actor["user_id"], {"lease_epoch": new_epoch, "expires_at": exp_at})
+                claimed_ms = _now_ms()
+                with self._tx():
+                    self.conn.execute(
+                        "UPDATE works SET status = 'LEASED', lease_epoch = ?, holder_id = ?, lease_expires_at = ?, "
+                        "claimed_at_ms = COALESCE(claimed_at_ms, ?) WHERE project_id = ? AND work_id = ?",
+                        (new_epoch, actor["user_id"], exp_at, claimed_ms, pid, wid),
+                    )
+                    self._add_event(pid, wid, "claim", actor["user_id"], {"lease_epoch": new_epoch, "expires_at": exp_at})
                 return 200, {
                     "project_id": pid,
                     "work_id": wid,
@@ -725,25 +958,42 @@ class StandaloneV4App:
                     "holder_id": actor["user_id"],
                     "lease_epoch": new_epoch,
                     "expires_at": exp_at,
+                    "claimed_at_ms": claimed_ms,
                 }
 
             # POST /api/v4/projects/{p}/work/{w}/deliveries
             if method == "POST" and len(parts) == 4 and parts[1] == "work" and parts[3] == "deliveries":
                 if not self._is_member(proj, actor["user_id"]):
                     return 403, {"error": "named_member_required"}
+                if actor["role"] != "prover":
+                    return 403, {"error": "prover_required"}
                 wid = parts[2]
                 b = body or {}
                 req_id = b.get("request_id", "")
                 content = b.get("content")
                 cfg_sha = b.get("config_sha256", "")
-                if not isinstance(req_id, str) or not ID_RE.match(req_id) or not isinstance(content, str) or not SHA256_RE.match(str(cfg_sha)):
+                kind = b.get("kind", "")
+                input_fp = b.get("input_fingerprint", "")
+                ev_level = b.get("evidence_level", "engine_candidate")
+                if (
+                    not isinstance(req_id, str)
+                    or not ID_RE.match(req_id)
+                    or ".." in req_id
+                    or not isinstance(content, str)
+                    or not isinstance(cfg_sha, str)
+                    or not SHA256_RE.match(cfg_sha)
+                    or not isinstance(kind, str)
+                    or not isinstance(input_fp, str)
+                    or not isinstance(ev_level, str)
+                ):
                     return 400, {"error": "invalid_project_request"}
-                c_bytes = content.encode("utf-8")
+                norm_content = _normalize_delivery_content(content)
+                c_bytes = norm_content.encode("utf-8")
                 if len(c_bytes) > MAX_CONTENT_BYTES:
                     return 413, {"error": "project_body_too_large"}
                 c_sha = _sha256_bytes(c_bytes)
 
-                # 先查严格幂等重放（即使已完成或复核结束也返回原回执）
+                # 先查严格幂等重放
                 prev = self.conn.execute(
                     "SELECT * FROM deliveries WHERE project_id = ? AND work_id = ? AND author_id = ? AND request_id = ?",
                     (pid, wid, actor["user_id"], req_id),
@@ -752,9 +1002,11 @@ class StandaloneV4App:
                     if (
                         prev["content_sha256"] != c_sha
                         or prev["config_sha256"] != cfg_sha
-                        or prev["kind"] != b.get("kind")
-                        or prev["input_fingerprint"] != b.get("input_fingerprint")
-                        or prev["evidence_level"] != b.get("evidence_level")
+                        or prev["kind"] != kind
+                        or prev["input_fingerprint"] != input_fp
+                        or prev["evidence_level"] != ev_level
+                        or prev["work_version"] != b.get("work_version")
+                        or prev["lease_epoch"] != b.get("lease_epoch")
                     ):
                         return 409, {"error": "request_id_conflict"}
                     return 200, {
@@ -772,13 +1024,9 @@ class StandaloneV4App:
                     }
 
                 w = self.conn.execute("SELECT * FROM works WHERE project_id = ? AND work_id = ?", (pid, wid)).fetchone()
-                if w is None:
-                    return 404, {"error": "project_resource_not_found"}
-                if actor["role"] == "prover" and actor.get("arm_id") and w["arm_id"] and w["arm_id"] != actor["arm_id"]:
+                if w is None or not self._arm_visible_to_prover(actor, w["arm_id"]):
                     return 404, {"error": "project_resource_not_found"}
                 st = self._effective_status(w, now)
-                if actor["role"] == "prover" and actor.get("arm_id") and w["arm_id"] and w["arm_id"] != actor["arm_id"]:
-                    return 403, {"error": "arm_isolation_forbidden"}
                 if (
                     st != "LEASED"
                     or w["holder_id"] != actor["user_id"]
@@ -791,16 +1039,22 @@ class StandaloneV4App:
 
                 did = f"del-{secrets.token_hex(6)}"
                 ver = int(w["work_version"])
-                self.conn.execute(
-                    "INSERT INTO deliveries (delivery_id, project_id, work_id, work_version, lease_epoch, version, request_id, kind, input_fingerprint, config_sha256, evidence_level, content, content_sha256, author_id, review_status, verification_status, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'unverified', ?)",
-                    (did, pid, wid, ver, int(w["lease_epoch"]), ver, req_id, str(b.get("kind", "")), str(b.get("input_fingerprint", "")), cfg_sha, str(b.get("evidence_level", "engine_candidate")), content, c_sha, actor["user_id"], now),
-                )
-                self.conn.execute(
-                    "UPDATE works SET status = 'SUBMITTED', holder_id = NULL, lease_expires_at = NULL, current_delivery_id = ? WHERE project_id = ? AND work_id = ?",
-                    (did, pid, wid),
-                )
-                self._add_event(pid, wid, "delivery", actor["user_id"], {"delivery_id": did, "content_sha256": c_sha})
+                submitted_ms = _now_ms()
+                claimed_ms = int(w["claimed_at_ms"]) if w["claimed_at_ms"] is not None else submitted_ms
+                elapsed_ms = max(0, submitted_ms - claimed_ms)
+                with self._tx():
+                    self.conn.execute(
+                        "INSERT INTO deliveries (delivery_id, project_id, work_id, work_version, lease_epoch, version, request_id, kind, input_fingerprint, config_sha256, evidence_level, content, content_sha256, author_id, review_status, verification_status, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'unverified', ?)",
+                        (did, pid, wid, ver, int(w["lease_epoch"]), ver, req_id, kind, input_fp, cfg_sha, ev_level, norm_content, c_sha, actor["user_id"], now),
+                    )
+                    self.conn.execute(
+                        "UPDATE works SET status = 'SUBMITTED', holder_id = NULL, lease_expires_at = NULL, "
+                        "current_delivery_id = ?, submitted_at_ms = ?, claim_to_submit_ms = ? "
+                        "WHERE project_id = ? AND work_id = ?",
+                        (did, submitted_ms, elapsed_ms, pid, wid),
+                    )
+                    self._add_event(pid, wid, "delivery", actor["user_id"], {"delivery_id": did, "content_sha256": c_sha, "claim_to_submit_ms": elapsed_ms})
                 return 200, {
                     "project_id": pid,
                     "work_id": wid,
@@ -813,11 +1067,14 @@ class StandaloneV4App:
                     "delivery_id": did,
                     "version": ver,
                     "content_sha256": c_sha,
+                    "claim_to_submit_ms": elapsed_ms,
                     "verification_status": "unverified",
                 }
 
             # GET /api/v4/projects/{p}/deliveries
             if method == "GET" and len(parts) == 2 and parts[1] == "deliveries":
+                if self._blind_window_blocks_reviewer(proj, actor):
+                    return 403, {"error": "blind_window_active"}
                 pp = page_params("pending")
                 if pp is None:
                     return 400, {"error": "invalid_project_query"}
@@ -826,12 +1083,16 @@ class StandaloneV4App:
                     r["work_id"]: (r["current_delivery_id"], r["status"])
                     for r in self.conn.execute("SELECT work_id, current_delivery_id, status FROM works WHERE project_id = ?", (pid,)).fetchall()
                 }
-                rows = self.conn.execute("SELECT * FROM deliveries WHERE project_id = ? ORDER BY delivery_id ASC", (pid,)).fetchall()
+                rows = self.conn.execute(
+                    "SELECT delivery_id, project_id, work_id, version, author_id, evidence_level, "
+                    "content_sha256, review_status, verification_status "
+                    "FROM deliveries WHERE project_id = ? ORDER BY delivery_id ASC",
+                    (pid,),
+                ).fetchall()
                 out_items = []
                 for d in rows:
                     if after is not None and d["delivery_id"] <= after:
                         continue
-                    # 多臂硬隔离：prover 只能看自己的交付物，不能偷看他臂作答
                     if actor["role"] == "prover" and d["author_id"] != actor["user_id"]:
                         continue
                     cur_did, wst = w_cur.get(d["work_id"], (None, ""))
@@ -857,6 +1118,8 @@ class StandaloneV4App:
 
             # GET /api/v4/projects/{p}/deliveries/{d}
             if method == "GET" and len(parts) == 3 and parts[1] == "deliveries":
+                if self._blind_window_blocks_reviewer(proj, actor):
+                    return 403, {"error": "blind_window_active"}
                 did = parts[2]
                 d = self.conn.execute("SELECT * FROM deliveries WHERE project_id = ? AND delivery_id = ?", (pid, did)).fetchone()
                 if d is None:
@@ -882,8 +1145,10 @@ class StandaloneV4App:
 
             # POST /api/v4/projects/{p}/deliveries/{d}/review
             if method == "POST" and len(parts) == 4 and parts[1] == "deliveries" and parts[3] == "review":
-                if not self._is_member(proj, actor["user_id"]) or actor["role"] not in ("planner", "admin"):
-                    return 403, {"error": "planner_required"}
+                if not self._is_member(proj, actor["user_id"]) or actor["role"] not in ("planner", "reviewer", "admin"):
+                    return 403, {"error": "reviewer_required"}
+                if self._blind_window_blocks_reviewer(proj, actor):
+                    return 403, {"error": "blind_window_active"}
                 did = parts[2]
                 d = self.conn.execute("SELECT * FROM deliveries WHERE project_id = ? AND delivery_id = ?", (pid, did)).fetchone()
                 if d is None:
@@ -907,22 +1172,22 @@ class StandaloneV4App:
                         }
                     return 409, {"error": "delivery_already_reviewed"}
 
-                # 永不自动晋升 verification_status="verified"
-                self.conn.execute(
-                    "UPDATE deliveries SET review_status = ?, reviewer_id = ?, review_note = ? WHERE delivery_id = ?",
-                    (decision, actor["user_id"], note, did),
-                )
-                if decision == "accepted":
+                with self._tx():
                     self.conn.execute(
-                        "UPDATE works SET status = 'ACCEPTED' WHERE project_id = ? AND work_id = ?",
-                        (pid, d["work_id"]),
+                        "UPDATE deliveries SET review_status = ?, reviewer_id = ?, review_note = ? WHERE delivery_id = ?",
+                        (decision, actor["user_id"], note, did),
                     )
-                else:
-                    self.conn.execute(
-                        "UPDATE works SET status = 'OPEN', work_version = work_version + 1 WHERE project_id = ? AND work_id = ?",
-                        (pid, d["work_id"]),
-                    )
-                self._add_event(pid, d["work_id"], "review", actor["user_id"], {"delivery_id": did, "decision": decision})
+                    if decision == "accepted":
+                        self.conn.execute(
+                            "UPDATE works SET status = 'ACCEPTED' WHERE project_id = ? AND work_id = ?",
+                            (pid, d["work_id"]),
+                        )
+                    else:
+                        self.conn.execute(
+                            "UPDATE works SET status = 'OPEN', work_version = work_version + 1 WHERE project_id = ? AND work_id = ?",
+                            (pid, d["work_id"]),
+                        )
+                    self._add_event(pid, d["work_id"], "review", actor["user_id"], {"delivery_id": did, "decision": decision})
                 return 200, {
                     "delivery_id": did,
                     "version": d["version"],
@@ -934,63 +1199,156 @@ class StandaloneV4App:
             return 404, {"error": "project_route_not_found"}
 
 
-def make_http_server(app: StandaloneV4App, *, host: str = "127.0.0.1", port: int = 18787) -> ThreadingHTTPServer:
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
+# ---------------------------------------------------------------------------
+# 导出与计时审计侧车
+# ---------------------------------------------------------------------------
 
-        def _reply(self, status: int, payload: dict[str, Any]) -> None:
-            raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Vary", "Authorization, Cookie")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+def _sanitize_nonneg_int(val: Any) -> int | None:
+    return val if _is_nonneg_int(val) else None
 
-        def _dispatch(self, method: str) -> None:
-            auth = self.headers.get("Authorization", "")
-            actor = app.authenticate(auth) if auth else None
-            body: dict[str, Any] | None = None
-            if method in ("POST", "PUT"):
-                if self.headers.get("Transfer-Encoding", "").strip().lower() == "chunked":
-                    self._reply(400, {"error": "unsupported_transfer_encoding"})
-                    return
-                cl_raw = self.headers.get("Content-Length", "0")
-                try:
-                    cl = int(cl_raw)
-                except ValueError:
-                    self._reply(400, {"error": "invalid_project_request"})
-                    return
-                if cl < 0:
-                    self._reply(400, {"error": "invalid_project_request"})
-                    return
-                if cl > MAX_BODY_BYTES:
-                    self._reply(413, {"error": "project_body_too_large"})
-                    return
-                raw_body = self.rfile.read(cl) if cl > 0 else b"{}"
-                try:
-                    body = json.loads(raw_body.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._reply(400, {"error": "invalid_project_json"})
-                    return
-                if not isinstance(body, dict):
-                    self._reply(400, {"error": "invalid_project_json"})
-                    return
-            status, payload = app.handle_request(method, self.path, actor, body)
-            self._reply(status, payload)
 
-        def do_GET(self) -> None:  # noqa: N802
-            self._dispatch("GET")
+def _parse_delivery_payload_to_response(
+    *,
+    item_id: str,
+    delivery_id: str,
+    raw_content: str,
+    fallback_model_id: str,
+    server_elapsed_ms: int | None,
+) -> tuple[dict[str, Any], int | None]:
+    """兼容 OnlineEngineWorker 包装与直接提交的 `pm-blind/response/v1`。"""
+    try:
+        doc = _loads_strict(raw_content)
+    except (ValueError, json.JSONDecodeError):
+        return (
+            {
+                "schema": "pm-blind/response/v1",
+                "item_id": item_id,
+                "status": "error",
+                "verdict": None,
+                "bridge": None,
+                "reason_code": None,
+                "explanation": f"invalid JSON delivery content ({delivery_id})",
+                "usage": {"model_id": fallback_model_id, "tokens_used": None, "tokens_estimated": None, "duration_ms": server_elapsed_ms},
+            },
+            None,
+        )
+    if not isinstance(doc, dict):
+        return (
+            {
+                "schema": "pm-blind/response/v1",
+                "item_id": item_id,
+                "status": "error",
+                "verdict": None,
+                "bridge": None,
+                "reason_code": None,
+                "explanation": f"delivery content must be a JSON object ({delivery_id})",
+                "usage": {"model_id": fallback_model_id, "tokens_used": None, "tokens_estimated": None, "duration_ms": server_elapsed_ms},
+            },
+            None,
+        )
 
-        def do_POST(self) -> None:  # noqa: N802
-            self._dispatch("POST")
+    # 形态 1：直接提交的标准 pm-blind/response/v1
+    if doc.get("schema") == "pm-blind/response/v1":
+        src = doc
+    # 形态 2：OnlineEngineWorker 包装（{"result": {...}}）
+    elif isinstance(doc.get("result"), dict):
+        src = doc["result"]
+    else:
+        src = doc
 
-        def do_PUT(self) -> None:  # noqa: N802
-            self._dispatch("PUT")
+    status = src.get("status")
+    if status not in VALID_STATUSES:
+        status = "answered"
 
-    return ThreadingHTTPServer((host, port), Handler)
+    usage_in = src.get("usage") if isinstance(src.get("usage"), dict) else {}
+    model_id = str(usage_in.get("model_id") or src.get("model_id") or fallback_model_id).strip() or fallback_model_id
+    tokens_used = _sanitize_nonneg_int(usage_in.get("tokens_used"))
+    tokens_est = _sanitize_nonneg_int(usage_in.get("tokens_estimated"))
+    client_duration_ms = _sanitize_nonneg_int(usage_in.get("duration_ms"))
+    if client_duration_ms is None:
+        client_duration_ms = _sanitize_nonneg_int(src.get("duration_ms"))
+    eff_duration_ms = client_duration_ms if client_duration_ms is not None else server_elapsed_ms
+
+    usage_obj = {
+        "model_id": model_id,
+        "tokens_used": tokens_used,
+        "tokens_estimated": tokens_est,
+        "duration_ms": eff_duration_ms,
+    }
+    explanation = str(src.get("explanation") or f"exported from standalone v4 server ({delivery_id})")
+
+    if status != "answered":
+        return (
+            {
+                "schema": "pm-blind/response/v1",
+                "item_id": item_id,
+                "status": status,
+                "verdict": None,
+                "bridge": None,
+                "reason_code": None,
+                "explanation": explanation,
+                "usage": usage_obj,
+            },
+            client_duration_ms,
+        )
+
+    bridge = src.get("bridge")
+    verdict = src.get("verdict")
+    if verdict not in ("derivable", "not_derivable"):
+        if isinstance(bridge, dict) and bridge.get("premises") and bridge.get("conclusion"):
+            verdict = "derivable"
+        else:
+            # 不猜测缺失 verdict，直接标记为 error 以防污染计分
+            return (
+                {
+                    "schema": "pm-blind/response/v1",
+                    "item_id": item_id,
+                    "status": "error",
+                    "verdict": None,
+                    "bridge": None,
+                    "reason_code": None,
+                    "explanation": f"missing or invalid verdict in delivery ({delivery_id})",
+                    "usage": usage_obj,
+                },
+                client_duration_ms,
+            )
+
+    if verdict == "derivable":
+        norm_bridge = (
+            {"premises": bridge.get("premises"), "conclusion": bridge.get("conclusion")}
+            if isinstance(bridge, dict)
+            else None
+        )
+        return (
+            {
+                "schema": "pm-blind/response/v1",
+                "item_id": item_id,
+                "status": "answered",
+                "verdict": "derivable",
+                "bridge": norm_bridge,
+                "reason_code": None,
+                "explanation": explanation,
+                "usage": usage_obj,
+            },
+            client_duration_ms,
+        )
+
+    rc = src.get("reason_code")
+    if rc not in VALID_REASON_CODES:
+        rc = "other"
+    return (
+        {
+            "schema": "pm-blind/response/v1",
+            "item_id": item_id,
+            "status": "answered",
+            "verdict": "not_derivable",
+            "bridge": None,
+            "reason_code": rc,
+            "explanation": explanation,
+            "usage": usage_obj,
+        },
+        client_duration_ms,
+    )
 
 
 def export_arm_responses(
@@ -1002,13 +1360,22 @@ def export_arm_responses(
     system_id: str,
     out_path: Path,
     model_id: str = "unspecified-model",
+    allow_in_git: bool = False,
 ) -> dict[str, Any]:
-    """将指定臂的最新交付物导出为标准 `pm-blind/responses/v1` `responses.json`。"""
-    conn = _init_db(db_path)
+    """将指定臂的最新有效交付物导出为 `pm-blind/responses/v1` 及计时审计侧车文件。"""
+    if not allow_in_git:
+        assert_not_in_git_dir(out_path)
+    conn = _init_db(db_path, readonly=True)
     try:
+        arm_users = {
+            r["user_id"]
+            for r in conn.execute("SELECT user_id FROM users WHERE role = 'prover' AND arm_id = ?", (arm_id,)).fetchall()
+        }
         rows = conn.execute(
             """
-            SELECT w.item_id, w.current_delivery_id, d.content, d.author_id
+            SELECT w.item_id, w.status AS work_status, w.current_delivery_id,
+                   w.claimed_at_ms, w.submitted_at_ms, w.claim_to_submit_ms,
+                   d.content, d.author_id, d.review_status
             FROM works w
             LEFT JOIN deliveries d ON w.current_delivery_id = d.delivery_id
             WHERE w.project_id = ? AND w.arm_id = ?
@@ -1020,11 +1387,20 @@ def export_arm_responses(
         conn.close()
 
     responses: list[dict[str, Any]] = []
+    timing_rows: list[dict[str, Any]] = []
     for r in rows:
         iid = r["item_id"]
         if not iid:
             continue
-        if r["content"] is None:
+        srv_ms = int(r["claim_to_submit_ms"]) if r["claim_to_submit_ms"] is not None else None
+        # 排除：未提交、被 needs_revision 退回后未重交的旧交付、或异常跨作者交付
+        if (
+            r["content"] is None
+            or r["work_status"] not in ("SUBMITTED", "ACCEPTED")
+            or r["review_status"] == "needs_revision"
+            or (arm_users and r["author_id"] not in arm_users)
+        ):
+            reason = "needs_revision_unresubmitted" if r["review_status"] == "needs_revision" else "not_submitted"
             responses.append(
                 {
                     "schema": "pm-blind/response/v1",
@@ -1033,40 +1409,29 @@ def export_arm_responses(
                     "verdict": None,
                     "bridge": None,
                     "reason_code": None,
-                    "explanation": "未在截止前提交交付物",
-                    "usage": {"model_id": model_id, "tokens_used": None, "tokens_estimated": None, "duration_ms": 0},
+                    "explanation": f"未在截止前提交有效交付物 ({reason})",
+                    "usage": {"model_id": model_id, "tokens_used": None, "tokens_estimated": None, "duration_ms": srv_ms},
                 }
             )
+            timing_rows.append({"item_id": iid, "delivery_id": r["current_delivery_id"], "status": "timeout", "client_duration_ms": None, "server_claim_to_submit_ms": srv_ms})
             continue
-        doc = json.loads(r["content"])
-        res = doc.get("result") if isinstance(doc, dict) else {}
-        bridge = res.get("bridge") if isinstance(res, dict) else None
-        verdict = res.get("verdict") if isinstance(res, dict) else None
-        if verdict not in ("derivable", "not_derivable"):
-            verdict = "derivable" if isinstance(bridge, dict) and bridge.get("premises") and bridge.get("conclusion") else "not_derivable"
-        reason_code = res.get("reason_code") if verdict == "not_derivable" else None
-        if verdict == "not_derivable" and not reason_code:
-            reason_code = "other"
-        usage_in = res.get("usage") if isinstance(res.get("usage"), dict) else {}
-        responses.append(
+
+        resp_obj, client_ms = _parse_delivery_payload_to_response(
+            item_id=iid,
+            delivery_id=str(r["current_delivery_id"]),
+            raw_content=str(r["content"]),
+            fallback_model_id=model_id,
+            server_elapsed_ms=srv_ms,
+        )
+        responses.append(resp_obj)
+        timing_rows.append(
             {
-                "schema": "pm-blind/response/v1",
                 "item_id": iid,
-                "status": "answered",
-                "verdict": verdict,
-                "bridge": bridge if verdict == "derivable" else None,
-                "reason_code": reason_code,
-                "explanation": str(res.get("explanation") or f"exported from standalone v4 server ({r['current_delivery_id']})"),
-                "usage": {
-                    "model_id": str(usage_in.get("model_id") or model_id),
-                    "tokens_used": usage_in.get("tokens_used"),
-                    "tokens_estimated": usage_in.get("tokens_estimated"),
-                    "duration_ms": (
-                        res.get("duration_ms")
-                        if _is_exact_int(res.get("duration_ms"))
-                        else (usage_in.get("duration_ms") if _is_exact_int(usage_in.get("duration_ms")) else None)
-                    ),
-                },
+                "delivery_id": r["current_delivery_id"],
+                "status": resp_obj["status"],
+                "client_duration_ms": client_ms,
+                "server_claim_to_submit_ms": srv_ms,
+                "tokens_used": resp_obj["usage"]["tokens_used"],
             }
         )
 
@@ -1078,11 +1443,562 @@ def export_arm_responses(
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(out_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-    return {"out_path": str(out_path), "arm_id": arm_id, "count": len(responses)}
+
+    audit_path = out_path.with_name(out_path.stem + ".timing_audit.json")
+    audit_doc = {
+        "schema": TIMING_AUDIT_SCHEMA,
+        "project_id": project_id,
+        "arm_id": arm_id,
+        "run_id": run_id,
+        "system_id": system_id,
+        "note": "对比客户端自报 duration_ms 与服务端 claim_to_submit_ms，仅供反作弊复核；tokens_used 仍须以调用方真实日志为准。",
+        "items": timing_rows,
+    }
+    audit_path.write_text(json.dumps(audit_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    return {
+        "out_path": str(out_path),
+        "timing_audit_path": str(audit_path),
+        "arm_id": arm_id,
+        "count": len(responses),
+    }
+
+
+# ---------------------------------------------------------------------------
+# MCP 协议层（支持 stdio 与 HTTP POST /mcp）
+# ---------------------------------------------------------------------------
+
+def _lint_single_response(response_obj: dict[str, Any], pack_doc: dict[str, Any] | None) -> dict[str, Any]:
+    from benchmarks.blind.blindlib.validate import validate_instance
+    from benchmarks.blind.tools import bridge_lint
+
+    schema_errs = validate_instance(response_obj, "response.schema.json")
+    iid = str(response_obj.get("item_id") or "")
+    syn_pack = pack_doc if isinstance(pack_doc, dict) else {"items": [{"item_id": iid, "task": {"question_id": "bridge-v1", "question": "", "goal": "", "context": []}}]}
+    lint_doc = {"schema": "pm-blind/responses/v1", "run_id": "mcp-lint", "system_id": "mcp-lint", "responses": [response_obj]}
+    lint = bridge_lint.lint_responses(syn_pack, lint_doc)
+    # 过滤掉仅因单题预检而产生的其余题目 missing_item_response 警告
+    warnings = [w for w in lint["warnings"] if w.get("code") != "missing_item_response"]
+    errors = list(lint["errors"])
+    for se in schema_errs:
+        errors.append({"item_id": iid or "*", "field": "schema", "code": "schema_validation_error", "message": se})
+    return {
+        "ok": not errors,
+        "strict_ok": not errors and not warnings,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def _mcp_tools_spec() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "pm725_list_items",
+            "description": "列出当前身份所属臂的全部盲题工单（状态/版本号/是否已提交，严格隔离他臂）。",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": "pm725_claim_item",
+            "description": "认领指定 item_id 的盲题工单，启动服务端毫秒级计时并返回公开题面 task 与裸命题格式规范。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["item_id"],
+                "properties": {"item_id": {"type": "string", "minLength": 1}},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_lint_response",
+            "description": "提交前无副作用预检单题 pm-blind/response/v1 JSON（校验 schema 与裸命题剥离规则，不锁定工单）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["response"],
+                "properties": {
+                    "response": {"type": "object"},
+                    "strict": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_submit_response",
+            "description": "校验并一次性锁定提交单题作答（先做 schema + bridge_lint 预检：格式不合规则拒收且不锁单；合规后原子写入 SUBMITTED 不可撤回）。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["item_id", "response"],
+                "properties": {
+                    "item_id": {"type": "string", "minLength": 1},
+                    "response": {"type": "object"},
+                    "request_id": {"type": "string"},
+                    "strict": {"type": "boolean", "default": True},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_get_arm_status",
+            "description": "查看当前臂的脱敏进度与未提交题号列表（不暴露其他臂状态）。",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": "pm725_export_and_freeze_arm",
+            "description": "一键导出本臂标准 responses.json + timing_audit.json；若服务端挂载了公开 pack.json 则同步执行 freeze 生成 frozen.json 与 SHA-256。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id", "system_id"],
+                "properties": {
+                    "run_id": {"type": "string", "minLength": 1},
+                    "system_id": {"type": "string", "minLength": 1},
+                    "model_id": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def _mcp_text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+        "isError": is_error,
+    }
+
+
+def _mcp_call_tool(
+    app: StandaloneV4App,
+    actor: dict[str, Any],
+    *,
+    project_id: str,
+    name: str,
+    arguments: dict[str, Any],
+    pack_doc: dict[str, Any] | None = None,
+    export_dir: Path | None = None,
+) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return _mcp_text_result({"error": "invalid_arguments"}, is_error=True)
+
+    if name == "pm725_list_items":
+        st, data = app.handle_request("GET", f"/api/v4/projects/{project_id}/work?limit=50", actor, None)
+        if st != 200:
+            return _mcp_text_result({"http_status": st, **data}, is_error=True)
+        return _mcp_text_result({"project_id": project_id, "arm_id": actor.get("arm_id"), "items": data["items"], "format_notice": BARE_PROP_NOTICE})
+
+    if name == "pm725_get_arm_status":
+        st, sb = app.handle_get_scoreboard(project_id, actor)
+        if st != 200:
+            return _mcp_text_result({"http_status": st, **sb}, is_error=True)
+        st_w, wdata = app.handle_request("GET", f"/api/v4/projects/{project_id}/work?limit=50", actor, None)
+        pending = [w["item_id"] for w in (wdata.get("items") or []) if w["status"] in ("OPEN", "LEASED")] if st_w == 200 else []
+        return _mcp_text_result({**sb, "pending_item_ids": pending})
+
+    if name == "pm725_claim_item":
+        if actor["role"] != "prover" or not actor.get("arm_id"):
+            return _mcp_text_result({"error": "prover_required"}, is_error=True)
+        iid = str(arguments.get("item_id") or "").strip()
+        if not iid:
+            return _mcp_text_result({"error": "missing_item_id"}, is_error=True)
+        wid = f"{actor['arm_id']}__{iid}"
+        st_w, w = app.handle_request("GET", f"/api/v4/projects/{project_id}/work/{wid}", actor, None)
+        if st_w != 200:
+            return _mcp_text_result({"http_status": st_w, **w}, is_error=True)
+        if w["status"] == "OPEN":
+            st_c, claimed = app.handle_request(
+                "POST",
+                f"/api/v4/projects/{project_id}/work/{wid}/claim",
+                actor,
+                {"work_version": w["work_version"], "expected_epoch": w["lease_epoch"]},
+            )
+            if st_c != 200:
+                return _mcp_text_result({"http_status": st_c, **claimed}, is_error=True)
+            st_w, w = app.handle_request("GET", f"/api/v4/projects/{project_id}/work/{wid}", actor, None)
+        return _mcp_text_result(
+            {
+                "project_id": project_id,
+                "work_id": wid,
+                "item_id": iid,
+                "arm_id": actor["arm_id"],
+                "status": w["status"],
+                "work_version": w["work_version"],
+                "lease_epoch": w["lease_epoch"],
+                "claimed_at_ms": w.get("claimed_at_ms"),
+                "task": w["spec"]["task"],
+                "format_notice": BARE_PROP_NOTICE,
+            }
+        )
+
+    if name == "pm725_lint_response":
+        resp_obj = arguments.get("response")
+        if not isinstance(resp_obj, dict):
+            return _mcp_text_result({"error": "response_must_be_object"}, is_error=True)
+        strict = bool(arguments.get("strict", True))
+        report = _lint_single_response(resp_obj, pack_doc)
+        passed = report["strict_ok"] if strict else report["ok"]
+        return _mcp_text_result(report, is_error=not passed)
+
+    if name == "pm725_submit_response":
+        if actor["role"] != "prover" or not actor.get("arm_id"):
+            return _mcp_text_result({"error": "prover_required"}, is_error=True)
+        iid = str(arguments.get("item_id") or "").strip()
+        resp_obj = arguments.get("response")
+        strict = bool(arguments.get("strict", True))
+        if not iid or not isinstance(resp_obj, dict):
+            return _mcp_text_result({"error": "invalid_submit_arguments"}, is_error=True)
+        if resp_obj.get("item_id") != iid:
+            return _mcp_text_result({"error": "item_id_mismatch", "expected": iid, "got": resp_obj.get("item_id")}, is_error=True)
+
+        wid = f"{actor['arm_id']}__{iid}"
+        st_w, w = app.handle_request("GET", f"/api/v4/projects/{project_id}/work/{wid}", actor, None)
+        if st_w != 200:
+            return _mcp_text_result({"http_status": st_w, **w}, is_error=True)
+
+        # 若客户端未填 duration_ms，先用服务端 claim -> submit 实测毫秒数填充，再做 strict 预检
+        resp_to_store = json.loads(_canonical(resp_obj))
+        now_ms = _now_ms()
+        claimed_ms = int(w["claimed_at_ms"]) if w.get("claimed_at_ms") is not None else now_ms
+        srv_elapsed = max(0, now_ms - claimed_ms)
+        if isinstance(resp_to_store.get("usage"), dict) and resp_to_store["usage"].get("duration_ms") is None:
+            resp_to_store["usage"]["duration_ms"] = srv_elapsed
+
+        # 预检先于锁单：格式错误绝不消耗工单机会
+        lint = _lint_single_response(resp_to_store, pack_doc)
+        if (strict and not lint["strict_ok"]) or (not lint["ok"]):
+            return _mcp_text_result(
+                {"error": "lint_failed_work_not_locked", "lint": lint, "hint": "请修复格式/剥离标签后重新调用 pm725_submit_response"},
+                is_error=True,
+            )
+
+        if w["status"] == "OPEN":
+            st_c, c_res = app.handle_request(
+                "POST",
+                f"/api/v4/projects/{project_id}/work/{wid}/claim",
+                actor,
+                {"work_version": w["work_version"], "expected_epoch": w["lease_epoch"]},
+            )
+            if st_c != 200:
+                return _mcp_text_result({"http_status": st_c, **c_res}, is_error=True)
+            work_ver = c_res["work_version"]
+            epoch = c_res["lease_epoch"]
+        elif w["status"] == "LEASED" and w.get("holder_id") == actor["user_id"]:
+            work_ver = w["work_version"]
+            epoch = w["lease_epoch"]
+        else:
+            return _mcp_text_result({"error": "work_already_locked_or_unavailable", "status": w["status"]}, is_error=True)
+
+        content_str = json.dumps(resp_to_store, ensure_ascii=False, indent=2) + "\n"
+        cfg_sha = _sha256_text(content_str)
+        req_id = str(arguments.get("request_id") or f"mcp-{actor['arm_id']}-{iid}-v{work_ver}-e{epoch}")
+        st_d, receipt = app.handle_request(
+            "POST",
+            f"/api/v4/projects/{project_id}/work/{wid}/deliveries",
+            actor,
+            {
+                "work_version": work_ver,
+                "lease_epoch": epoch,
+                "request_id": req_id,
+                "kind": "bridge_candidate",
+                "input_fingerprint": f"sha256:{cfg_sha}",
+                "config_sha256": cfg_sha,
+                "evidence_level": "mcp_blind_response",
+                "content": content_str,
+            },
+        )
+        if st_d != 200:
+            return _mcp_text_result({"http_status": st_d, **receipt}, is_error=True)
+        return _mcp_text_result({"ok": True, "locked": True, "item_id": iid, "receipt": receipt})
+
+    if name == "pm725_export_and_freeze_arm":
+        if actor["role"] != "prover" or not actor.get("arm_id"):
+            return _mcp_text_result({"error": "prover_required"}, is_error=True)
+        if export_dir is None:
+            return _mcp_text_result({"error": "export_dir_not_configured"}, is_error=True)
+        run_id = _validate_id("run_id", arguments.get("run_id"))
+        system_id = _validate_id("system_id", arguments.get("system_id"))
+        model_id = str(arguments.get("model_id") or "unspecified-model")
+        arm_dir = export_dir / str(actor["arm_id"])
+        out_resp = arm_dir / "responses.json"
+        exp = export_arm_responses(
+            db_path=app.db_path,
+            project_id=project_id,
+            arm_id=str(actor["arm_id"]),
+            run_id=run_id,
+            system_id=system_id,
+            out_path=out_resp,
+            model_id=model_id,
+            allow_in_git=False,
+        )
+        result: dict[str, Any] = {**exp}
+        if pack_doc is not None:
+            from benchmarks.blind.blindlib.canonical import digest_obj
+            from benchmarks.blind.blindlib.freeze import freeze_responses
+
+            resp_doc = _loads_strict(out_resp.read_text(encoding="utf-8"))
+            frozen = freeze_responses(resp_doc, pack_doc)
+            frozen_path = arm_dir / "frozen.json"
+            frozen_path.write_text(json.dumps(frozen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+            result.update(
+                {
+                    "frozen_path": str(frozen_path),
+                    "responses_sha256": frozen["responses_sha256"],
+                    "frozen_sha256": digest_obj(frozen),
+                    "frozen_file_sha256": _sha256_bytes(frozen_path.read_bytes()),
+                    "pack_sha256": frozen["pack_sha256"],
+                    "response_count": frozen["response_count"],
+                }
+            )
+        return _mcp_text_result(result)
+
+    return _mcp_text_result({"error": f"unknown_tool: {name}"}, is_error=True)
+
+
+def handle_mcp_rpc(
+    app: StandaloneV4App,
+    actor: dict[str, Any],
+    msg: dict[str, Any],
+    *,
+    project_id: str,
+    pack_doc: dict[str, Any] | None = None,
+    export_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """处理单条 JSON-RPC 2.0 MCP 消息；通知（无 id）返回 None。"""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        return {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None, "error": {"code": -32600, "message": "Invalid Request"}}
+    rid = msg.get("id")
+    method = msg["method"]
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if "id" not in msg:
+        return None
+    if method == "initialize":
+        proto = str(params.get("protocolVersion") or MCP_DEFAULT_PROTOCOL)
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": _mcp_tools_spec()}}
+    if method == "tools/call":
+        tname = str(params.get("name") or "")
+        targs = params.get("arguments") or {}
+        try:
+            res = _mcp_call_tool(
+                app,
+                actor,
+                project_id=project_id,
+                name=tname,
+                arguments=targs,
+                pack_doc=pack_doc,
+                export_dir=export_dir,
+            )
+            return {"jsonrpc": "2.0", "id": rid, "result": res}
+        except Exception as exc:  # noqa: BLE001
+            return {"jsonrpc": "2.0", "id": rid, "result": _mcp_text_result({"error": "tool_internal_error", "type": type(exc).__name__}, is_error=True)}
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def _read_stdio_message(stdin_buf: Any) -> tuple[dict[str, Any] | None, str]:
+    """自动识别行分隔 JSON-RPC 与 LSP `Content-Length:` 帧格式。"""
+    while True:
+        line = stdin_buf.readline()
+        if not line:
+            return None, "line"
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            while True:
+                hdr = stdin_buf.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stdin_buf.read(length)
+            if not body:
+                return None, "framed"
+            return _loads_strict(body.decode("utf-8")), "framed"
+        return _loads_strict(stripped.decode("utf-8")), "line"
+
+
+def _write_stdio_message(stdout_buf: Any, obj: dict[str, Any], mode: str) -> None:
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if mode == "framed":
+        stdout_buf.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    else:
+        stdout_buf.write(raw + b"\n")
+    stdout_buf.flush()
+
+
+def run_mcp_stdio(
+    *,
+    data_dir: Path,
+    project_id: str,
+    raw_token: str,
+    pack_path: Path | None = None,
+    export_dir: Path | None = None,
+    allow_in_git: bool = False,
+) -> int:
+    if not allow_in_git:
+        assert_not_in_git_dir(data_dir)
+        if export_dir is not None:
+            assert_not_in_git_dir(export_dir)
+    pack_doc = _validate_seed_pack(pack_path) if pack_path is not None else None
+    app = StandaloneV4App(data_dir / "state.sqlite3")
+    try:
+        actor = app.authenticate_raw_token(raw_token)
+        if actor is None:
+            print("MCP auth failed: invalid token", file=sys.stderr)
+            return 2
+        eff_export = export_dir or (data_dir / "export")
+        stdin_buf = sys.stdin.buffer
+        stdout_buf = sys.stdout.buffer
+        while True:
+            try:
+                msg, mode = _read_stdio_message(stdin_buf)
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                _write_stdio_message(stdout_buf, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}, "line")
+                continue
+            if msg is None:
+                break
+            resp = handle_mcp_rpc(app, actor, msg, project_id=project_id, pack_doc=pack_doc, export_dir=eff_export)
+            if resp is not None:
+                _write_stdio_message(stdout_buf, resp, mode)
+    finally:
+        app.close()
+    return 0
+
+
+def make_http_server(
+    app: StandaloneV4App,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 18787,
+    project_id: str = "pm725-online-e1",
+    pack_doc: dict[str, Any] | None = None,
+    export_dir: Path | None = None,
+) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _reply(self, status: int, payload: dict[str, Any], *, head_only: bool = False) -> None:
+            raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Vary", "Authorization, Cookie")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+        def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+            te = self.headers.get("Transfer-Encoding", "").strip()
+            if te:
+                return None, (400, {"error": "unsupported_transfer_encoding"})
+            cl_vals = self.headers.get_all("Content-Length") or []
+            if len(cl_vals) > 1:
+                return None, (400, {"error": "invalid_project_request"})
+            cl_raw = cl_vals[0] if cl_vals else "0"
+            try:
+                cl = int(cl_raw)
+            except ValueError:
+                return None, (400, {"error": "invalid_project_request"})
+            if cl < 0:
+                return None, (400, {"error": "invalid_project_request"})
+            if cl > MAX_BODY_BYTES:
+                return None, (413, {"error": "project_body_too_large"})
+            raw_body = self.rfile.read(cl) if cl > 0 else b"{}"
+            try:
+                body = _loads_strict(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                return None, (400, {"error": "invalid_project_json"})
+            if not isinstance(body, dict):
+                return None, (400, {"error": "invalid_project_json"})
+            return body, None
+
+        def _dispatch(self, method: str) -> None:
+            try:
+                auth = self.headers.get("Authorization", "")
+                actor = app.authenticate(auth) if auth else None
+                parsed = urllib.parse.urlsplit(self.path)
+
+                if method == "POST" and parsed.path == "/mcp":
+                    if actor is None:
+                        self._reply(401, {"error": "unauthorized"})
+                        return
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._reply(err[0], err[1])
+                        return
+                    rpc_resp = handle_mcp_rpc(
+                        app,
+                        actor,
+                        body or {},
+                        project_id=project_id,
+                        pack_doc=pack_doc,
+                        export_dir=export_dir,
+                    )
+                    if rpc_resp is None:
+                        self.send_response(202)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._reply(200, rpc_resp)
+                    return
+
+                body = None
+                if method in ("POST", "PUT"):
+                    body, err = self._read_json_body()
+                    if err is not None:
+                        self._reply(err[0], err[1])
+                        return
+                status, payload = app.handle_request(method, self.path, actor, body)
+                self._reply(status, payload, head_only=(method == "HEAD"))
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception:  # noqa: BLE001
+                self._reply(500, {"error": "internal_error"})
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._dispatch("HEAD")
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            try:
+                self.send_response(204)
+                self.send_header("Allow", "GET, HEAD, POST, PUT, OPTIONS")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._dispatch("PUT")
+
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    return srv
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="独立隔离的 ProofMesh v4 联网测试服务（零侵入正式服与 Staging）")
+    parser = argparse.ArgumentParser(description="独立隔离的 ProofMesh v4 / MCP 双模盲测服务（零侵入正式服与 Staging）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_init = sub.add_parser("init", help="在仓外目录初始化 SQLite 库、多角色 Token 文件与可选公开盲包工单")
@@ -1090,15 +2006,26 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--project-id", default="pm725-online-e1")
     p_init.add_argument("--seed-pack", type=Path)
     p_init.add_argument("--arms", default="arm_a,arm_b,arm_c")
+    p_init.add_argument("--blind-window", action="store_true", help="启用盲窗门禁：submitting 阶段禁止 reviewer 查阅交付正文或提前退回")
     p_init.add_argument("--force", action="store_true", help="显式允许覆盖已初始化的数据目录")
 
-    p_srv = sub.add_parser("serve", help="启动独立多线程 HTTP v4 测试服务")
+    p_srv = sub.add_parser("serve", help="启动独立多线程 HTTP v4 + POST /mcp 测试服务")
     p_srv.add_argument("--data-dir", required=True, type=Path)
+    p_srv.add_argument("--project-id", default="pm725-online-e1")
+    p_srv.add_argument("--pack", type=Path, help="可选：挂载公开 pack.json 供 MCP 预检与冻结使用")
+    p_srv.add_argument("--export-dir", type=Path, help="可选：MCP 导出目录（必须在 Git 外）")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=18787)
     p_srv.add_argument("--lease-ttl-secs", type=int, default=DEFAULT_LEASE_TTL_SECS)
 
-    p_exp = sub.add_parser("export-responses", help="导出指定臂的 responses.json")
+    p_mcp = sub.add_parser("mcp-stdio", help="以标准 MCP stdio 模式启动（直挂 Codex/Claude Code/Antigravity/Cursor）")
+    p_mcp.add_argument("--data-dir", required=True, type=Path)
+    p_mcp.add_argument("--project-id", default="pm725-online-e1")
+    p_mcp.add_argument("--token-file", type=Path, help="单角色隔离 Token 文件路径（优先于环境变量）")
+    p_mcp.add_argument("--pack", type=Path, help="可选：挂载公开 pack.json 供预检与冻结使用")
+    p_mcp.add_argument("--export-dir", type=Path, help="可选：导出目录（必须在 Git 外）")
+
+    p_exp = sub.add_parser("export-responses", help="导出指定臂的 responses.json 与 timing_audit.json")
     p_exp.add_argument("--data-dir", required=True, type=Path)
     p_exp.add_argument("--project-id", default="pm725-online-e1")
     p_exp.add_argument("--arm", required=True)
@@ -1116,14 +2043,25 @@ def main(argv: list[str] | None = None) -> int:
             seed_pack_path=args.seed_pack,
             arms=arms,
             force=bool(args.force),
+            blind_window=bool(args.blind_window),
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "serve":
         assert_not_in_git_dir(args.data_dir)
+        eff_export = args.export_dir or (args.data_dir / "export")
+        assert_not_in_git_dir(eff_export)
+        pack_doc = _validate_seed_pack(args.pack) if args.pack is not None else None
         app = StandaloneV4App(args.data_dir / "state.sqlite3", lease_ttl_secs=args.lease_ttl_secs)
-        srv = make_http_server(app, host=args.host, port=args.port)
-        print(json.dumps({"listening": f"http://{args.host}:{args.port}", "data_dir": str(args.data_dir), "isolated": True}))
+        srv = make_http_server(
+            app,
+            host=args.host,
+            port=args.port,
+            project_id=args.project_id,
+            pack_doc=pack_doc,
+            export_dir=eff_export,
+        )
+        print(json.dumps({"listening": f"http://{args.host}:{args.port}", "mcp_endpoint": f"http://{args.host}:{args.port}/mcp", "data_dir": str(args.data_dir), "isolated": True}), flush=True)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
@@ -1132,6 +2070,22 @@ def main(argv: list[str] | None = None) -> int:
             srv.server_close()
             app.close()
         return 0
+    if args.cmd == "mcp-stdio":
+        tok_file = args.token_file or (Path(os.environ["PM725_MCP_TOKEN_FILE"]) if os.environ.get("PM725_MCP_TOKEN_FILE") else None)
+        if tok_file is not None:
+            raw_token = tok_file.read_text(encoding="utf-8").strip()
+        else:
+            raw_token = os.environ.get("PM725_MCP_TOKEN", "").strip()
+        if not raw_token:
+            print("missing token: pass --token-file or set PM725_MCP_TOKEN_FILE / PM725_MCP_TOKEN", file=sys.stderr)
+            return 2
+        return run_mcp_stdio(
+            data_dir=args.data_dir,
+            project_id=args.project_id,
+            raw_token=raw_token,
+            pack_path=args.pack,
+            export_dir=args.export_dir,
+        )
     if args.cmd == "export-responses":
         summary = export_arm_responses(
             db_path=args.data_dir / "state.sqlite3",
