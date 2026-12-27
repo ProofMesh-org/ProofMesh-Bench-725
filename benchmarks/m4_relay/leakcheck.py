@@ -1,0 +1,114 @@
+"""Fail closed on unscannable material, including deleted loose Git objects."""
+
+from __future__ import annotations
+
+import re
+import stat
+import unicodedata
+import zlib
+from pathlib import Path
+from urllib.parse import unquote
+
+from benchmarks.blind.blindlib.leakcheck import bundle_terms
+from benchmarks.blind.blindlib.seal import check_bundle_against_commitment
+
+from .schema import require, strings
+
+FORBIDDEN = re.compile(
+    r"(?<![a-z])a[\W_]*t[\W_]*g(?![a-z])|open[\W_]*ai[\W_]*math"
+    r"|(?:family|家族)[\W_]*38[2-6](?!\d)|f[\W_]*u[\W_]*z[\W_]*e[\W_]*y[\W_]*a[\W_]*m"
+    r"|(?:blind[\W_]*)?(?:answer[\W_]*key|gold[\W_]*answer|standard[\W_]*answer)"
+    r"|blind[\W_]*(?:test[\W_]*)?(?:answer|solution)|sealed[\W_]*bundle|标准答案|盲测答案"
+    r'|["\'](?:answer|proof_body|order_seed)["\']\s*:'
+)
+CHAT = re.compile(
+    r"""["']?role["']?\s*:\s*["'](?:assistant|user|system|developer)["']"""
+    r"|(?:chat|conversation)[\W_]*(?:history|transcript)|<\|im_start\|>|<\|assistant\|>"
+    r"|(?:^|/)(?:\.codex|\.claude|\.chatgpt|chats?|transcripts?)(?:[./]|$)"
+    r"|(?:^|\s)(?:assistant|user|system|developer)\s*:"
+)
+UNICODE_ESCAPE = re.compile(r"\\(?:u([\da-fA-F]{4})|x([\da-fA-F]{2}))")
+
+
+def normalized(s: str) -> str:
+    if s.isascii():
+        return s
+    s = unicodedata.normalize("NFKC", s)
+    return "".join(c for c in s if unicodedata.category(c) != "Cf")
+
+
+def folded(s: str) -> str:
+    s = UNICODE_ESCAPE.sub(lambda m: chr(int(m[1] or m[2], 16)), unquote(s))
+    return " ".join(normalized(s).casefold().split())
+
+
+def deny_terms(answers: list[str], bundle: dict | None, commitment: dict | None) -> list[str]:
+    terms = set(strings(answers))
+    if bundle is not None or commitment is not None:
+        require(bundle and commitment and not check_bundle_against_commitment(bundle, commitment),
+                "sealed bundle commitment mismatch")
+        terms.update(term for pairs in bundle_terms(bundle).values() for _, term in pairs)
+    require(terms and all(folded(t) for t in terms), "a private answer list or sealed blind set is required")
+    return sorted({folded(t) for t in terms})
+
+
+def scan_text(s: str, terms: list[str], *, chat: bool = True) -> None:
+    # Never echo a matched answer (even when the match is in a filename).
+    body = folded(s)
+    require("\x00" not in s and not FORBIDDEN.search(body), "leakcheck: prohibited or binary material")
+    require(not chat or not CHAT.search(body), "leakcheck: chat history")
+    require(not any(t in body for t in terms), "leakcheck: custodian exclusion")
+
+
+def files(root: Path, *, terms: list[str] | None = None, chat: bool = True):
+    """Reject all link and special file types before copying, reading or hashing."""
+    require(stat.S_ISDIR(root.lstat().st_mode), "expected a real directory")
+    for p in sorted(root.iterdir()):
+        if terms is not None:
+            scan_text(p.name, terms, chat=chat)
+        st = p.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            yield from files(p, terms=terms, chat=chat)
+        else:
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "links and special files forbidden")
+            yield p
+
+
+def git_text(rel: str, raw: bytes) -> bytes:
+    # B repositories are initialized without templates, remotes, filters or packing.
+    if rel == ".git/index":
+        require(raw.startswith(b"DIRC"), "invalid Git index")
+        return re.sub(rb"[^\x20-\x7e]+", b" ", raw)
+    if re.fullmatch(r"\.git/objects/[0-9a-f]{2}/[0-9a-f]{38}", rel):
+        obj = zlib.decompressobj()
+        data = obj.decompress(raw) + obj.flush()
+        require(obj.eof and not obj.unused_data, "invalid Git object")
+        header, _, body = data.partition(b"\0")
+        kind, size = header.split()
+        require(int(size) == len(body), "invalid Git object size")
+        if kind == b"tree":
+            names = []
+            while body:
+                name, _, tail = body.partition(b"\0")
+                require(len(tail) >= 20 and name.split()[0] in (b"100644", b"100755", b"40000"),
+                        "unsafe Git tree")
+                names.append(name.split(b" ", 1)[1])
+                body = tail[20:]
+            return b"\n".join(names)
+        require(kind in (b"blob", b"commit"), "unsupported Git object")
+        return body
+    require(rel in {".git/config", ".git/HEAD", ".git/COMMIT_EDITMSG", ".git/refs/heads/main",
+                    ".git/logs/HEAD", ".git/logs/refs/heads/main", ".git/ORIG_HEAD"},
+            "only local loose-object Git history on main is supported")
+    return raw
+
+
+def scan_tree(root: Path, terms: list[str], *, git: bool = False, chat: bool = True) -> None:
+    for path in files(root, terms=terms, chat=chat):
+        rel = path.relative_to(root).as_posix()
+        scan_text(rel, terms, chat=chat)
+        raw = path.read_bytes()
+        if ".git" in Path(rel).parts:
+            require(git and rel.startswith(".git/"), "unexpected Git metadata")
+            raw = git_text(rel, raw)
+        scan_text(raw.decode("utf-8"), terms, chat=chat)
