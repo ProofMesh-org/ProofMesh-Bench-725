@@ -456,11 +456,38 @@ class HandoffWireTests(unittest.TestCase):
             request.assert_not_called()
 
 
-def _signal_probe():
+def _signal_probe(during_teardown=False):
     """Executed by a supervised unittest child. Report only its own resources."""
     prior = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    run = relay.run
+    state = None
+    verified = False
+
+    def rendezvous():
+        marker = stack.root.parent / "ready"
+        marker.with_suffix(".part").write_text(json.dumps(state))
+        marker.with_suffix(".part").replace(marker)
+        relay.until((marker.parent / "resume").exists, "supervisor did not signal", 15)
+
+    def observe(cmd, **kwargs):
+        nonlocal verified
+        result = run(cmd, **kwargs)
+        if state is None:
+            return result
+        if cmd == [*stack.engine, "ps", "-aq", "--filter", "name=" + stack.container]:
+            # Hold the real remove_database between the existence check and rm.
+            relay.check(result, "expected live PG16 at teardown")
+            rendezvous()
+        if cmd == [*stack.engine, "ps", "-a", "-q", "--filter", "name=" + stack.container]:
+            verified = not result
+        return result
+
     try:
-        with relay.live_stack() as stack, relay.Agent("agent-a", stack.actor_env("agent-a")) as agent:
+        with (
+            patch.object(relay, "run", observe if during_teardown else run),
+            relay.live_stack() as stack,
+            relay.Agent("agent-a", stack.actor_env("agent-a")) as agent,
+        ):
             agent.call("atlas_refresh")
             pid = agent.proc.pid
             children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
@@ -470,12 +497,11 @@ def _signal_probe():
                 "container": stack.container,
                 "pids": [pid, *children, *(proc.pid for proc in stack.daemons)],
             }
-            marker = stack.root.parent / "ready"
-            marker.with_suffix(".part").write_text(json.dumps(state))
-            marker.with_suffix(".part").replace(marker)
-            signal.pause()
+            if not during_teardown:
+                rendezvous()
     except KeyboardInterrupt as exc:
         relay.check(str(exc) == "SIGTERM", "unexpected signal")
+        relay.check(not during_teardown or verified, "interrupted before PG16 removal was verified")
         relay.check(all(signal.getsignal(sig) == handler for sig, handler in prior.items()), "handlers not restored")
         return
     raise AssertionError("SIGTERM did not unwind the fixture")
@@ -715,6 +741,12 @@ class LiveHostTests(unittest.TestCase):
             self.assertEqual(signal.getsignal(sig), prior)
 
     def test_sigterm_unwinds_unittest_fixture(self):
+        self._supervise_sigterm(during_teardown=False)
+
+    def test_sigterm_during_database_removal(self):
+        self._supervise_sigterm(during_teardown=True)
+
+    def _supervise_sigterm(self, *, during_teardown):
         engine, _ = relay.local_pg16()
         scratch = Path(os.environ.get("PM_RELAY_SCRATCH", Path.home() / ".cache/pm725-relay"))
         scratch.mkdir(parents=True, exist_ok=True)
@@ -723,7 +755,7 @@ class LiveHostTests(unittest.TestCase):
             marker = root / "ready"
             program = (
                 "import unittest; from tests.test_real_host_relay_e2e import _signal_probe; "
-                "result = unittest.TextTestRunner().run(unittest.FunctionTestCase(_signal_probe)); "
+                f"result = unittest.TextTestRunner().run(unittest.FunctionTestCase(lambda: _signal_probe({during_teardown}))); "
                 "raise SystemExit(not result.wasSuccessful())"
             )
             child = subprocess.Popen(
@@ -742,8 +774,10 @@ class LiveHostTests(unittest.TestCase):
                 self.assertRegex(state["container"], r"^pm725-relay-[a-f0-9]{20}$")
                 container = state["container"]
                 pids = [Path("/proc", str(pid)) for pid in state["pids"]]
-                self.assertTrue(all(p.exists() for p in pids))
+                if not during_teardown:
+                    self.assertTrue(all(p.exists() for p in pids))
                 child.terminate()
+                (root / "resume").touch()
                 self.assertEqual(child.wait(timeout=30), 0)
                 self.assertFalse(any(p.exists() for p in pids), "a fixture child survived SIGTERM")
                 self.assertFalse(Path(state["root"]).exists())

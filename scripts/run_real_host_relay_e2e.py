@@ -439,19 +439,42 @@ class Stack:
 @contextmanager
 def _fixture_signals():
     """Unwind the live stack on termination even when unittest imported it."""
+    tearing_down = False
     interrupted = False
+    pending = None
+
+    def defer():
+        nonlocal tearing_down
+        tearing_down = True
 
     def interrupt(signum, frame):
-        nonlocal interrupted
-        if not interrupted:
-            interrupted = True
+        nonlocal interrupted, pending
+        if interrupted:
+            return
+        interrupted = True
+        if not tearing_down:
             raise KeyboardInterrupt(signal.Signals(signum).name)
+        pending = signal.Signals(signum).name
+
+    def propagate():
+        if pending is not None:
+            raise KeyboardInterrupt(pending)
 
     with ExitStack() as restore:
+        restore.callback(propagate)  # LIFO: restore both handlers before raising.
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous = signal.signal(sig, interrupt)
             restore.callback(signal.signal, sig, previous)
-        yield
+        yield defer
+
+
+def _verify_cleanup(stack):
+    check(all(p.poll() is not None for p in stack.daemons) and not stack.root.exists(), "unclean shutdown")
+    check(
+        not run([*stack.engine, "ps", "-a", "-q", "--filter", "name=" + stack.container]),
+        "PG16 container still present",
+    )
+    emit("cleanup", host="stopped", verifier="stopped", pg16="removed", scratch="removed")
 
 
 @contextmanager
@@ -462,19 +485,19 @@ def live_stack():
     scratch = Path(os.environ.get("PM_RELAY_SCRATCH", Path.home() / ".cache/pm725-relay")).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     with (
-        _fixture_signals(),
+        _fixture_signals() as defer,
+        ExitStack() as checks,
         tempfile.TemporaryDirectory(prefix="relay-", dir=scratch) as folder,
         ExitStack() as resources,
     ):
         stack = Stack(Path(folder), resources, pg)
-        stack.start()
-        yield stack
-    check(all(p.poll() is not None for p in stack.daemons) and not stack.root.exists(), "unclean shutdown")
-    check(
-        not run([*stack.engine, "ps", "-a", "-q", "--filter", "name=" + stack.container]),
-        "PG16 container still present",
-    )
-    emit("cleanup", host="stopped", verifier="stopped", pg16="removed", scratch="removed")
+        checks.callback(_verify_cleanup, stack)
+        try:
+            stack.start()
+            yield stack
+        finally:
+            # Protect every callback, directory removal and the final PG check.
+            defer()
 
 
 @contextmanager
