@@ -171,9 +171,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "submit-handoff":
         pm = _make_pm_client(args)
-        handoff = handoff_from_dict(json.loads(Path(args.handoff_json).read_text(encoding="utf-8")))
+        handoff = handoff_from_dict(
+            json.loads(Path(args.handoff_json).read_text(encoding="utf-8")),
+            allow_trusted_state=False,
+        )
         content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=args.entry_id)
-        saved_path = handoff.save_to_kb_v3(args.kb_v3_root, args.entry_id)
         rec = pm.prepare_delivery(
             project_id=args.project,
             work_id=args.work,
@@ -186,12 +188,10 @@ def main(argv: list[str] | None = None) -> int:
             content_text=content_text,
             input_fingerprint=fp,
         )
+        # 安全顺序：先提交 ProofMesh 成功后落盘 `_drafts/`，严禁未复核写入正式 `kb/v3/` 或 `/knowledge`。
         receipt = pm.submit_delivery(rec)
-        knowledge_receipt = None
-        if args.sync_knowledge:
-            ke = handoff.to_pm_knowledge_entry(args.entry_id)
-            knowledge_receipt = pm.record_knowledge(project_id=args.project, **ke)
-        _print_json({"ok": True, "kb_v3_path": str(saved_path), "receipt": receipt, "knowledge_receipt": knowledge_receipt})
+        draft_path = handoff.save_draft(args.kb_v3_root, args.entry_id, delivery_receipt=receipt)
+        _print_json({"ok": True, "trust_state": "draft", "draft_path": str(draft_path), "receipt": receipt})
         return 0
 
     if args.cmd == "review":

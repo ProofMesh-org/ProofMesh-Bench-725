@@ -1,9 +1,9 @@
 //! `pm-atlas` CLI：`index` / `query` / `eval-assumptions`。
 
 use pm_atlas::{
-    build_atlas, eval_assumptions, query_atlas, run_resident_benchmark, serve_http, serve_stdio,
-    AssumptionGroundTruth, AtlasIndex, CorpusRootSpec, IndexOptions, QueryOptions, ResidentConfig,
-    ResidentEngine,
+    build_atlas, eval_assumptions, eval_retrieval, query_atlas, run_resident_benchmark, serve_http,
+    serve_stdio, AssumptionGroundTruth, AtlasIndex, CorpusRootSpec, IndexOptions, QueryOptions,
+    ResidentConfig, ResidentEngine, RetrievalEvalSuite,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -16,7 +16,8 @@ fn usage() -> &'static str {
   pm-atlas query --atlas ATLAS_JSON [--query TEXT] [--slot SLOT] [--assumption TAG] [--primitive-only] [--unconditional-only] [--limit N]
   pm-atlas eval-assumptions --atlas ATLAS_JSON --truth TRUTH_JSON [--out REPORT_JSON]
   pm-atlas serve [--lean-root SLOT=PATH ...] [--kb-root PATH ...] [--no-ledger] [--threads N] (--stdio | --http 127.0.0.1:PORT)
-  pm-atlas bench-resident [--entries N] [--concurrency N] [--queries-per-thread N]"
+  pm-atlas bench-resident [--entries N] [--concurrency N] [--queries-per-thread N]
+  pm-atlas eval-retrieval [--lean-root SLOT=PATH ...] [--kb-root PATH ...] [--no-ledger] --eval EVAL_JSON [--no-refresh-probe]"
 }
 
 fn parse_root_spec(raw: &str) -> Result<CorpusRootSpec, String> {
@@ -281,6 +282,53 @@ fn run_bench_resident(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_eval_retrieval(args: &[String]) -> Result<(), String> {
+    let mut cfg = ResidentConfig::default();
+    let mut eval_path: Option<PathBuf> = None;
+    let mut probe_refresh = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lean-root" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lean-root requires SLOT=PATH")?;
+                cfg.lean_roots.push(parse_root_spec(v)?);
+            }
+            "--kb-root" => {
+                i += 1;
+                let v = args.get(i).ok_or("--kb-root requires PATH")?;
+                cfg.kb_v3_roots.push(PathBuf::from(v));
+            }
+            "--no-ledger" => cfg.include_ledger = false,
+            "--no-refresh-probe" => probe_refresh = false,
+            "--eval" => {
+                i += 1;
+                eval_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--eval requires EVAL_JSON")?,
+                ));
+            }
+            other => return Err(format!("unknown flag for eval-retrieval: {other}")),
+        }
+        i += 1;
+    }
+    let path = eval_path.ok_or("--eval EVAL_JSON is required")?;
+    let raw = fs::read(&path).map_err(|e| format!("read {} failed: {e}", path.display()))?;
+    let suite: RetrievalEvalSuite = serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid eval JSON {}: {e}", path.display()))?;
+    let report = eval_retrieval(cfg, &suite, probe_refresh)?;
+    write_json(&report, None)?;
+    if !report.passed {
+        return Err(format!(
+            "eval-retrieval failed: top5={} mislabel={} zero_acc={} failures={:?}",
+            report.top5_hit_rate,
+            report.conditionality_mislabel_count,
+            report.zero_hit_accuracy,
+            report.failures
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -293,6 +341,7 @@ fn main() -> ExitCode {
         "eval-assumptions" => run_eval(&args[1..]),
         "serve" => run_serve(&args[1..]),
         "bench-resident" => run_bench_resident(&args[1..]),
+        "eval-retrieval" => run_eval_retrieval(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             Ok(())

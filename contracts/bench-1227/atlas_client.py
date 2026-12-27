@@ -118,6 +118,9 @@ class ResidentAtlasClient:
     def upsert(self, doc: dict[str, Any]) -> dict[str, Any]:
         return self._rpc({"op": "upsert", "doc": doc})
 
+    def impact(self, doc_id: str) -> dict[str, Any]:
+        return self._rpc({"op": "impact", "doc_id": doc_id})
+
     def query(
         self,
         query: str,
@@ -130,6 +133,8 @@ class ResidentAtlasClient:
         primitive_only: bool = False,
         unconditional_only: bool = False,
         include_barriers: bool = True,
+        include_drafts: bool = False,
+        min_trust: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
@@ -137,6 +142,7 @@ class ResidentAtlasClient:
             "primitive_only": bool(primitive_only),
             "unconditional_only": bool(unconditional_only),
             "include_barriers": bool(include_barriers),
+            "include_drafts": bool(include_drafts),
             "limit": max(1, min(50, int(limit))),
         }
         if kind:
@@ -149,6 +155,8 @@ class ResidentAtlasClient:
             params["tag"] = tag
         if assumption:
             params["assumption"] = assumption
+        if min_trust:
+            params["min_trust"] = min_trust
         return self._rpc({"op": "query", "params": params})
 
     def _terminate_locked(self) -> None:

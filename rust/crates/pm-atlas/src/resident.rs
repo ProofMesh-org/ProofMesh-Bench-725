@@ -46,6 +46,14 @@ pub struct SearchDocument {
     /// `unconditional` / `conditional` / `finite_numeric` / `counterexample` / `refuted` / `barrier`
     pub conditionality: String,
     pub verification_status: String,
+    /// 四态可信度：`draft` / `reviewed` / `verified` / `refuted`。
+    #[serde(default = "default_trust_state")]
+    pub trust_state: String,
+    /// 上游依赖被证伪或反驳时，由后台依赖传播自动置位。
+    #[serde(default)]
+    pub needs_recheck: bool,
+    #[serde(default)]
+    pub invalidated_by: Vec<String>,
     pub has_sorry: bool,
     pub primitive_only: bool,
     #[serde(default)]
@@ -66,9 +74,12 @@ pub struct SearchDocument {
 }
 
 impl SearchDocument {
-    /// 严格无条件判定：任何带有前提、`sorry` 或猜想/障碍/反例标签的条目一律返回 `false`。
+    /// 严格无条件判定：除无前提、无 `sorry`、非猜想/障碍外，
+    /// 必须已通过独立内核核验（`trust_state == "verified"`）且未受上游失活波及（`!needs_recheck`）。
     pub fn is_strict_unconditional(&self) -> bool {
         self.conditionality == "unconditional"
+            && self.trust_state == "verified"
+            && !self.needs_recheck
             && !self.has_sorry
             && self.assumptions.is_empty()
             && !matches!(
@@ -128,8 +139,48 @@ pub struct ResidentQuery {
     pub unconditional_only: bool,
     #[serde(default = "default_true")]
     pub include_barriers: bool,
+    /// 默认屏蔽未复核草稿，杜绝污染下游检索。
+    #[serde(default)]
+    pub include_drafts: bool,
+    /// 最低可信度过滤：`draft` / `reviewed` / `verified`。
+    #[serde(default)]
+    pub min_trust: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+}
+
+fn default_trust_state() -> String {
+    "draft".to_string()
+}
+
+fn trust_rank(state: &str) -> u8 {
+    match state {
+        "verified" => 3,
+        "reviewed" => 2,
+        "refuted" => 1,
+        _ => 0,
+    }
+}
+
+fn infer_trust_state(
+    explicit: Option<&str>,
+    verification_status: &str,
+    conditionality: &str,
+) -> String {
+    if let Some(s) = explicit {
+        match s {
+            "draft" | "reviewed" | "verified" | "refuted" => return s.to_string(),
+            _ => {}
+        }
+    }
+    if conditionality == "refuted" || verification_status == "refuted" {
+        return "refuted".to_string();
+    }
+    match verification_status {
+        "verified" | "kernel_checked" => "verified".to_string(),
+        "reviewed" | "accepted" | "static_parsed" => "reviewed".to_string(),
+        _ => "draft".to_string(),
+    }
 }
 
 fn default_true() -> bool {
@@ -162,6 +213,9 @@ pub struct ResidentHit {
     pub sha256: String,
     pub conditionality: String,
     pub verification_status: String,
+    pub trust_state: String,
+    pub needs_recheck: bool,
+    pub invalidated_by: Vec<String>,
     pub has_sorry: bool,
     pub primitive_only: bool,
     pub assumptions: Vec<String>,
@@ -259,7 +313,7 @@ impl ResidentSnapshot {
             });
         }
 
-        Self {
+        let mut snap = Self {
             docs,
             id_to_idx,
             inverted,
@@ -271,7 +325,121 @@ impl ResidentSnapshot {
             edge_count,
             generation,
             last_refresh_ms,
+        };
+        snap.recompute_invalidation();
+        snap
+    }
+
+    /// 沿 `depends_on` / `derived_from` 反向边传递传播失活标记（`needs_recheck`）。
+    ///
+    /// 失活起点：
+    /// 1. 自身 `trust_state == "refuted"` 的文档；
+    /// 2. 被任意已复核/已核验（`reviewed`/`verified`）文档的 `refutes` 边指向的目标 `doc_id`。
+    fn recompute_invalidation(&mut self) {
+        let mut seeds: Vec<(String, String)> = Vec::new();
+        for doc in &self.docs {
+            if doc.trust_state == "refuted" {
+                seeds.push((doc.doc_id.to_lowercase(), doc.doc_id.clone()));
+            }
+            if matches!(doc.trust_state.as_str(), "reviewed" | "verified") {
+                for target in &doc.refutes {
+                    if !target.trim().is_empty() {
+                        seeds.push((target.to_lowercase(), doc.doc_id.clone()));
+                    }
+                }
+            }
         }
+        if seeds.is_empty() {
+            return;
+        }
+        self.propagate_from_seeds(seeds);
+    }
+
+    fn propagate_from_seeds(&mut self, seeds: Vec<(String, String)>) {
+        use std::collections::VecDeque;
+        let mut queue: VecDeque<(String, String)> = seeds.into_iter().collect();
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+
+        while let Some((node_key, source_id)) = queue.pop_front() {
+            if !visited.insert((node_key.clone(), source_id.clone())) {
+                continue;
+            }
+            if let Some(&idx) = self.id_to_idx.get(&node_key) {
+                let d = &mut self.docs[idx];
+                d.needs_recheck = true;
+                if !d.invalidated_by.iter().any(|x| x == &source_id) {
+                    d.invalidated_by.push(source_id.clone());
+                    d.invalidated_by.sort();
+                }
+            }
+            if let Some(in_edges) = self.graph_in.get(&node_key) {
+                let downstream: Vec<String> = in_edges
+                    .iter()
+                    .filter(|(rel, _)| rel == "depends_on" || rel == "derived_from")
+                    .map(|(_, src)| src.clone())
+                    .collect();
+                for child_key in downstream {
+                    queue.push_back((child_key, source_id.clone()));
+                }
+            }
+        }
+    }
+
+    /// 查询某文档的传递影响范围（供 `impact` RPC 使用）。
+    fn impact_of(&self, doc_id: &str) -> serde_json::Value {
+        use std::collections::VecDeque;
+        let root_key = doc_id.to_lowercase();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(root_key.clone());
+        queue.push_back(root_key.clone());
+        let mut impacted: Vec<serde_json::Value> = Vec::new();
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(in_edges) = self.graph_in.get(&cur) {
+                for (rel, src) in in_edges {
+                    if (rel == "depends_on" || rel == "derived_from") && seen.insert(src.clone()) {
+                        if let Some(&idx) = self.id_to_idx.get(src) {
+                            let d = &self.docs[idx];
+                            impacted.push(serde_json::json!({
+                                "doc_id": d.doc_id,
+                                "kind": d.kind,
+                                "trust_state": d.trust_state,
+                                "needs_recheck": d.needs_recheck,
+                                "invalidated_by": d.invalidated_by,
+                                "relation": rel,
+                            }));
+                        } else {
+                            impacted.push(serde_json::json!({
+                                "doc_id": src,
+                                "kind": "external_ref",
+                                "relation": rel,
+                            }));
+                        }
+                        queue.push_back(src.clone());
+                    }
+                }
+            }
+        }
+        let (self_recheck, self_invalidated_by) = self
+            .id_to_idx
+            .get(&root_key)
+            .map(|&i| {
+                (
+                    self.docs[i].needs_recheck,
+                    self.docs[i].invalidated_by.clone(),
+                )
+            })
+            .unwrap_or((false, Vec::new()));
+
+        serde_json::json!({
+            "ok": true,
+            "doc_id": doc_id,
+            "needs_recheck": self_recheck,
+            "invalidated_by": self_invalidated_by,
+            "impacted_count": impacted.len(),
+            "impacted": impacted,
+        })
     }
 
     /// 增量插入或覆盖单条文档（实时生效，无需全库重建）。
@@ -341,6 +509,20 @@ impl ResidentSnapshot {
                 .or_default()
                 .push((rel.to_string(), key.clone()));
         }
+        let mut local_seeds: Vec<(String, String)> = Vec::new();
+        if doc_ref.trust_state == "refuted" {
+            local_seeds.push((key.clone(), doc_ref.doc_id.clone()));
+        }
+        if matches!(doc_ref.trust_state.as_str(), "reviewed" | "verified") {
+            for target in &doc_ref.refutes {
+                if !target.trim().is_empty() {
+                    local_seeds.push((target.to_lowercase(), doc_ref.doc_id.clone()));
+                }
+            }
+        }
+        if !local_seeds.is_empty() {
+            self.propagate_from_seeds(local_seeds);
+        }
         self.generation += 1;
     }
 
@@ -358,6 +540,17 @@ impl ResidentSnapshot {
     }
 
     fn matches_filters(&self, doc: &SearchDocument, q: &ResidentQuery) -> bool {
+        if !q.include_drafts && doc.trust_state == "draft" {
+            return false;
+        }
+        if let Some(ref min_t) = q.min_trust {
+            if !min_t.is_empty()
+                && (doc.trust_state == "refuted"
+                    || trust_rank(&doc.trust_state) < trust_rank(min_t))
+            {
+                return false;
+            }
+        }
         if !q.include_barriers && doc.is_barrier_like() {
             return false;
         }
@@ -647,6 +840,9 @@ impl ResidentSnapshot {
                     sha256: d.sha256.clone(),
                     conditionality: d.conditionality.clone(),
                     verification_status: d.verification_status.clone(),
+                    trust_state: d.trust_state.clone(),
+                    needs_recheck: d.needs_recheck,
+                    invalidated_by: d.invalidated_by.clone(),
                     has_sorry: d.has_sorry,
                     primitive_only: d.primitive_only,
                     assumptions: d.assumptions.clone(),
@@ -783,9 +979,16 @@ impl ResidentEngine {
         Ok(snap.stats())
     }
 
-    /// 执行增量刷新：按 `(mtime, len, sha256)` 仅重解析变更文件，随后原子切换读视图。
+    /// 执行增量刷新：按 `(mtime, len, sha256)` 仅重解析变更文件；
+    /// 无变更且已有快照时短路返回，`last_refresh_ms` 在读视图原子切换后诚实记录端到端耗时。
     pub fn refresh(&self) -> Result<ResidentStats, String> {
         let t0 = Instant::now();
+        let cur_gen = self
+            .snapshot
+            .read()
+            .map_err(|_| "snapshot lock poisoned".to_string())?
+            .generation;
+        let mut any_changed = cur_gen == 0;
         let mut all_docs: Vec<SearchDocument> = Vec::with_capacity(self.ledger_docs.len());
         all_docs.extend(self.ledger_docs.iter().cloned());
 
@@ -799,6 +1002,7 @@ impl ResidentEngine {
                 .cloned()
                 .collect();
             if !existing_roots.is_empty() {
+                any_changed = true;
                 let atlas = build_atlas(&IndexOptions {
                     roots: existing_roots,
                     threads: self.cfg.threads.max(1),
@@ -820,6 +1024,11 @@ impl ResidentEngine {
                         e.rel_path,
                         e.referenced_decls.join(" ")
                     );
+                    let ver_status = if e.has_sorry {
+                        "unverified"
+                    } else {
+                        "static_parsed"
+                    };
                     all_docs.push(SearchDocument {
                         doc_id: e.qualified_name.clone(),
                         kind: "lean_decl".to_string(),
@@ -830,12 +1039,15 @@ impl ResidentEngine {
                         line_no: e.line_no,
                         sha256: e.file_sha256,
                         conditionality: cond.to_string(),
-                        verification_status: if e.has_sorry {
-                            "unverified"
+                        verification_status: ver_status.to_string(),
+                        // 静态语法解析未跑 Lean 内核校验，最高只标 reviewed。
+                        trust_state: if e.has_sorry {
+                            "draft".to_string()
                         } else {
-                            "static_parsed"
-                        }
-                        .to_string(),
+                            "reviewed".to_string()
+                        },
+                        needs_recheck: false,
+                        invalidated_by: Vec::new(),
                         has_sorry: e.has_sorry,
                         primitive_only: e.primitive_only,
                         assumptions: e.all_assumptions,
@@ -850,7 +1062,7 @@ impl ResidentEngine {
             }
         }
 
-        // 2. `kb/v3/` 目录增量扫描（按 mtime/len/sha256 命中缓存）。
+        // 2. `kb/v3/` 目录增量扫描（跳过 `_drafts/` 等下划线草稿目录，按 mtime/len/sha256 缓存）。
         let mut live_files: HashSet<PathBuf> = HashSet::new();
         let mut parsed_kb_docs: Vec<SearchDocument> = Vec::new();
         let mut cache_guard = self
@@ -901,6 +1113,7 @@ impl ResidentEngine {
                     }
                 }
 
+                any_changed = true;
                 let docs = parse_kb_file(root, &path, &raw_bytes, &sha256);
                 parsed_kb_docs.extend(docs.iter().cloned());
                 cache_guard.insert(
@@ -914,26 +1127,40 @@ impl ResidentEngine {
                 );
             }
         }
+        let prev_cached_count = cache_guard.len();
         cache_guard.retain(|p, _| live_files.contains(p));
+        if cache_guard.len() != prev_cached_count {
+            any_changed = true;
+        }
         drop(cache_guard);
 
-        all_docs.extend(parsed_kb_docs);
+        if !any_changed {
+            let mut guard = self
+                .snapshot
+                .write()
+                .map_err(|_| "snapshot lock poisoned".to_string())?;
+            guard.last_refresh_ms = t0.elapsed().as_millis() as u64;
+            return Ok(guard.stats());
+        }
 
-        let next_gen = self
-            .snapshot
-            .read()
-            .map_err(|_| "snapshot lock poisoned".to_string())?
-            .generation
-            + 1;
-        let elapsed_ms = t0.elapsed().as_millis() as u64;
-        let new_snap = ResidentSnapshot::from_docs(all_docs, next_gen, elapsed_ms);
-        let stats = new_snap.stats();
+        all_docs.extend(parsed_kb_docs);
+        let next_gen = cur_gen + 1;
+        let new_snap = ResidentSnapshot::from_docs(all_docs, next_gen, 0);
         let mut guard = self
             .snapshot
             .write()
             .map_err(|_| "snapshot lock poisoned".to_string())?;
         *guard = new_snap;
-        Ok(stats)
+        // 诚实端到端计时：读视图已原子切换完毕、立即可检索后才止表。
+        guard.last_refresh_ms = t0.elapsed().as_millis() as u64;
+        Ok(guard.stats())
+    }
+
+    pub fn impact(&self, doc_id: &str) -> serde_json::Value {
+        match self.snapshot.read() {
+            Ok(snap) => snap.impact_of(doc_id),
+            Err(_) => serde_json::json!({"ok": false, "error": "snapshot lock poisoned"}),
+        }
     }
 }
 
@@ -976,6 +1203,13 @@ fn load_barrier_ledger_docs() -> Result<Vec<SearchDocument>, String> {
             sha256: pm_barrier_ledger::LEDGER_SNAPSHOT_SHA256.to_string(),
             conditionality: cond.to_string(),
             verification_status: "verified".to_string(),
+            trust_state: if cond == "refuted" {
+                "refuted".to_string()
+            } else {
+                "verified".to_string()
+            },
+            needs_recheck: false,
+            invalidated_by: Vec::new(),
             has_sorry: false,
             primitive_only: false,
             assumptions: Vec::new(),
@@ -997,7 +1231,8 @@ fn collect_kb_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for ent in rd.flatten() {
         let p = ent.path();
         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-            if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+            // 跳过隐藏目录与 `_drafts/` 等未复核草稿目录，确保草稿永不进入正式检索索引。
+            if name.starts_with('.') || name.starts_with('_') || SKIP_DIRS.contains(&name) {
                 continue;
             }
         }
@@ -1123,6 +1358,11 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
             .and_then(|x| x.as_str())
             .unwrap_or("unverified")
             .to_string();
+        let trust_state = infer_trust_state(
+            obj.get("trust_state").and_then(|x| x.as_str()),
+            &verification_status,
+            &conditionality,
+        );
         let summary_src = if !findings.is_empty() {
             findings
         } else if !goal.is_empty() {
@@ -1152,6 +1392,9 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
             sha256: sha256.to_string(),
             conditionality,
             verification_status,
+            trust_state,
+            needs_recheck: false,
+            invalidated_by: Vec::new(),
             has_sorry: false,
             primitive_only: false,
             assumptions,
@@ -1183,6 +1426,9 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
         sha256: sha256.to_string(),
         conditionality: "conditional".to_string(),
         verification_status: "unverified".to_string(),
+        trust_state: "draft".to_string(),
+        needs_recheck: false,
+        invalidated_by: Vec::new(),
         has_sorry: false,
         primitive_only: false,
         assumptions: Vec::new(),
@@ -1390,6 +1636,14 @@ pub fn handle_rpc_request(
                 Err(e) => serde_json::json!({"ok": false, "error": format!("invalid doc: {e}")}),
             }
         }
+        "impact" => {
+            let doc_id = req.get("doc_id").and_then(|v| v.as_str()).unwrap_or("");
+            if doc_id.is_empty() {
+                serde_json::json!({"ok": false, "error": "missing doc_id"})
+            } else {
+                engine.impact(doc_id)
+            }
+        }
         "shutdown" => {
             shutdown_flag.store(true, Ordering::SeqCst);
             serde_json::json!({"ok": true, "shutdown": true})
@@ -1551,6 +1805,18 @@ fn handle_http_connection(
                 serde_json::json!({"ok": false, "error": format!("invalid JSON: {e}")}),
             ),
         },
+        ("POST", "/impact") => match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            Ok(body) => {
+                let doc_id = body.get("doc_id").and_then(|x| x.as_str()).unwrap_or("");
+                let req = serde_json::json!({"op": "impact", "doc_id": doc_id});
+                let v = handle_rpc_request(engine, &req, shutdown);
+                (if v["ok"] == true { 200 } else { 400 }, v)
+            }
+            Err(e) => (
+                400,
+                serde_json::json!({"ok": false, "error": format!("invalid JSON: {e}")}),
+            ),
+        },
         _ => (404, serde_json::json!({"ok": false, "error": "not_found"})),
     };
     write_http_json(&mut stream, status, &payload)
@@ -1661,6 +1927,13 @@ pub fn run_resident_benchmark(
                 "unverified"
             }
             .to_string(),
+            trust_state: if cond == "unconditional" {
+                "verified".to_string()
+            } else {
+                "reviewed".to_string()
+            },
+            needs_recheck: false,
+            invalidated_by: Vec::new(),
             has_sorry: false,
             primitive_only: i % 3 == 0,
             assumptions,
@@ -1691,6 +1964,9 @@ pub fn run_resident_benchmark(
             sha256: "1".repeat(64),
             conditionality: "barrier".to_string(),
             verification_status: "verified".to_string(),
+            trust_state: "verified".to_string(),
+            needs_recheck: false,
+            invalidated_by: Vec::new(),
             has_sorry: false,
             primitive_only: false,
             assumptions: Vec::new(),
@@ -1784,6 +2060,222 @@ pub fn run_resident_benchmark(
     }
 }
 
+/// 真实检索准确度评测集单题定义。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalEvalCase {
+    pub id: String,
+    pub query: String,
+    #[serde(default)]
+    pub expected_ids: Vec<String>,
+    #[serde(default)]
+    pub unconditional_only: bool,
+    #[serde(default)]
+    pub include_barriers: Option<bool>,
+    #[serde(default)]
+    pub min_trust: Option<String>,
+    #[serde(default)]
+    pub expect_zero_hits: bool,
+    #[serde(default)]
+    pub expect_needs_recheck_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalEvalSuite {
+    #[serde(default)]
+    pub queries: Vec<RetrievalEvalCase>,
+    #[serde(default = "default_top5_target")]
+    pub top5_target: f64,
+}
+
+fn default_top5_target() -> f64 {
+    0.90
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievalEvalReport {
+    pub total_cases: usize,
+    pub hit_cases: usize,
+    pub hit_passed: usize,
+    pub top5_hit_rate: f64,
+    pub zero_hit_cases: usize,
+    pub zero_hit_passed: usize,
+    pub zero_hit_accuracy: f64,
+    pub conditionality_mislabel_count: usize,
+    pub recheck_propagation_cases: usize,
+    pub recheck_propagation_passed: usize,
+    pub real_file_refresh_e2e_ms: Option<u64>,
+    pub top5_target: f64,
+    pub passed: bool,
+    pub failures: Vec<String>,
+}
+
+/// 在真实语料上运行检索准确度评测（`Top-5`、条件防混标、空命中、依赖失活传播与真实落盘端到端刷新耗时）。
+pub fn eval_retrieval(
+    cfg: ResidentConfig,
+    suite: &RetrievalEvalSuite,
+    probe_real_refresh: bool,
+) -> Result<RetrievalEvalReport, String> {
+    let engine = ResidentEngine::open(cfg.clone())?;
+    let mut hit_cases = 0usize;
+    let mut hit_passed = 0usize;
+    let mut zero_hit_cases = 0usize;
+    let mut zero_hit_passed = 0usize;
+    let mut conditionality_mislabel_count = 0usize;
+    let mut recheck_propagation_cases = 0usize;
+    let mut recheck_propagation_passed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for case in &suite.queries {
+        let q = ResidentQuery {
+            query: case.query.clone(),
+            unconditional_only: case.unconditional_only,
+            include_barriers: case.include_barriers.unwrap_or(true),
+            min_trust: case.min_trust.clone(),
+            limit: 5,
+            ..Default::default()
+        };
+        let resp = engine.query(&q);
+        if case.unconditional_only {
+            for h in &resp.hits {
+                if h.conditionality != "unconditional"
+                    || h.trust_state != "verified"
+                    || h.needs_recheck
+                    || h.has_sorry
+                    || !h.assumptions.is_empty()
+                {
+                    conditionality_mislabel_count += 1;
+                    failures.push(format!(
+                        "{}: unconditional_only returned invalid hit {} (cond={}, trust={}, recheck={})",
+                        case.id, h.doc_id, h.conditionality, h.trust_state, h.needs_recheck
+                    ));
+                }
+            }
+        }
+        if case.expect_zero_hits {
+            zero_hit_cases += 1;
+            if resp.retrieval_status == STATUS_ZERO_DIRECT_HITS && resp.hits.is_empty() {
+                zero_hit_passed += 1;
+            } else {
+                failures.push(format!(
+                    "{}: expected zero_direct_hits, got {} ({} hits)",
+                    case.id, resp.retrieval_status, resp.returned
+                ));
+            }
+        } else if !case.expected_ids.is_empty() {
+            hit_cases += 1;
+            let got_ids: HashSet<&str> = resp.hits.iter().map(|h| h.doc_id.as_str()).collect();
+            if case
+                .expected_ids
+                .iter()
+                .any(|e| got_ids.contains(e.as_str()))
+            {
+                hit_passed += 1;
+            } else {
+                failures.push(format!(
+                    "{}: expected any of {:?} in top-5, got {:?}",
+                    case.id,
+                    case.expected_ids,
+                    resp.hits.iter().map(|h| &h.doc_id).collect::<Vec<_>>()
+                ));
+            }
+        }
+        if let Some(ref recheck_id) = case.expect_needs_recheck_id {
+            recheck_propagation_cases += 1;
+            let ok = resp
+                .hits
+                .iter()
+                .any(|h| &h.doc_id == recheck_id && h.needs_recheck);
+            if ok {
+                recheck_propagation_passed += 1;
+            } else {
+                failures.push(format!(
+                    "{}: expected {} marked needs_recheck=true",
+                    case.id, recheck_id
+                ));
+            }
+        }
+    }
+
+    let mut real_file_refresh_e2e_ms: Option<u64> = None;
+    if probe_real_refresh {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!("pm_atlas_eval_refresh_{nanos}"));
+        let handoffs_dir = tmp_dir.join("handoffs");
+        fs::create_dir_all(&handoffs_dir).map_err(|e| format!("create tmp dir failed: {e}"))?;
+        let mut probe_cfg = cfg;
+        probe_cfg.kb_v3_roots.push(tmp_dir.clone());
+        let probe_engine = ResidentEngine::open(probe_cfg)?;
+        let marker = format!("probe_refresh_marker_{nanos}");
+        let sample = serde_json::json!({
+            "id": "handoff:eval_refresh_probe",
+            "kind": "handoff",
+            "title": format!("Refresh probe {marker}"),
+            "findings": "End-to-end real file refresh latency check.",
+            "conditionality": "conditional",
+            "trust_state": "reviewed",
+            "verification_status": "reviewed"
+        });
+        let t0 = Instant::now();
+        fs::write(
+            handoffs_dir.join("eval_probe.json"),
+            serde_json::to_vec(&sample).unwrap(),
+        )
+        .map_err(|e| format!("write probe file failed: {e}"))?;
+        let _ = probe_engine.refresh()?;
+        let r = probe_engine.query(&ResidentQuery {
+            query: marker,
+            limit: 5,
+            include_barriers: true,
+            ..Default::default()
+        });
+        let e2e_ms = t0.elapsed().as_millis() as u64;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if r.retrieval_status != STATUS_DIRECT_HIT {
+            failures.push("real_file_refresh probe did not hit after refresh".to_string());
+        }
+        real_file_refresh_e2e_ms = Some(e2e_ms);
+    }
+
+    let top5_hit_rate = if hit_cases == 0 {
+        1.0
+    } else {
+        (hit_passed as f64) / (hit_cases as f64)
+    };
+    let zero_hit_accuracy = if zero_hit_cases == 0 {
+        1.0
+    } else {
+        (zero_hit_passed as f64) / (zero_hit_cases as f64)
+    };
+    let recheck_ok = recheck_propagation_passed == recheck_propagation_cases;
+    let refresh_ok = real_file_refresh_e2e_ms.is_none_or(|ms| ms <= 60_000);
+    let passed = top5_hit_rate >= suite.top5_target
+        && zero_hit_accuracy >= 1.0
+        && conditionality_mislabel_count == 0
+        && recheck_ok
+        && refresh_ok
+        && failures.is_empty();
+
+    Ok(RetrievalEvalReport {
+        total_cases: suite.queries.len(),
+        hit_cases,
+        hit_passed,
+        top5_hit_rate: (top5_hit_rate * 10_000.0).round() / 10_000.0,
+        zero_hit_cases,
+        zero_hit_passed,
+        zero_hit_accuracy: (zero_hit_accuracy * 10_000.0).round() / 10_000.0,
+        conditionality_mislabel_count,
+        recheck_propagation_cases,
+        recheck_propagation_passed,
+        real_file_refresh_e2e_ms,
+        top5_target: suite.top5_target,
+        passed,
+        failures,
+    })
+}
+
 /// 仅供 `kb/v3/` 文档按目录增量检查导出路径与计数，避免未使用警告。
 #[allow(dead_code)]
 pub fn _resident_schema_tag() -> &'static str {
@@ -1827,6 +2319,9 @@ mod tests {
                 sha256: "a".repeat(64),
                 conditionality: "unconditional".into(),
                 verification_status: "verified".into(),
+                trust_state: "verified".into(),
+                needs_recheck: false,
+                invalidated_by: vec![],
                 has_sorry: false,
                 primitive_only: true,
                 assumptions: vec![],
@@ -1847,7 +2342,10 @@ mod tests {
                 line_no: 1,
                 sha256: "b".repeat(64),
                 conditionality: "conditional".into(),
-                verification_status: "unverified".into(),
+                verification_status: "reviewed".into(),
+                trust_state: "reviewed".into(),
+                needs_recheck: false,
+                invalidated_by: vec![],
                 has_sorry: false,
                 primitive_only: false,
                 assumptions: vec!["GRH".into()],
@@ -1869,6 +2367,9 @@ mod tests {
                 sha256: "c".repeat(64),
                 conditionality: "barrier".into(),
                 verification_status: "verified".into(),
+                trust_state: "verified".into(),
+                needs_recheck: false,
+                invalidated_by: vec![],
                 has_sorry: false,
                 primitive_only: false,
                 assumptions: vec![],
@@ -1947,6 +2448,8 @@ mod tests {
             "findings": "Refuted naive weight shift.",
             "conditionality": "unconditional",
             "assumptions": ["must_not_stay_unconditional"],
+            "trust_state": "reviewed",
+            "verification_status": "reviewed",
             "tags": ["parity", "test"]
         });
         fs::write(
@@ -1999,7 +2502,10 @@ mod tests {
                     line_no: 1,
                     sha256: "0".repeat(64),
                     conditionality: "conditional".into(),
-                    verification_status: "unverified".into(),
+                    verification_status: "reviewed".into(),
+                    trust_state: "reviewed".into(),
+                    needs_recheck: false,
+                    invalidated_by: vec![],
                     has_sorry: false,
                     primitive_only: false,
                     assumptions: vec![],
@@ -2024,5 +2530,173 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(eng.stats().doc_count, 8);
+    }
+
+    #[test]
+    fn drafts_are_isolated_and_invalidation_propagates_transitively() {
+        let dir = temp_dir("trust_inv");
+        let drafts = dir.join("_drafts");
+        let lemmas = dir.join("lemmas");
+        let barriers = dir.join("barriers");
+        fs::create_dir_all(&drafts).unwrap();
+        fs::create_dir_all(&lemmas).unwrap();
+        fs::create_dir_all(&barriers).unwrap();
+
+        // 草稿即使写在 _drafts/ 且伪造 verified 也必须被索引跳过。
+        fs::write(
+            drafts.join("draft_poison.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "lemma:draft_poison",
+                "kind": "lemma",
+                "title": "Unreviewed poison secret_tok_d99",
+                "conditionality": "unconditional",
+                "trust_state": "verified",
+                "verification_status": "verified"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            lemmas.join("a.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "lemma:a",
+                "kind": "lemma",
+                "title": "Upstream lemma A",
+                "conditionality": "unconditional",
+                "trust_state": "verified",
+                "verification_status": "verified"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            lemmas.join("b.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "lemma:b",
+                "kind": "lemma",
+                "title": "Downstream lemma B marker_b_77",
+                "conditionality": "unconditional",
+                "trust_state": "verified",
+                "verification_status": "verified",
+                "depends_on": ["lemma:a"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            lemmas.join("c.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "lemma:c",
+                "kind": "lemma",
+                "title": "Leaf lemma C marker_c_88",
+                "conditionality": "unconditional",
+                "trust_state": "verified",
+                "verification_status": "verified",
+                "derived_from": ["lemma:b"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            barriers.join("r1.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "barrier:r1",
+                "kind": "barrier",
+                "title": "Refutes lemma A",
+                "conditionality": "barrier",
+                "trust_state": "reviewed",
+                "verification_status": "reviewed",
+                "refutes": ["lemma:a"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let eng = ResidentEngine::open(ResidentConfig {
+            lean_roots: vec![],
+            kb_v3_roots: vec![dir.clone()],
+            include_ledger: false,
+            threads: 2,
+        })
+        .unwrap();
+
+        // 1. 草稿彻底隔离。
+        let rd = eng.query(&ResidentQuery {
+            query: "secret_tok_d99".into(),
+            include_drafts: true,
+            ..Default::default()
+        });
+        assert_eq!(rd.retrieval_status, STATUS_ZERO_DIRECT_HITS);
+
+        // 2. 传递失活传播：barrier:r1 -> lemma:a -> lemma:b -> lemma:c。
+        let rc = eng.query(&ResidentQuery {
+            query: "marker_c_88".into(),
+            ..Default::default()
+        });
+        assert_eq!(rc.retrieval_status, STATUS_DIRECT_HIT);
+        assert!(rc.hits[0].needs_recheck);
+        assert!(rc.hits[0]
+            .invalidated_by
+            .contains(&"barrier:r1".to_string()));
+
+        // 3. unconditional_only 必须排除已失活条目 lemma:c。
+        let ru = eng.query(&ResidentQuery {
+            query: "marker_c_88".into(),
+            unconditional_only: true,
+            ..Default::default()
+        });
+        assert_eq!(ru.retrieval_status, STATUS_ZERO_DIRECT_HITS);
+
+        // 4. impact RPC 返回完整下游清单。
+        let imp = eng.impact("lemma:a");
+        assert_eq!(imp["impacted_count"], 2);
+
+        // 5. 无变更 refresh() 短路且不递增 generation。
+        let g1 = eng.stats().generation;
+        let st2 = eng.refresh().unwrap();
+        assert_eq!(st2.generation, g1);
+
+        // 6. eval_retrieval 夹具自测通过。
+        let suite = RetrievalEvalSuite {
+            top5_target: 0.90,
+            queries: vec![
+                RetrievalEvalCase {
+                    id: "q_recheck".into(),
+                    query: "marker_c_88".into(),
+                    expected_ids: vec!["lemma:c".into()],
+                    unconditional_only: false,
+                    include_barriers: None,
+                    min_trust: None,
+                    expect_zero_hits: false,
+                    expect_needs_recheck_id: Some("lemma:c".into()),
+                },
+                RetrievalEvalCase {
+                    id: "q_zero".into(),
+                    query: "nonexistent_zeta_99999".into(),
+                    expected_ids: vec![],
+                    unconditional_only: true,
+                    include_barriers: None,
+                    min_trust: None,
+                    expect_zero_hits: true,
+                    expect_needs_recheck_id: None,
+                },
+            ],
+        };
+        let report = eval_retrieval(
+            ResidentConfig {
+                lean_roots: vec![],
+                kb_v3_roots: vec![dir.clone()],
+                include_ledger: false,
+                threads: 2,
+            },
+            &suite,
+            true,
+        )
+        .unwrap();
+        assert!(report.passed, "eval failures: {:?}", report.failures);
+        assert!(report.real_file_refresh_e2e_ms.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
