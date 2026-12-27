@@ -460,11 +460,7 @@ impl ResidentSnapshot {
             };
         }
 
-        let limit = if q.limit == 0 {
-            10
-        } else {
-            q.limit.min(50)
-        };
+        let limit = if q.limit == 0 { 10 } else { q.limit.min(50) };
         let q_trim = q.query.trim();
         let tokens = tokenize_query(q_trim);
 
@@ -472,7 +468,11 @@ impl ResidentSnapshot {
         if tokens.is_empty() {
             for (idx, doc) in self.docs.iter().enumerate() {
                 if self.matches_filters(doc, q) {
-                    let boost = if doc.is_strict_unconditional() { 1.1 } else { 1.0 };
+                    let boost = if doc.is_strict_unconditional() {
+                        1.1
+                    } else {
+                        1.0
+                    };
                     scored.push((boost, idx));
                 }
             }
@@ -494,7 +494,7 @@ impl ResidentSnapshot {
             // 有任意低 df 词元时，低 df 词元全量扫描，确保精准召回零损失。
             let all_high_df = !lists.is_empty() && lists[0].len() > HIGH_DF_CAP;
             let per_list_cap = if all_high_df {
-                (limit * 64).max(1_024).min(HIGH_DF_CAP)
+                (limit * 64).clamp(1_024, HIGH_DF_CAP)
             } else {
                 usize::MAX
             };
@@ -505,15 +505,17 @@ impl ResidentSnapshot {
                 touched: Vec<u32>,
             }
             thread_local! {
-                static SCRATCH: std::cell::RefCell<QueryScratch> = std::cell::RefCell::new(QueryScratch {
-                    scores: Vec::new(),
-                    hits: Vec::new(),
-                    touched: Vec::new(),
-                });
+                static SCRATCH: std::cell::RefCell<QueryScratch> = const {
+                    std::cell::RefCell::new(QueryScratch {
+                        scores: Vec::new(),
+                        hits: Vec::new(),
+                        touched: Vec::new(),
+                    })
+                };
             }
 
             let min_terms = if tokens.len() >= 3 {
-                (tokens.len() * 2 + 2) / 3
+                (tokens.len() * 2).div_ceil(3)
             } else {
                 1
             };
@@ -661,7 +663,10 @@ impl ResidentSnapshot {
             STATUS_ZERO_DIRECT_HITS
         };
         let stop_loss_hint = if returned == 0 {
-            Some("零直接命中：建议放宽过滤条件或改换数学同义词；切勿把空命中误作不存在障碍。".to_string())
+            Some(
+                "零直接命中：建议放宽过滤条件或改换数学同义词；切勿把空命中误作不存在障碍。"
+                    .to_string(),
+            )
         } else {
             None
         };
@@ -825,8 +830,12 @@ impl ResidentEngine {
                         line_no: e.line_no,
                         sha256: e.file_sha256,
                         conditionality: cond.to_string(),
-                        verification_status: if e.has_sorry { "unverified" } else { "static_parsed" }
-                            .to_string(),
+                        verification_status: if e.has_sorry {
+                            "unverified"
+                        } else {
+                            "static_parsed"
+                        }
+                        .to_string(),
                         has_sorry: e.has_sorry,
                         primitive_only: e.primitive_only,
                         assumptions: e.all_assumptions,
@@ -940,7 +949,10 @@ fn load_barrier_ledger_docs() -> Result<Vec<SearchDocument>, String> {
         } else {
             "conditional"
         };
-        let summary = truncate_chars(&format!("[{}] {} ({})", entry.status, entry.name, entry.track), 260);
+        let summary = truncate_chars(
+            &format!("[{}] {} ({})", entry.status, entry.name, entry.track),
+            260,
+        );
         let search_text = format!(
             "{} {} {} {} {} {}",
             entry.id,
@@ -956,7 +968,10 @@ fn load_barrier_ledger_docs() -> Result<Vec<SearchDocument>, String> {
             title: entry.name.clone(),
             summary,
             slot_id: "pm-barrier-ledger".to_string(),
-            source_path: format!("pm-barrier-ledger@{}", &ledger.pinned_commit[..ledger.pinned_commit.len().min(8)]),
+            source_path: format!(
+                "pm-barrier-ledger@{}",
+                &ledger.pinned_commit[..ledger.pinned_commit.len().min(8)]
+            ),
             line_no: 0,
             sha256: pm_barrier_ledger::LEDGER_SNAPSHOT_SHA256.to_string(),
             conditionality: cond.to_string(),
@@ -1409,7 +1424,8 @@ pub fn serve_stdio(engine: Arc<ResidentEngine>) -> Result<(), String> {
         };
         let encoded = serde_json::to_string(&resp).map_err(|e| format!("encode error: {e}"))?;
         writeln!(out, "{encoded}").map_err(|e| format!("stdout write failed: {e}"))?;
-        out.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
+        out.flush()
+            .map_err(|e| format!("stdout flush failed: {e}"))?;
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -1431,8 +1447,7 @@ pub fn serve_http(engine: Arc<ResidentEngine>, addr_str: &str) -> Result<(), Str
             ))
         }
     }
-    let listener =
-        TcpListener::bind(addr).map_err(|e| format!("bind {addr} failed: {e}"))?;
+    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr} failed: {e}"))?;
     let actual_addr = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!("pm-atlas resident HTTP listening on http://{actual_addr}");
 
@@ -1502,7 +1517,10 @@ fn handle_http_connection(
             200,
             serde_json::json!({"ok": true, "service": "pm-atlas-resident/v3"}),
         ),
-        ("GET", "/stats") => (200, serde_json::json!({"ok": true, "stats": engine.stats()})),
+        ("GET", "/stats") => (
+            200,
+            serde_json::json!({"ok": true, "stats": engine.stats()}),
+        ),
         ("POST", "/refresh") => {
             let v = handle_rpc_request(engine, &serde_json::json!({"op": "refresh"}), shutdown);
             (if v["ok"] == true { 200 } else { 500 }, v)
@@ -1538,11 +1556,7 @@ fn handle_http_connection(
     write_http_json(&mut stream, status, &payload)
 }
 
-fn write_http_json(
-    stream: &mut TcpStream,
-    status: u16,
-    val: &serde_json::Value,
-) -> io::Result<()> {
+fn write_http_json(stream: &mut TcpStream, status: u16, val: &serde_json::Value) -> io::Result<()> {
     let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     let reason = match status {
         200 => "OK",
@@ -1586,9 +1600,24 @@ pub fn run_resident_benchmark(
     queries_per_thread: usize,
 ) -> BenchmarkReport {
     let topics = [
-        "goldbach", "selberg", "vaughan", "liouville", "parity", "bilinear",
-        "harman", "buchstab", "sieve", "majorarc", "minorarc", "divisor",
-        "ramanujan", "mobius", "zeta", "siegel", "dispersion", "largesieve",
+        "goldbach",
+        "selberg",
+        "vaughan",
+        "liouville",
+        "parity",
+        "bilinear",
+        "harman",
+        "buchstab",
+        "sieve",
+        "majorarc",
+        "minorarc",
+        "divisor",
+        "ramanujan",
+        "mobius",
+        "zeta",
+        "siegel",
+        "dispersion",
+        "largesieve",
     ];
     let mut docs = Vec::with_capacity(entries);
     for i in 0..entries {
@@ -1626,7 +1655,12 @@ pub fn run_resident_benchmark(
             line_no: 1,
             sha256: "0".repeat(64),
             conditionality: cond.to_string(),
-            verification_status: if cond == "unconditional" { "verified" } else { "unverified" }.to_string(),
+            verification_status: if cond == "unconditional" {
+                "verified"
+            } else {
+                "unverified"
+            }
+            .to_string(),
             has_sorry: false,
             primitive_only: i % 3 == 0,
             assumptions,
@@ -1900,7 +1934,10 @@ mod tests {
         })
         .unwrap();
         let st1 = eng.stats();
-        assert!(st1.ledger_doc_count >= 300, "ledger should load 351 entries");
+        assert!(
+            st1.ledger_doc_count >= 300,
+            "ledger should load 351 entries"
+        );
 
         // 写入新障碍 JSON 后执行增量刷新。
         let sample = serde_json::json!({
@@ -1912,7 +1949,11 @@ mod tests {
             "assumptions": ["must_not_stay_unconditional"],
             "tags": ["parity", "test"]
         });
-        fs::write(barriers.join("b.json"), serde_json::to_vec_pretty(&sample).unwrap()).unwrap();
+        fs::write(
+            barriers.join("b.json"),
+            serde_json::to_vec_pretty(&sample).unwrap(),
+        )
+        .unwrap();
 
         let st2 = eng.refresh().unwrap();
         assert_eq!(st2.kb_doc_count, 1);

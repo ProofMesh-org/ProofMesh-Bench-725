@@ -246,7 +246,9 @@ fn run_bench_resident(args: &[String]) -> Result<(), String> {
             "--entries" => {
                 i += 1;
                 let v = args.get(i).ok_or("--entries requires an integer")?;
-                entries = v.parse::<usize>().map_err(|e| format!("bad --entries: {e}"))?;
+                entries = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad --entries: {e}"))?;
             }
             "--concurrency" => {
                 i += 1;
@@ -257,7 +259,9 @@ fn run_bench_resident(args: &[String]) -> Result<(), String> {
             }
             "--queries-per-thread" => {
                 i += 1;
-                let v = args.get(i).ok_or("--queries-per-thread requires an integer")?;
+                let v = args
+                    .get(i)
+                    .ok_or("--queries-per-thread requires an integer")?;
                 queries_per_thread = v
                     .parse::<usize>()
                     .map_err(|e| format!("bad --queries-per-thread: {e}"))?;
