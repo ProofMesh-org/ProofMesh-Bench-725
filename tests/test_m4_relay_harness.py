@@ -48,17 +48,40 @@ def alter(path: Path, data: bytes) -> None:
 
 class ValidationTests(unittest.TestCase):
     def test_lean_at_g_is_not_an_acronym(self):
-        for tactic in ("rw [h] at g", "rw [pr] at g\nexact g", "simp at g", "rwa [pr] at   g",
-                       "simp at\tg", "look at g", "simp at%20g"):
+        for tactic in ("rw [h] at g", "simp at g", "rcases h at g", "exact g", "simp at g h",
+                       "rw [h] at g h", "rw [h] at g <;> exact g", "rwa [h] at g", "simp only [h] at g"):
             with self.subTest(tactic=tactic):
-                scan_text(tactic, [])
-                scan_text(json.dumps({"command": tactic}), ["private solution"], chat=False)
+                scan_text(tactic, [], lean_source=True)
+        for text in ("at g", "look at g", "rwa [pr] at   g", "simp at\tg", "simp at%20g",
+                     "rw [h] at&#32;g", "simp at\ng", r"simp at\u0020g", "-- rw [h] at g",
+                     "/- simp at g -/", 'def s := "simp at g"', 'def t := r#"rw [h] at g"#',
+                     'def «a; simp at g» := 1', "simp at g -- at g", "simp at g\n-- at  g"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "prohibited"):
+                scan_text(text, [], lean_source=True)
         for token in ("ATG", "atg", "ProofsATG", "ATGProofs", "A&#84;G", r"A\u0054G",
                       "A.T.G", "A-T-G", "A_T_G", "A T G", "AT G", "at.g", "ＡＴＧ"):
             with self.subTest(token=token), self.assertRaisesRegex(ValueError, "prohibited"):
-                scan_text("rw [h] at g\n" + token, [], chat=False)
+                scan_text("rw [h] at g\n" + token, [], lean_source=True)
         with self.assertRaisesRegex(ValueError, "custodian exclusion"):
-            scan_text("simp at g\nprivate solution", ["private solution"])
+            scan_text("simp at g\nprivate solution", ["private solution"], lean_source=True)
+
+    def test_prose_and_encoded_kb_locations_never_get_a_lean_exception(self):
+        for text in ("simp at g", "rw [h] at g", "# simp at g", "at g", "at  g", "at\tg",
+                     "at&#32;g", "at%20g", json.dumps({"command": "simp at g"})):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "prohibited"):
+                scan_text(text, [], chat=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kb = root / "seed"
+            for i, token in enumerate(("at  g", "at\tg", "at%20g", "at&#32;g", "simp at g")):
+                seed = kb / "lemmas" / f"case{i}.json"
+                manifest.write(seed, dict(id=f"case{i}", kind="lemma", trust_state="reviewed",
+                                          findings="benchmark: " + token))
+                with self.subTest(token=token), self.assertRaisesRegex(ValueError, "prohibited"):
+                    manifest.freeze_run(root / "run", demo.sample_plan(), "Task", kb, demo.sample_suite(),
+                                        answers=["private solution"])
+                self.assertFalse((root / "run").exists())
+                seed.unlink()
 
     def test_full_diagnostics_require_one_unsolved_error_across_both_streams(self):
         error = "<stdin>:3:2: error: unsolved goals\n" + "long context\n" * 6000
@@ -475,6 +498,21 @@ class CustodyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exclusion list"):
             manifest.read_run(self.root)
 
+    def test_git_lean_location_is_scoped_to_the_blob_path(self):
+        work = self.start("B")
+        obs = self.obs(work, "B")
+        source = "theorem multi (a : Nat) (g h : a + 0 = 0) : a = 0 := by\n  simp at g h\n  exact g\n"
+        (work / "Proof.lean").write_text(source)
+        self.seal("B", 0, obs)
+        nxt = self.start("B", 1)
+        scan_tree(nxt, [], git=True)
+        (nxt / "note.md").write_text(source)
+        subprocess.run(["git", "add", "note.md"], cwd=nxt, check=True)
+        subprocess.run(["git", "commit", "-qm", "prose"], cwd=nxt, check=True)
+        (nxt / "note.md").unlink()
+        with self.assertRaisesRegex(ValueError, "prohibited"):
+            scan_tree(nxt, [], git=True)
+
     def test_git_history_and_hidden_deleted_blob(self):
         work = self.start("B")
         obs = self.obs(work, "B")
@@ -671,6 +709,51 @@ class CustodyTests(unittest.TestCase):
 
 @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
 class LeanTests(unittest.TestCase):
+    def test_worker_cannot_branch_on_the_frozen_environment(self):
+        source = ("def selected : Prop := by first | have _ := m4FrozenTarget; exact False | exact True\n"
+                  'local notation "False" => selected\n'
+                  "theorem dual : (¬ False) → True := by intro h; trivial\n")
+        self.assertTrue(lean.check_claim(source, "dual", "(¬ True) → True"))
+        self.assertFalse(lean.check_claim(source, "dual", "(¬ False) → True"))
+        statement = "∀ (D : List Nat) (d : Nat), (if d ∈ D then (1 : Nat) else 0) ≤ 1"
+        proof = f"theorem membership : {statement} := by intro D d; split <;> decide\n"
+        for name in ("m4FrozenTarget", "m4FrozenTarget._proof_1"):
+            collision = f"theorem {name} : True := True.intro\n" + proof
+            with self.subTest(name=name):
+                self.assertTrue(lean.checked_lean(lean.audit_source(collision)))
+                self.assertFalse(lean.check_claim(collision, "membership", statement))
+
+    def test_ablation_keeps_other_theorems_and_ignores_forged_trace(self):
+        side = "theorem side : True := True.intro\n"
+        upstream = demo.UPSTREAM + side
+        trace = 'error: Unknown identifier `stepResult`'
+        body = (" by\n  first\n  | have _ := side; skip\n"
+                f'  | trace "{trace}"\n    trace "{"x" * 3100}"\n'
+                "  have spare := side\n  first\n  | intro f hz h n\n"
+                "    rw [stepResult f h n, hz, Nat.zero_add]\n"
+                "  | intro f hz h n\n    induction n with\n"
+                "    | zero => exact hz\n    | succ n ih => rw [h, ih]\n")
+        downstream = lean.theorem_header("conclusion", demo.PROP) + body
+        command = lean_diagnostics.command(lean.lean_command(), "stepResult", (0, len(downstream)))
+        removed = runtime.verifier.verify_lean_source(downstream, declaration="conclusion", command=command)
+        self.assertEqual(removed["exit_code"], 1)
+        self.assertFalse(lean_diagnostics.unpack(removed)["diagnostics"]["lost_dependency"])
+        result = lean.replay(upstream + downstream, upstream, "conclusion", demo.PROP,
+                             dict(dependency="stepResult", redo_by="other", redo_proof=demo.REDO))
+        self.assertEqual(result["contract_verdict"], "no_downstream_dep")
+        self.assertTrue(lean.checked_lean(result["ablation"]))
+        self.assertFalse(result["verified"])
+
+    def test_ablation_requires_the_nominated_error_in_the_consumer(self):
+        code = "theorem consumer : True := helper\n"
+        for text, end, expected in ((code, len(code), True), (code, 8, False),
+                                    (code + "def bad : Nat := false\n", len(code), False)):
+            with self.subTest(end=end, extra=text != code):
+                cmd = lean_diagnostics.command(lean.lean_command(), "helper", (0, end))
+                raw = runtime.verifier.verify_lean_source(text, declaration="consumer", command=cmd)
+                result = lean_diagnostics.unpack(raw)
+                self.assertEqual(result["diagnostics"]["lost_dependency"], expected)
+
     def test_frozen_target_keeps_decidable_membership_auxiliary_proofs(self):
         statement = "∀ (D : List Nat) (d : Nat), (if d ∈ D then (1 : Nat) else 0) ≤ 1"
         source = f"theorem membership : {statement} := by\n  intro D d\n  split <;> decide\n"
@@ -853,6 +936,7 @@ class EndToEndTests(unittest.TestCase):
         return data, review
 
     def test_demo_actual_lean_atlas_blind_adjudication_and_null_cost(self):
+        self.assertTrue(all(audit["audit_revision"] == 5 for audit in self.audit.values()))
         self.assertTrue(self.report["synthetic"])
         self.assertEqual(self.report["verdict"], "No-Go")
         self.assertIn("cost_unknown", self.report["blockers"])
@@ -887,6 +971,16 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(set(submission), {"problem", "work"})
             self.assertNotRegex(str(submission), blinding.FINGERPRINT)
         self.assertTrue((self.root / "reports/scorecard.md").is_file())
+
+    def test_revision_four_receipts_cannot_authorize_scoring(self):
+        root = self.copy_run()
+        (root / "reports").rename(root / "prior")
+        (root / "audits").rename(root / "prior-audits")
+        for arm, audit in self.audit.items():
+            manifest.commit(root / "audits" / f"{arm}.json", dict(audit, audit_revision=4))
+        with self.assertRaisesRegex(ValueError, "stale audit"):
+            scorer.score(root, self.ratings["independent"], self.ratings["adjudicator"])
+        self.assertFalse((root / "reports").exists())
 
     def test_blind_projection_and_structural_tampering(self):
         root = self.copy_run()

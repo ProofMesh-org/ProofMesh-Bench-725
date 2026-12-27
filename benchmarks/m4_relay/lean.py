@@ -216,6 +216,28 @@ def _replace_dependency(source: str, upstream: str, name: str, ranges: list) -> 
     return verify(variant.decode(), name)
 
 
+def _ablation(source: str, upstream: str, edge: dict) -> tuple[str, tuple[int, int]] | None:
+    """Remove only the nominated command. Bind diagnostics to the consumer's proof body."""
+    if any(len(edge.get(key, [])) != 1 for key in ("ranges", "declarations", "consumers")):
+        return None
+    start, stop = edge["declarations"][0]
+    rhs, end = edge["ranges"][0]
+    first, last = edge["consumers"][0]
+    raw = source.encode()
+    if not (0 <= start < rhs < end <= stop <= len(upstream.encode()) <= first < last <= len(raw)):
+        return None
+    # Lean reports UTF-8 byte ranges. Diagnostic columns count characters in
+    # the exact text sent to the bridge, including escaped literal values.
+    prefix = (raw[:start] + b"\n" + raw[stop:first]).decode()
+    body = raw[first:last].decode()
+    removed = _verifier_source(prefix + body + raw[last:].decode())
+    before = _verifier_source(prefix)
+    through = _verifier_source(prefix + body)
+    if not removed.startswith(through) or not through.startswith(before):
+        return None
+    return removed, (len(before), len(through))
+
+
 def replay(source: str, upstream: str, name: str, statement: str, spec: dict) -> dict:
     """Require a live proof edge, targeted ablation, both routine failures and a clean redo."""
     dep = spec["dependency"]
@@ -228,11 +250,15 @@ def replay(source: str, upstream: str, name: str, statement: str, spec: dict) ->
     edge = _inspect(source, name, statement, dep)
     if not checked_lean(edge):
         return {"verified": False, "contract_verdict": "unverified", "reason": "target or reduction failed"}
+    variant = _ablation(source, upstream, edge)
+    if variant is None:
+        return {"verified": False, "contract_verdict": "unverified", "reason": "ambiguous declaration spans"}
+    ablated, bounds = variant
     live = edge["direct"] and edge["live"]
     helper = _replace_dependency(source, upstream, name, edge["ranges"])
-    result = verifier.three_way_replay(_verifier_source(source), _verifier_source(downstream),
+    result = verifier.three_way_replay(_verifier_source(source), ablated,
                                        _verifier_source(header + " " + _ROUTINE),
-                                       declaration=name, command=lean_diagnostics.command(lean_command(), dep))
+                                       declaration=name, command=lean_diagnostics.command(lean_command(), dep, bounds))
     removed = lean_diagnostics.unpack(result["removed"] or {})
     routine = lean_diagnostics.unpack(result["replacement"] or {})
     lost_dep = removed.get("diagnostics", {}).get("lost_dependency") is True

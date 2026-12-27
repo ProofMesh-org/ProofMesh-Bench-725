@@ -14,7 +14,7 @@ from .schema import SCHEMA, millis, require
 from .workspace import history, interrupted_lineage, project_kb
 
 ACCEPTED = {"reviewed", "verified"}
-AUDIT_REVISION = 4
+AUDIT_REVISION = 5
 
 
 def _seed(root: Path, plan: dict) -> tuple[dict, set]:

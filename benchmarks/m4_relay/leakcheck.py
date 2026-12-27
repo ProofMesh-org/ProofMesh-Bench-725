@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -14,18 +15,27 @@ from urllib.parse import unquote
 from benchmarks.blind.blindlib.leakcheck import bundle_terms
 from benchmarks.blind.blindlib.seal import check_bundle_against_commitment
 
+from .lean import _strip_comments_and_strings
 from .schema import require, strings
 
-FORBIDDEN = re.compile(
-    # Lowercase "at g" is a Lean tactic location. Keep case until this exception
-    # is checked, including on the CamelCase-split view of each decoding layer.
-    r"(?<![a-z])(?!(?-i:at\s+g))(?:atg|a[\W_]*t[\W_]*g(?![a-z]))|open[\W_]*ai[\W_]*math"
+_ATG = re.compile(r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))", re.I)
+# Recognize locations on the original lexical code only. In particular, no
+# whitespace folding, Unicode normalization or unescaping may create a location.
+_LOCATION = re.compile(
+    r"(?m)(?:^|:=[ \t]*by\b|=>|[;·|]|<;>)[ \t]*"
+    r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:[ \t]+only)?)[ \t]*\[[^\n;]*\]"
+    r"|simp|dsimp|rcases[ \t]+[\w']+)[ \t]+at (?P<hyp>g)(?=$|[\s;,<)])"
+)
+
+_OTHER = re.compile(
+    r"open[\W_]*ai[\W_]*math"
     r"|f[\W_]*u[\W_]*z[\W_]*e[\W_]*y[\W_]*a[\W_]*m"
     r"|(?:blind[\W_]*)?(?:answer[\W_]*key|gold[\W_]*answer|standard[\W_]*answer)"
     r"|blind[\W_]*(?:test[\W_]*)?(?:answer|solution)|sealed[\W_]*bundle|标准答案|盲测答案"
     r'|["\'](?:answer|proof_body|order_seed)["\']\s*:',
     re.IGNORECASE,
 )
+FORBIDDEN = re.compile(_ATG.pattern + "|" + _OTHER.pattern, re.I)
 FAMILY_ID = re.compile(r"(?:family|家族)[\W_]*(?:(?:number|no|id|编号)[\W_]*)?(\d+)")
 CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 ROLE = (r"(?:assistant|user|system|developer)\]?"
@@ -97,14 +107,34 @@ def _excluded_family(text: str) -> bool:
     return False
 
 
-def scan_text(s: str, terms: list[str], *, chat: bool = True) -> None:
+def _location_view(source: str) -> str:
+    code = _strip_comments_and_strings(source)
+    code = re.sub(r"«[^»]*»", lambda m: " " * len(m[0]), code)
+    view = list(source)
+    for match in _LOCATION.finditer(code):
+        # A masked literal/comment may look like whitespace. Require an exact
+        # raw spelling too, and leave every other byte of prose visible.
+        end = match.end("hyp")
+        if source[end - 4:end] == "at g":
+            view[end - 1] = "0"
+    return "".join(view)
+
+
+def scan_text(s: str, terms: list[str], *, chat: bool = True, lean_source: bool = False) -> None:
     # Never echo a matched answer (even when the match is in a filename).
+    pattern = FORBIDDEN
+    if lean_source and "at g" in s:
+        acronym_view = _location_view(s)
+        for layer in decoded_forms(acronym_view):
+            require(not _ATG.search(layer) and not _ATG.search(CAMEL_BOUNDARY.sub(" ", layer)),
+                    "leakcheck: prohibited or binary material")
+        pattern = _OTHER
     for decoded in decoded_forms(s):
         words = CAMEL_BOUNDARY.sub(" ", decoded)
         body = decoded.casefold()
         compact = SEPARATORS.sub("", body)
-        require("\x00" not in body and not FORBIDDEN.search(decoded)
-                and (words == decoded or not FORBIDDEN.search(words)) and "openaimath" not in compact
+        require("\x00" not in body and not pattern.search(decoded)
+                and (words == decoded or not pattern.search(words)) and "openaimath" not in compact
                 and not _excluded_family(body) and not _excluded_family(compact),
                 "leakcheck: prohibited or binary material")
         if chat:
@@ -142,11 +172,11 @@ def files(root: Path, *, terms: list[str] | None = None, chat: bool = True):
             yield p
 
 
-def git_text(rel: str, raw: bytes) -> bytes:
+def _git_text(rel: str, raw: bytes, blob_types: dict[bytes, set[bool]]) -> tuple[bytes, bytes | None]:
     # B repositories are initialized without templates, remotes, filters or packing.
     if rel == ".git/index":
         require(raw.startswith(b"DIRC"), "invalid Git index")
-        return re.sub(rb"[^\x20-\x7e]+", b" ", raw)
+        return re.sub(rb"[^\x20-\x7e]+", b" ", raw), None
     if re.fullmatch(r"\.git/objects/[0-9a-f]{2}/[0-9a-f]{38}", rel):
         obj = zlib.decompressobj()
         data = obj.decompress(raw) + obj.flush()
@@ -154,29 +184,48 @@ def git_text(rel: str, raw: bytes) -> bytes:
         header, _, body = data.partition(b"\0")
         kind, size = header.split()
         require(int(size) == len(body), "invalid Git object size")
+        oid = hashlib.sha1(data, usedforsecurity=False).digest()
+        require(oid.hex() == "".join(rel.split("/")[-2:]), "Git object digest mismatch")
         if kind == b"tree":
             names = []
             while body:
                 name, _, tail = body.partition(b"\0")
                 require(len(tail) >= 20 and name.split()[0] in (b"100644", b"100755", b"40000"),
                         "unsafe Git tree")
-                names.append(name.split(b" ", 1)[1])
+                filename = name.split(b" ", 1)[1]
+                names.append(filename)
+                if not name.startswith(b"40000 "):
+                    blob_types.setdefault(tail[:20], set()).add(filename.endswith(b".lean"))
                 body = tail[20:]
-            return b"\n".join(names)
+            return b"\n".join(names), None
         require(kind in (b"blob", b"commit"), "unsupported Git object")
-        return body
+        return body, oid if kind == b"blob" else None
     require(rel in {".git/config", ".git/HEAD", ".git/COMMIT_EDITMSG", ".git/refs/heads/main",
                     ".git/logs/HEAD", ".git/logs/refs/heads/main", ".git/ORIG_HEAD"},
             "only local loose-object Git history on main is supported")
-    return raw
+    return raw, None
 
 
 def scan_tree(root: Path, terms: list[str], *, git: bool = False, chat: bool = True) -> None:
+    blob_types: dict[bytes, set[bool]] = {}
+    pending = []
     for path in files(root, terms=terms, chat=chat):
         rel = path.relative_to(root).as_posix()
         scan_text(rel, terms, chat=chat)
         raw = path.read_bytes()
         if ".git" in Path(rel).parts:
             require(git and rel.startswith(".git/"), "unexpected Git metadata")
-            raw = git_text(rel, raw)
-        scan_text(raw.decode("utf-8"), terms, chat=chat)
+            raw, oid = _git_text(rel, raw, blob_types)
+            if oid is not None and b"at g" in raw:
+                pending.append((oid, raw))
+                continue
+            scan_text(raw.decode("utf-8"), terms, chat=chat)
+        else:
+            if git and b"at g" in raw:
+                oid = hashlib.sha1(b"blob %d\0" % len(raw) + raw, usedforsecurity=False).digest()
+                blob_types.setdefault(oid, set()).add(path.suffix == ".lean")
+            scan_text(raw.decode("utf-8"), terms, chat=chat, lean_source=path.suffix == ".lean")
+    # Git can retain deleted files. Only unambiguous Lean blobs may use the
+    # exception, never filenames, commits, unbound objects or mixed aliases.
+    for oid, raw in pending:
+        scan_text(raw.decode("utf-8"), terms, chat=chat, lean_source=blob_types.get(oid) == {True})
