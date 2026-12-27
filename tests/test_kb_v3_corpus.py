@@ -15,10 +15,13 @@ import time
 import unicodedata
 import unittest
 from collections import Counter
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KB = ROOT / "kb" / "v3"
+MANIFEST = KB / "seed-v1.txt"
+AUDIT = KB / "tools" / "audit_corpus.py"
 sys.path.insert(0, str(ROOT / "contracts" / "bench-1227"))
 
 import handoff  # noqa: E402
@@ -43,8 +46,61 @@ def read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def corpus() -> dict[str, dict]:
-    return {p.stem: read(p) for p in KB.glob("*/*.json")}
+def seed_cards() -> dict[str, dict]:
+    paths = [KB / name for name in MANIFEST.read_text(encoding="utf-8").splitlines()]
+    return {p.stem: read(p) for p in paths}
+
+
+def seed_snapshot(root: Path, docs: dict[str, dict]) -> None:
+    """Give fixed Atlas expectations a closed graph, independent of relay traffic."""
+    paths = [MANIFEST, KB / "README.md"]
+    for key, d in docs.items():
+        paths.append(KB / d["category"] / (key + ".json"))
+        paths.extend(ROOT / name for name in d.get("artifact_paths", []))
+    for path in paths:
+        target = root / path.resolve().relative_to(KB)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+
+
+def run_audit(root: Path, *flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", "-B", str(AUDIT), "--root", str(root), *flags],
+                          capture_output=True, text=True, encoding="utf-8", timeout=20)
+
+
+def seed_metadata(d: dict) -> dict:
+    return d["extra"] if d["kind"] == "handoff" else d
+
+
+def is_prime(n: int) -> bool:
+    return n >= 2 and all(n % d for d in range(2, math.isqrt(n) + 1))
+
+
+def sieve_control(case: dict) -> tuple[Fraction, list[int], list[int]]:
+    """Evaluate the finite lower bound and return every violating index and survivor."""
+    n, z = case["N"], case["z"]
+    if type(z) is not int or z <= math.isqrt(n):
+        raise ValueError("expected a positive integer z > isqrt(N)")
+    product = math.prod(p for p in range(2, z) if is_prime(p))
+    complements = [n - p for p in range(2, n - 1) if is_prime(p)]
+    margin = Fraction(0)
+    weights = {}
+    for key, value in case["coefficients"].items():
+        d = int(key)
+        if not 1 <= d <= case["D"] or product % d:
+            raise ValueError("invalid sieve divisor")
+        weights[d] = Fraction(value)
+        main = case["Y"] * Fraction(case["densities"][key])
+        error = Fraction(case["errors"][key])
+        if abs(sum(m % d == 0 for m in complements) - main) > error:
+            raise ValueError("incorrect remainder enclosure")
+        margin += weights[d] * main - abs(weights[d]) * error
+    violations = []
+    for m in range(2, n + 1):
+        weight = sum(c for d, c in weights.items() if m % d == 0)
+        if weight > int(math.gcd(m, product) == 1):
+            violations.append(m)
+    return margin, violations, [m for m in complements if math.gcd(m, product) == 1]
 
 
 def descendants(docs: dict[str, dict], root: str) -> set[str]:
@@ -60,16 +116,16 @@ def descendants(docs: dict[str, dict], root: str) -> set[str]:
 class CorpusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.docs = corpus()
+        cls.docs = seed_cards()
         cls.controls = cls.docs["prob-parity-wall-dag"]["controls"]
 
     def test_categories_domains_and_trust(self):
         counts = Counter(d["category"] for d in self.docs.values())
-        domains = {d["quantifier_domain"] for d in self.docs.values()}
+        domains = {seed_metadata(d)["quantifier_domain"] for d in self.docs.values()}
         self.assertEqual(set(counts), set(handoff.KB_CATEGORIES))
-        self.assertGreaterEqual(len(self.docs), 45)
-        self.assertEqual(len(self.docs), len(list(KB.rglob("*.json"))))
-        self.assertFalse(any((KB / "_drafts").glob("*")))
+        self.assertEqual(len(self.docs), 55)
+        self.assertCountEqual(MANIFEST.read_text(encoding="utf-8").splitlines(),
+                              [f"{d['category']}/{key}.json" for key, d in self.docs.items()])
         self.assertEqual({d["status"] for d in self.docs.values() if d["kind"] == "route"},
                          {"open", "blocked", "proved", "refuted"})
         self.assertEqual(self.docs["route-chen-switching"]["target_status"],
@@ -80,9 +136,11 @@ class CorpusTests(unittest.TestCase):
                 self.assertRegex(key, handoff.ENTRY_ID_RE)
                 self.assertEqual(d["kind"], d["category"].removesuffix("s"))
                 self.assertTrue((KB / d["category"] / (key + ".json")).is_file())
-                for field in ("title", "summary", "statement", "quantifier_domain"):
-                    self.assertTrue(d[field].strip())
-                self.assertEqual(domains.intersection(d["tags"]), {d["quantifier_domain"]})
+                self.assertTrue(d["title"].strip())
+                meta = seed_metadata(d)
+                for field in ("summary", "statement", "quantifier_domain"):
+                    self.assertTrue(meta[field].strip())
+                self.assertEqual(domains.intersection(d["tags"]), {meta["quantifier_domain"]})
                 self.assertTrue(d["evidence"])
                 for field in ("evidence", "assumptions", "tags", "depends_on", "derived_from",
                               "refutes", "supersedes"):
@@ -108,8 +166,23 @@ class CorpusTests(unittest.TestCase):
                 self.assertEqual(d["trust_state"] == "verified", d["kind"] == "lemma")
                 self.assertEqual(d["trust_state"] == "refuted", key == ROUTE)
 
+    @unittest.skipUnless((ROOT / ".git").exists(), "source archive has no Git index")
+    def test_no_git_tracked_drafts(self):
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "kb/v3/_drafts"], cwd=ROOT, timeout=20
+        )
+        self.assertEqual(tracked, b"")
+
+    def test_live_corpus(self):
+        result = run_audit(KB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        counts = {cat: len(list((KB / cat).glob("*.json"))) for cat in handoff.KB_CATEGORIES}
+        self.assertEqual(json.loads(result.stdout)["categories"], counts)
+
     def test_exclusions_and_utf8_lf(self):
         for path in KB.rglob("*"):
+            if handoff.DRAFTS_DIRNAME in path.relative_to(KB).parts:
+                continue
             with self.subTest(file=path):
                 self.assertFalse(path.is_symlink())
                 name = path.relative_to(KB).as_posix()
@@ -127,21 +200,24 @@ class CorpusTests(unittest.TestCase):
         for stage in range(3):
             key = f"handoff-stage-{stage}-to-{stage+1}"
             d = self.docs[key]
-            self.assertEqual((d["from_stage"], d["to_stage"]), (stage, stage + 1))
+            extra = d["extra"]
+            self.assertEqual((extra["from_stage"], extra["to_stage"]), (stage, stage + 1))
+            self.assertEqual(extra["summary"], d["findings"])
+            self.assertEqual(extra["statement"], d["goal"])
             self.assertEqual(d["schema"], handoff.HANDOFF_SCHEMA)
             self.assertEqual(d["trust_state"], "reviewed")
             self.assertEqual(d["parent_ids"], parents)
             self.assertEqual(d["derived_from"], parents)
             self.assertEqual(handoff.handoff_from_dict(d).trust_state, "draft")
             restored = handoff.handoff_from_dict(d, allow_trusted_state=True).to_dict(entry_id=key)
-            self.assertEqual(restored, {k: d[k] for k in restored})
+            self.assertEqual(restored, d)
             parents = [key]
 
     def test_audit_rejects_damaged_graph_and_receipts(self):
         # The audit must fail before executing any program from a damaged snapshot.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "v3"
-            shutil.copytree(KB, root)
+            seed_snapshot(root, self.docs)
             damaged = [
                 (MASK, {"derived_from": [EXPERIMENT]}, "cycle"),
                 (EXPERIMENT, {"depends_on": ["unknown-id"]}, "invalid depends_on"),
@@ -153,10 +229,7 @@ class CorpusTests(unittest.TestCase):
                     doc = self.docs[key]
                     path = root / doc["category"] / (key + ".json")
                     path.write_text(json.dumps({**doc, **changes}), encoding="utf-8")
-                    result = subprocess.run(
-                        [sys.executable, "-I", "-B", str(KB / "tools" / "audit_corpus.py"),
-                         "--root", str(root)], capture_output=True, text=True, timeout=20,
-                    )
+                    result = run_audit(root)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(message, result.stderr.lower())
                     shutil.copyfile(KB / path.relative_to(root), path)
@@ -183,8 +256,7 @@ class CorpusTests(unittest.TestCase):
                 source = path.read_text(encoding="utf-8")
                 self.assertNotRegex(source, r"\b(sorry|admit|axiom|native_decide|unsafe)\b")
                 self.assertRegex(source, r"\btheorem\s+" + re.escape(r["declaration"].split(".")[-1]) + r"\b")
-        self.assertGreaterEqual(len(sources), 8)
-        self.assertEqual(sources, set(KB.rglob("*.lean")))
+        self.assertEqual(len(sources), 8)
 
     def test_real_lean_436_kernel_and_standard_axioms(self):
         cmd = verifier.detect_lean_command()
@@ -221,8 +293,9 @@ class CorpusTests(unittest.TestCase):
                 sources.add(path)
                 self.assertEqual(d["artifact_hashes"], {name: sha(path.read_bytes())})
                 run = d["execution"]
-                self.assertEqual(run["command"], ["python3", "-I", "-B", name])
-                result = subprocess.run([sys.executable, "-I", "-B", name], cwd=ROOT,
+                flags = ["--seed-only"] if path == AUDIT else []
+                self.assertEqual(run["command"], ["python3", "-I", "-B", name, *flags])
+                result = subprocess.run([sys.executable, "-I", "-B", name, *flags], cwd=ROOT,
                                         capture_output=True, timeout=60)
                 self.assertEqual((result.returncode, result.stderr), (0, b""))
                 self.assertEqual(run["exit_code"], 0)
@@ -230,7 +303,7 @@ class CorpusTests(unittest.TestCase):
                 self.assertEqual(sha(out), run["stdout_sha256"])
                 self.assertEqual(out.decode("utf-8"), run["stdout"])
                 self.assertTrue(json.loads(out))
-        self.assertEqual(sources, set(KB.rglob("*.py")))
+        self.assertEqual(len(sources), 8)
 
     def test_frozen_sieve_rejects_positive_but_invalid_weight(self):
         dag = self.docs["prob-parity-wall-dag"]
@@ -238,23 +311,53 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(dag["subgoals"], dag["depends_on"])
         self.assertCountEqual(self.controls, dag["subgoals"])
         self.assertTrue(all(self.docs[k]["status"] == "frozen" for k in self.controls))
-        case = self.controls["prob-sieve-weight-positivity-boundary"]
+        key = "prob-sieve-weight-positivity-boundary"
+        for card in (dag, self.docs[key]):
+            self.assertIn("positive integer z > isqrt(N)", card["statement"])
+            self.assertIn("positive integer z > isqrt(N)", card["acceptance_test"])
+        case = self.controls[key]
         self.assertEqual((case["N"], case["z"], case["D"]), (10, 4, 1))
-        complements = [case["N"] - p for p in (2, 3, 5, 7)]
-        margin = 0
-        m = case["violating_complement"]
-        self.assertIn(m, complements)
-        weight = 0
-        for d, c in case["coefficients"].items():
-            main = case["Y"] * case["densities"][d]
-            error = case["errors"][d]
-            self.assertLessEqual(abs(sum(x % int(d) == 0 for x in complements) - main), error)
-            margin += c * main - abs(c) * error
-            if m % int(d) == 0:
-                weight += c
+        self.assertEqual(case["rejected_z"], -4)
+        for z in (case["rejected_z"], 0, math.isqrt(case["N"]), 4.0):
+            with self.subTest(z=z), self.assertRaisesRegex(ValueError, "positive integer"):
+                sieve_control({**case, "z": z})
+        margin, violations, _ = sieve_control(case)
         self.assertEqual(margin, case["expected_margin"])
         self.assertGreater(margin, 0)
-        self.assertGreater(weight, int(math.gcd(m, 2 * 3) == 1))
+        self.assertEqual(violations, [2, 3, 4, 6, 8, 9, 10])
+        self.assertIn(case["violating_complement"], violations)
+
+    def test_mobius_positive_control(self):
+        case = self.controls["prob-sieve-weight-positivity-boundary"]["positive_control"]
+        self.assertEqual((case["N"], case["z"], case["D"]), (10, 4, 6))
+        self.assertEqual(case["coefficients"], {"1": 1, "2": -1, "3": -1, "6": 1})
+        margin, violations, survivors = sieve_control(case)
+        self.assertEqual((margin, violations, survivors), (2, [], [7, 5]))
+        self.assertEqual((case["expected_margin"], case["survivors"]), (margin, survivors))
+        self.assertTrue(all(map(is_prime, survivors)))
+
+    def test_linear_route_restricted_support_and_endpoint(self):
+        route = self.docs["route-linear-selberg"]
+        self.assertIn("z>√(3N/4)", route["statement"])
+        self.assertIn("θ=1", route["barriers"])
+        product = math.prod(p for p in range(2, 9) if is_prime(p))
+        complements = [100 - p for p in range(25, 51) if is_prime(p)]
+        self.assertEqual([m for m in complements if math.gcd(m, product) == 1], [71, 59, 53])
+
+        def lower(s):
+            self.assertLessEqual(s, 4)
+            return 0 if s <= 2 else 2 * math.exp(0.5772156649015329) * math.log(s - 1) / s
+
+        # At z=0.9√N the endpoint coefficient decreases towards zero from above.
+        ratios = []
+        for n, z in ((100, 9), (10000, 90), (1000000, 900)):
+            self.assertLess(3 * n // 4, z*z)
+            self.assertLess(z*z, n)
+            ratios.append(math.log(n) / math.log(z))
+        self.assertAlmostEqual(lower(ratios[0]), 0.155645, places=6)
+        self.assertTrue(lower(ratios[0]) > lower(ratios[1]) > lower(ratios[2]) > 0)
+        self.assertGreater(lower(0.98 * ratios[0]), 0)
+        self.assertEqual(lower(0.98 * ratios[-1]), 0)
 
     def test_exact_controls_and_sieve_enclosures(self):
         def output(key):
@@ -309,7 +412,7 @@ class CorpusTests(unittest.TestCase):
         case = self.controls["prob-pointwise-vs-average-gap"]
         self.assertEqual(case["even_range"], [4, limit])
         # Trial division and pair enumeration are independent of the sieve/half-range code.
-        primes = [n for n in range(2, limit) if all(n % d for d in range(2, math.isqrt(n) + 1))]
+        primes = [n for n in range(2, limit) if is_prime(n)]
         counts = [0] * (limit + 1)
         for p in primes:
             for q in primes:
@@ -328,10 +431,14 @@ class CorpusTests(unittest.TestCase):
 class AtlasCorpusTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.docs = corpus()
+        cls.docs = seed_cards()
         cls.binary = detect_pm_atlas_bin()
         if not cls.binary:
             raise FileNotFoundError("Set PM_ATLAS_BIN to the PR #106 pm-atlas binary")
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.seed_root = Path(tmp.name) / "v3"
+        seed_snapshot(cls.seed_root, cls.docs)
 
     def test_stdio_status_refresh_and_query_all_entries(self):
         kinds = {d["kind"] for d in self.docs.values()}
@@ -340,7 +447,7 @@ class AtlasCorpusTests(unittest.TestCase):
         queries.extend({"op": "query", "params": {"kind": k, "slot": "kb-v3", "limit": 50}}
                        for k in sorted(kinds))
         raw = "".join(json.dumps(q) + "\n" for q in queries)
-        proc = subprocess.run([str(self.binary), "serve", "--kb-root", str(KB), "--stdio"],
+        proc = subprocess.run([str(self.binary), "serve", "--kb-root", str(self.seed_root), "--stdio"],
                               input=raw, capture_output=True, text=True, encoding="utf-8",
                               timeout=60, check=True)
         responses = [json.loads(s) for s in proc.stdout.splitlines()]
@@ -360,7 +467,8 @@ class AtlasCorpusTests(unittest.TestCase):
             key = hit["doc_id"]
             with self.subTest(entry=key):
                 d = self.docs[key]
-                for field in ("kind", "title", "summary", "trust_state", "verification_status",
+                self.assertEqual(hit["summary"], seed_metadata(d)["summary"])
+                for field in ("kind", "title", "trust_state", "verification_status",
                               "conditionality", "assumptions", "tags"):
                     self.assertEqual(hit[field], d[field])
                 self.assertEqual(hit["source_path"], f"{d['category']}/{key}.json")
@@ -374,7 +482,7 @@ class AtlasCorpusTests(unittest.TestCase):
                         self.assertIn((relation, parent), neighbors)
 
     def test_impact_whole_graph_and_strict_retrieval(self):
-        with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[KB], include_ledger=False) as atlas:
+        with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[self.seed_root], include_ledger=False) as atlas:
             self.assertTrue(atlas.ping()["ok"])
             actual = atlas.query("", unconditional_only=True, limit=50)
             self.assertEqual({h["doc_id"] for h in actual["hits"]},
@@ -383,7 +491,7 @@ class AtlasCorpusTests(unittest.TestCase):
             self.assertEqual(atlas.query("小弧 Parseval", kind="barrier")["hits"][0]["doc_id"],
                              "bar-minor-arc-l2")
             for scope in ("average-over-even", "every-even-integer", "finite-even-range"):
-                expected_scope = {k for k, d in self.docs.items() if d["quantifier_domain"] == scope}
+                expected_scope = {k for k, d in self.docs.items() if seed_metadata(d)["quantifier_domain"] == scope}
                 self.assertTrue(expected_scope)
                 hits = atlas.query("", tag=scope, limit=50)["hits"]
                 self.assertEqual({h["doc_id"] for h in hits}, expected_scope)
@@ -402,13 +510,67 @@ class AtlasCorpusTests(unittest.TestCase):
                         if row["needs_recheck"]:
                             self.assertEqual(set(row["invalidated_by"]), REFUTERS | {ROUTE})
 
+    def test_draft_to_non_author_promotion_preserves_seed_replay(self):
+        key = "Relay_4.1"
+        parent = "exp-goldbach-counts"
+        item = handoff.ResearchHandoff(
+            goal="Check the ordered count at 10", findings="R(10)=3", assumptions=[],
+            evidence=["3+7, 5+5, 7+3"], barriers="Finite example only",
+            next_steps=["Check 12."], depends_on=[parent], tags=["relay-count"],
+            conditionality="finite_numeric", author_id="explorer",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "v3"
+            shutil.copytree(self.seed_root, root)
+            draft = item.save_draft(root, key)
+            self.assertEqual(read(draft)["trust_state"], "draft")
+            # A partially written draft and unpublished code must also be invisible.
+            (draft.parent / "partial.json").write_text("{", encoding="utf-8")
+            (draft.parent / "probe.py").write_text("raise RuntimeError", encoding="utf-8")
+            baseline = run_audit(root)
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            receipt = self.docs["tool-corpus-audit"]["execution"]
+            self.assertEqual(sha(baseline.stdout.encode()), receipt["stdout_sha256"])
+            with ResidentAtlasClient(atlas_bin=self.binary, kb_roots=[root], include_ledger=False) as atlas:
+                self.assertEqual(atlas.query("", tag="relay-count", include_drafts=True)["hits"], [])
+                with self.assertRaises(ValueError):
+                    handoff.promote_draft_to_kb_v3(root, key, decision="accepted",
+                                                   author_id="explorer", reviewer_id="explorer")
+                promoted = handoff.promote_draft_to_kb_v3(
+                    root, key, decision="accepted", reviewer_id="refuter", author_id="explorer"
+                )
+                self.assertFalse(draft.exists())
+                doc = read(promoted)
+                self.assertNotIn("quantifier_domain", doc)
+                self.assertNotIn("extra", doc)
+                self.assertTrue(atlas.refresh()["ok"])
+                hit, = atlas.query("", tag="relay-count")["hits"]
+                self.assertEqual((hit["doc_id"], hit["summary"], hit["trust_state"]),
+                                 (key, item.findings, "reviewed"))
+                self.assertEqual(hit["sha256"], sha(promoted.read_bytes()))
+                self.assertIn(key, {row["doc_id"] for row in atlas.impact(parent)["impacted"]})
+
+            live = run_audit(root)
+            self.assertEqual(live.returncode, 0, live.stderr)
+            before, after = json.loads(baseline.stdout), json.loads(live.stdout)
+            self.assertEqual(after["documents"], before["documents"] + 1)
+            self.assertEqual(after["edges"], before["edges"] + 1)
+            seed = run_audit(root, "--seed-only")
+            self.assertEqual(seed.returncode, 0, seed.stderr)
+            self.assertEqual(seed.stdout, receipt["stdout"])
+            for changes in ({"goal": ""}, {"schema": "wrong"},
+                            {"review": {**doc["review"], "reviewer_id": "explorer"}}):
+                with self.subTest(changes=changes):
+                    promoted.write_text(json.dumps({**doc, **changes}), encoding="utf-8")
+                    self.assertNotEqual(run_audit(root).returncode, 0)
+
     def test_refresh_each_refutation_without_a_refuted_seed(self):
         # In a disposable copy only, neutralize the route's own seed. Rely on each
         # incoming edge separately, so a broken refutes implementation cannot hide
         # behind the route's explicit trust state. Also check removal of stale flags.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "v3"
-            shutil.copytree(KB, root)
+            shutil.copytree(self.seed_root, root)
 
             def write_copy(key, **changes):
                 doc = {**self.docs[key], **changes}

@@ -3,17 +3,18 @@
   "category": "routes",
   "kind": "route",
   "title": "Linear and Selberg sieves for complementary primes",
-  "summary": "Blocked at prime isolation. For fixed even N sieve the complements N−p using divisibility information on p. A higher level alone leaves the lower main term at zero.",
-  "statement": "Restrict N/4≤p≤N/2 and m=N−p. For squarefree d coprime to N use p≡N mod d and a putative density 1/φ(d). Remove exceptional primes dividing N separately. Compare the level D to the cutoff z needed for m to be prime.",
+  "summary": "On the restricted support, z>√(3N/4) suffices for prime isolation. The lower function vanishes eventually at fixed θ<1. Even the formal level D=N gives no uniform positive proportion.",
+  "statement": "For N/4≤p≤N/2 prime, N/2≤m=N−p≤3N/4. Every composite m≥2 has a prime divisor ≤√(3N/4), so sieving by all primes <z with z>√(3N/4) leaves only primes. For squarefree d coprime to N use p≡N mod d with putative density 1/φ(d). Treat primes dividing N separately.",
   "quantifier_domain": "every-even-integer",
   "trust_state": "reviewed",
   "verification_status": "reviewed",
   "conditionality": "conditional",
   "assumptions": [
-    "Use only the usual dimension-one lower sieve and progression remainders through D=N^θ, θ≤1. Treat p=2 and primes dividing N outside the reduced-class model."
+    "Use the dimension-one lower sieve with D=N^θ, 0<θ≤1, and s=log D/log z. The endpoint θ=1 is a formal comparison. Treat p=2 and primes dividing N outside the reduced-class model."
   ],
   "evidence": [
-    "The endpoint calculation is in bar-linear-sieve-endpoint. The conditional EH variant is audited in bar-eh-parity. Compare the moving-residue input in conj-bfi-moving-residue and the independent finite sign test in prob-sieve-weight-positivity-boundary."
+    "At N=D=100 and z=9, 75<z²<100. Sifting the complements of primes in [25,50] leaves 71,59,53. Here s≈2.095903 and f(s)≈0.155645. This numerical example illustrates the cutoff and makes no claim about the sieve error.",
+    "See bar-linear-sieve-endpoint for the lower function and bar-eh-parity for the full-scale cutoff z≥√N. Compare the moving-residue input in conj-bfi-moving-residue and the finite sign test in prob-sieve-weight-positivity-boundary."
   ],
   "depends_on": [
     "bar-linear-sieve-endpoint",
@@ -37,9 +38,9 @@
   ],
   "status": "blocked",
   "route_status": "blocked",
-  "barriers": "At z>√N the ratio s=log D/log z is below 2. The Selberg upper square does not reverse this lower estimate. A smaller z leaves semiprimes to be bounded explicitly.",
+  "barriers": "For z=c√N with fixed √(3/4)<c<1, s=2θ/(1+2 log c/log N). For fixed θ<1, eventually s<2 and f(s)=0. At θ=1, s tends to 2 from above and f(s)=2e^γ log(s−1)/s for 2<s≤4 is positive but tends to zero. To certify positivity, the total error allowance divided by YV(z) must stay below the shrinking coefficient f(s). For z≥√N even D=N gives s≤2.",
   "next_steps": [
-    "Specify a signed correction that distinguishes prime and semiprime mass, then bound its remainder uniformly in N.",
+    "At z=0.9√N quantify remainders relative to YV(z)f(s) whenever f(s)>0. If z is reduced below the isolation bound, account for possible composite survivors.",
     "Re-evaluate the local factor for every divisor sharing a prime with N before claiming a global level."
   ]
 }

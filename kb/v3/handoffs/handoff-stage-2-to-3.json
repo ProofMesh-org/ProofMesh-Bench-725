@@ -57,9 +57,11 @@
   "wall_clock_ms": null,
   "tokens_used_by_task": null,
   "id": "handoff-stage-2-to-3",
-  "quantifier_domain": "finite-model",
-  "summary": "The sign identity survives with a weight-preserving pairing. Density zero allows unbounded exceptions. The short-window extrapolation fails independently by a shifted kernel and by averaging symmetric bits.",
-  "statement": "Replay the paired-sign identity and the sparse-exception witness. Preserve the counterexamples as constraints on later claims.",
-  "from_stage": 2,
-  "to_stage": 3
+  "extra": {
+    "from_stage": 2,
+    "to_stage": 3,
+    "quantifier_domain": "finite-model",
+    "statement": "Replay the paired-sign identity and the sparse-exception witness. Preserve the counterexamples as constraints on later claims.",
+    "summary": "The sign identity survives with a weight-preserving pairing. Density zero allows unbounded exceptions. The short-window extrapolation fails independently by a shifted kernel and by averaging symmetric bits."
+  }
 }

@@ -53,9 +53,11 @@
   "wall_clock_ms": null,
   "tokens_used_by_task": null,
   "id": "handoff-stage-1-to-2",
-  "quantifier_domain": "restricted-type-i-ii",
-  "summary": "The two supports have identical tested moments and different prime masses. At d=3 the new cofactor indicator m=3 separates them. The gain is finite and depends on the localization.",
-  "statement": "Decide whether level-8 moments survive the addition of one localized cofactor test. Audit any proposed transfer to actual shifted primes.",
-  "from_stage": 1,
-  "to_stage": 2
+  "extra": {
+    "from_stage": 1,
+    "to_stage": 2,
+    "quantifier_domain": "restricted-type-i-ii",
+    "statement": "Decide whether level-8 moments survive the addition of one localized cofactor test. Audit any proposed transfer to actual shifted primes.",
+    "summary": "The two supports have identical tested moments and different prime masses. At d=3 the new cofactor indicator m=3 separates them. The gain is finite and depends on the localization."
+  }
 }
