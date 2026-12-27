@@ -232,6 +232,66 @@ class MultiPremiseRealCorpusTests(unittest.TestCase):
             self.assertEqual(path_a_ok[0]["kernel_verification"]["reason"], "kernel_checked")
             self.assertEqual(path_a_ok[0]["kernel_verification"]["hidden_hits"], [])
 
+    def test_long_chain_sub_bridges_and_structural_diagnostics(self) -> None:
+        """覆盖 11 前提双链 + 11 干扰项长链发现、合取子桥分解、缺前件蕴含门与单侧界诊断。"""
+        bsd_facts = [
+            "selmer_corank = r_alg + sha_p_corank",
+            "0 ≤ sha_p_corank",
+            "selmer_corank ≤ char_ord_p",
+            "char_ord_p ≤ padic_L_ord",
+            "padic_L_ord ≤ r_an + extra_zero_defect",
+            "extra_zero_defect = 0",
+            "0 < nt_reg_det → ind_pts ≤ r_alg",
+            "deriv_L_norm * omega_scale ≤ nt_reg_det * c_tamagawa",
+            "0 < deriv_L_norm * omega_scale",
+            "0 < c_tamagawa",
+            "r_an ≤ ind_pts",
+            # distractors
+            "torsion_order ≤ 16",
+            "11 ≤ conductor_N",
+            "a_p * a_p ≤ 4 * p_good",
+            "0 < real_period_lo",
+            "root_num * root_num = 1",
+        ]
+        res_bsd = mpd.discover_multi_premise_bridges(
+            goal="goal_gb04 (r_alg r_an sha_p_corank : Int) : r_alg = r_an ∧ sha_p_corank = 0",
+            available_facts=bsd_facts,
+            max_bridge_premises=12,
+            top_k=5,
+        )
+        self.assertTrue(res_bsd["trajectory_ok"])
+        self.assertEqual(res_bsd["goal"], "r_alg = r_an ∧ sha_p_corank = 0")
+        self.assertGreaterEqual(len(res_bsd["sub_bridges"]), 2)
+        focused = [c for c in res_bsd["candidates"] if c["strategy"] == "focused_multi_premise_subset"]
+        self.assertTrue(focused)
+        self.assertEqual(focused[0]["premise_count"], 11)
+        self.assertNotIn("torsion_order ≤ 16", focused[0]["premises"])
+
+        # 未触发蕴含门诊断（模拟 RH 缺失 2 * beta_num ≤ beta_den）
+        res_gate = mpd.discover_multi_premise_bridges(
+            goal="goal_gb03 (x : Int) : 8 * pi_lo * psi_err ≤ sqrt_x * log_sq",
+            available_facts=[
+                "732 ≤ x10",
+                "x10 ≤ 300000 → 8 * pi_lo * psi_err ≤ sqrt_x * log_sq",
+                "2 * beta_num ≤ beta_den → x_pow_beta ≤ sqrt_x",
+            ],
+        )
+        gates = res_gate["structural_diagnostics"]["untriggered_implication_gates"]
+        self.assertEqual(len(gates), 2)
+
+        # 单侧界目标诊断（模拟奇偶墙只有上界/弱非负界，无严格正下界）
+        res_parity = mpd.discover_multi_premise_bridges(
+            goal="goal_gb05 (goldbach_pairs mass_odd : Int) : 0 < goldbach_pairs",
+            available_facts=[
+                "0 ≤ goldbach_pairs",
+                "goldbach_pairs ≤ mass_odd",
+                "0 < sieve_total",
+            ],
+        )
+        one_sided = res_parity["structural_diagnostics"]["one_sided_bound_targets"]
+        self.assertEqual(len(one_sided), 1)
+        self.assertEqual(one_sided[0]["variable"], "goldbach_pairs")
+
 
 if __name__ == "__main__":
     unittest.main()

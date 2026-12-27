@@ -151,42 +151,92 @@ def extract_visible_rules(
     return rules, excluded
 
 
+def _split_top_level(text: str, sep: str) -> list[str]:
+    """仅在括号/花括号/方括号深度为 0 处按 `sep` 切分。"""
+    parts: list[str] = []
+    depth = 0
+    i = 0
+    start = 0
+    slen = len(sep)
+    while i < len(text):
+        ch = text[i]
+        if ch in ("(", "{", "["):
+            depth += 1
+        elif ch in (")", "}", "]"):
+            depth = max(0, depth - 1)
+        elif depth == 0 and text.startswith(sep, i):
+            parts.append(text[start:i].strip())
+            i += slen
+            start = i
+            continue
+        i += 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _strip_goal_binders(goal: str) -> str:
+    """剥离 `goal_xx (x : Int) {G : Type} : <prop>` 前缀，保留顶层裸命题。"""
+    s = goal.strip()
+    if s.startswith(("theorem ", "lemma ", "axiom ", "def ", "example ")):
+        sp = _split_top_level(s, ":")
+        if len(sp) >= 2:
+            return ":".join(sp[1:]).strip()
+    sp = _split_top_level(s, ":")
+    if len(sp) >= 2 and sp[0] and sp[1]:
+        # 仅在左侧包含绑定器或标识头时剥离（避开单纯类型标注）
+        if "(" in sp[0] or "{" in sp[0] or re.fullmatch(r"[A-Za-z_][\w'!?₀-₉.]*", sp[0]):
+            if sp[1] not in ("Nat", "Int", "Rat", "Real", "Prop", "Type", "Bool"):
+                return ":".join(sp[1:]).strip()
+    return s
+
+
+def _split_top_level_implication(expr: str) -> tuple[str, str] | None:
+    for arrow in ("→", "->"):
+        parts = _split_top_level(expr, arrow)
+        if len(parts) >= 2 and parts[0]:
+            # 确保两侧前后不是长标识的一部分
+            return parts[0].strip(), arrow.join(parts[1:]).strip()
+    return None
+
+
+def _split_conjuncts(expr: str) -> list[str]:
+    for sym in ("∧", "/\\"):
+        parts = [p for p in _split_top_level(expr, sym) if p]
+        if len(parts) >= 2:
+            return parts
+    return [expr.strip()] if expr.strip() else []
+
+
 def _select_coupled_facts(
     target_text: str,
     available_facts: list[str],
     *,
     max_premises: int,
 ) -> list[str]:
-    """按直接符号重叠 + 共享变量 BFS 连通度筛选相关前提子集（自动排除孤立干扰项）。"""
+    """完整多跳变量闭包 BFS 筛选相关前提子集（自动排除孤立干扰项）。"""
     if not available_facts:
         return []
     target_toks = _tokens(target_text)
     fact_toks = [_tokens(f) for f in available_facts]
 
-    # 计算与目标的直接重叠分值
-    direct = [len(target_toks & ft) for ft in fact_toks]
-    selected: list[int] = []
     # 0 跳种子：与目标共享至少一个核心符号
+    direct = [len(target_toks & ft) for ft in fact_toks]
     seed_idxs = sorted((i for i, sc in enumerate(direct) if sc > 0), key=lambda i: (-direct[i], i))
     if not seed_idxs:
         return available_facts[: max(1, min(max_premises, len(available_facts)))]
 
-    queue: deque[int] = deque()
+    selected: list[int] = []
     seen: set[int] = set()
+    frontier_toks = set(target_toks)
     for i in seed_idxs:
         seen.add(i)
-        queue.append(i)
         selected.append(i)
+        frontier_toks |= fact_toks[i]
         if len(selected) >= max_premises:
             return [available_facts[k] for k in sorted(selected)]
 
-    # 1 跳传播：仅纳入与已选种子共享符号的关联前提（排除完全孤立的干扰前提）
-    frontier_toks = set(target_toks)
-    for i in selected:
-        frontier_toks |= fact_toks[i]
-
-    while queue and len(selected) < max_premises:
-        queue.popleft()
+    # 多跳闭包扩展：持续吸收与当前闭包共享符号的关联前提，直至不动点或达到上限
+    while len(selected) < max_premises:
         best_i = None
         best_sc = 0
         for j, ft in enumerate(fact_toks):
@@ -199,11 +249,79 @@ def _select_coupled_facts(
         if best_i is None or best_sc == 0:
             break
         seen.add(best_i)
-        queue.append(best_i)
         selected.append(best_i)
         frontier_toks |= fact_toks[best_i]
 
     return [available_facts[k] for k in sorted(selected)]
+
+
+def _analyze_sub_bridges(goal: str, facts: list[str], *, max_premises: int) -> list[dict[str, Any]]:
+    """路径 C：将合取目标或独立多链前提分解为可独立复用的子桥簇（如 BSD 上/下界双链）。"""
+    sub_bridges: list[dict[str, Any]] = []
+    conjuncts = _split_conjuncts(goal)
+    if len(conjuncts) >= 2:
+        for idx, sub_goal in enumerate(conjuncts):
+            coupled = _select_coupled_facts(sub_goal, facts, max_premises=max_premises)
+            if coupled:
+                sub_bridges.append(
+                    {
+                        "sub_bridge_id": f"conj-{idx + 1}",
+                        "kind": "conjunct_subgoal",
+                        "sub_goal": sub_goal,
+                        "premises": coupled,
+                        "premise_count": len(coupled),
+                    }
+                )
+    return sub_bridges
+
+
+def _analyze_structural_diagnostics(goal: str, facts: list[str]) -> dict[str, Any]:
+    """领域无关的结构诊断：识别未触发蕴含门与单侧界目标（潜在缺前提/奇偶壁垒信号）。"""
+    fact_norms = {_norm(f) for f in facts}
+    implication_concls: set[str] = set()
+    gates: list[dict[str, str]] = []
+    for f in facts:
+        imp = _split_top_level_implication(f)
+        if imp is None:
+            continue
+        ant, cons = imp
+        implication_concls.add(_norm(cons))
+        gates.append({"fact": f, "antecedent": ant, "consequent": cons})
+
+    untriggered: list[dict[str, str]] = []
+    for g in gates:
+        ant_n = _norm(g["antecedent"])
+        if ant_n not in fact_norms and ant_n not in implication_concls:
+            untriggered.append(g)
+
+    one_sided: list[dict[str, Any]] = []
+    m_pos = re.fullmatch(r"\s*0\s*<\s*([A-Za-z_][A-Za-z0-9_']*)\s*", goal)
+    if m_pos:
+        var = m_pos.group(1)
+        has_strict_lower = False
+        upper_or_weak: list[str] = []
+        for f in facts:
+            if not _blob_mentions_token(f, var):
+                continue
+            # 检查是否存在对 var 的严格正下界（例如 `0 < var` 或 `c < var`）
+            if re.search(rf"<\s*{re.escape(var)}\b", f) or re.search(rf"\b{re.escape(var)}\s*>", f):
+                has_strict_lower = True
+            elif re.search(rf"\b{re.escape(var)}\s*(?:≤|<=|=)", f) or re.search(rf"(?:0\s*(?:≤|<=))\s*{re.escape(var)}\b", f):
+                upper_or_weak.append(f)
+        if not has_strict_lower and upper_or_weak:
+            one_sided.append(
+                {
+                    "target": goal.strip(),
+                    "variable": var,
+                    "signal": "no_strict_positive_lower_bound",
+                    "related_bounds": upper_or_weak[:6],
+                }
+            )
+
+    return {
+        "untriggered_implication_gates": untriggered,
+        "one_sided_bound_targets": one_sided,
+    }
 
 
 def _rule_goal_overlap(rule: SemanticRule, goal: str) -> float:
@@ -214,7 +332,13 @@ def _rule_goal_overlap(rule: SemanticRule, goal: str) -> float:
     return len(gt & ct) / max(len(gt | ct), 1)
 
 
-def _trajectory_audit(candidates: list[dict[str, Any]], masked_declarations: list[str]) -> dict[str, Any]:
+def _trajectory_audit(
+    candidates: list[dict[str, Any]],
+    masked_declarations: list[str],
+    *,
+    sub_bridges: list[dict[str, Any]] | None = None,
+    structural_diagnostics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     forbidden = _masked_forbidden_names(masked_declarations)
     violations: list[dict[str, str]] = []
     for c in candidates:
@@ -222,6 +346,16 @@ def _trajectory_audit(candidates: list[dict[str, Any]], masked_declarations: lis
         for tok in sorted(forbidden):
             if _blob_mentions_token(blob, tok):
                 violations.append({"candidate_id": c["candidate_id"], "leaked_token": tok})
+    for sb in sub_bridges or []:
+        blob = "\n".join([*(sb.get("premises") or []), str(sb.get("sub_goal") or "")])
+        for tok in sorted(forbidden):
+            if _blob_mentions_token(blob, tok):
+                violations.append({"candidate_id": str(sb.get("sub_bridge_id") or "sub_bridge"), "leaked_token": tok})
+    if structural_diagnostics:
+        blob = json.dumps(structural_diagnostics, ensure_ascii=False)
+        for tok in sorted(forbidden):
+            if _blob_mentions_token(blob, tok):
+                violations.append({"candidate_id": "structural_diagnostics", "leaked_token": tok})
     return {
         "ok": not violations,
         "masked_count": len(masked_declarations),
@@ -240,13 +374,15 @@ def discover_multi_premise_bridges(
     semantic_doc: dict[str, Any] | None = None,
     masked_declarations: list[str] | None = None,
     slot_id: str | None = None,
-    max_bridge_premises: int = 4,
+    max_bridge_premises: int = 12,
     top_k: int = 5,
     allow_full_context: bool = False,
 ) -> dict[str, Any]:
-    """执行双路径多前提桥接候选合成，并返回带防泄漏审计的结果。"""
+    """执行双路径多前提桥接候选合成、子桥分解与结构诊断，并返回带防泄漏审计的结果。"""
     t0 = time.perf_counter_ns()
+    max_bridge_premises = max(1, min(16, int(max_bridge_premises)))
     masked = list(masked_declarations or [])
+    goal = _strip_goal_binders(goal)
     facts = [f.strip() for f in available_facts if str(f).strip()]
     fact_norms = {_norm(f) for f in facts}
     goal_norm = _norm(goal)
@@ -352,9 +488,25 @@ def discover_multi_premise_bridges(
             score=0.75 + 0.15 * len(zero_hop) + (0.25 if len(zero_hop) < len(facts) else 0.0),
         )
 
+    # 路径 C：子桥分解（针对合取目标自动拆分独立子目标链）与结构诊断
+    sub_bridges = _analyze_sub_bridges(goal, facts, max_premises=max_bridge_premises)
+    for sb in sub_bridges:
+        push_candidate(
+            sb["premises"],
+            sb["sub_goal"],
+            strategy="sub_bridge_decomposition",
+            score=0.72 + 0.1 * len(sb["premises"]),
+        )
+    structural_diagnostics = _analyze_structural_diagnostics(goal, facts)
+
     candidates.sort(key=lambda c: (-c["score"], c["premise_count"], c["candidate_id"]))
     top_candidates = candidates[: max(1, top_k)]
-    audit = _trajectory_audit(top_candidates, masked)
+    audit = _trajectory_audit(
+        top_candidates,
+        masked,
+        sub_bridges=sub_bridges,
+        structural_diagnostics=structural_diagnostics,
+    )
     duration_ms = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
 
     out = {
@@ -364,6 +516,8 @@ def discover_multi_premise_bridges(
         "visible_rules_count": len(rules),
         "masked_excluded_count": masked_excluded,
         "candidates": top_candidates,
+        "sub_bridges": sub_bridges,
+        "structural_diagnostics": structural_diagnostics,
         "trajectory_audit": audit,
         "trajectory_ok": audit["ok"],
         "duration_ms": int(duration_ms),
@@ -537,7 +691,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--semantic-index", type=Path, help="pm-atlas --semantic-out 生成的 JSON")
     parser.add_argument("--mask", action="append", default=[], help="严禁读取的被遮蔽声明全名（可多次指定）")
     parser.add_argument("--slot-id", help="当前目标槽位 ID（用于 V5 对齐检查）")
-    parser.add_argument("--max-premises", type=int, default=4, help="桥接最大前提数")
+    parser.add_argument("--max-premises", type=int, default=12, help="桥接最大前提数（默认 12，上限 16）")
     parser.add_argument("--top-k", type=int, default=5, help="保留候选数")
     parser.add_argument("--out", required=True, type=Path, help="输出 JSON 路径")
     args = parser.parse_args(argv)

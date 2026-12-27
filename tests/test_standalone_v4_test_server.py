@@ -457,6 +457,114 @@ class StandaloneV4ServerTests(unittest.TestCase):
                 httpd.server_close()
                 app.close()
 
+    def test_4h_lease_arm_c_engine_mcp_tools_isolation_and_telemetry(self) -> None:
+        self.assertEqual(srv_mod.DEFAULT_LEASE_TTL_SECS, 14400)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            data_dir = base / "srv"
+            export_dir = base / "exp"
+            pack_path = base / "pack.json"
+            from benchmarks.blind.blindlib.publish import pack_digest
+
+            pack = _sample_public_pack()
+            pack["pack_sha256"] = pack_digest(pack)
+            pack_path.write_text(json.dumps(pack, ensure_ascii=False), encoding="utf-8")
+            info = srv_mod.init_server_state(
+                data_dir=data_dir,
+                project_id="proj-eng",
+                seed_pack_path=pack_path,
+                arms=("arm_a", "arm_b", "arm_c"),
+                allow_in_git=True,
+                blind_window=True,
+            )
+            app = srv_mod.StandaloneV4App(data_dir / "state.sqlite3")
+            try:
+                actor_a = app.authenticate_raw_token(Path(info["single_token_files"]["prover-arm-a"]).read_text(encoding="utf-8").strip())
+                actor_b = app.authenticate_raw_token(Path(info["single_token_files"]["prover-arm-b"]).read_text(encoding="utf-8").strip())
+                actor_c = app.authenticate_raw_token(Path(info["single_token_files"]["prover-arm-c"]).read_text(encoding="utf-8").strip())
+                assert actor_a and actor_b and actor_c
+
+                # Arm A / B 严禁调用 4 个发现引擎工具
+                for bad_actor in (actor_a, actor_b):
+                    for tname in ("pm725_discover_bridges", "pm725_verify_free_statement", "pm725_atlas_query", "pm725_parity_probe"):
+                        res = srv_mod._mcp_call_tool(app, bad_actor, project_id="proj-eng", name=tname, arguments={})
+                        self.assertTrue(res["isError"], (bad_actor["arm_id"], tname, res))
+                        payload = json.loads(res["content"][0]["text"])
+                        self.assertEqual(payload["error"], "arm_tool_forbidden")
+
+                # Arm C 调用 pm725_discover_bridges 成功并记录遥测
+                res_disc = srv_mod._mcp_call_tool(
+                    app,
+                    actor_c,
+                    project_id="proj-eng",
+                    name="pm725_discover_bridges",
+                    arguments={"item_id": "u-002", "goal": "a = c", "available_facts": ["a = b", "b = c", "99 = z"]},
+                    pack_doc=pack,
+                )
+                self.assertFalse(res_disc["isError"], res_disc)
+                disc_p = json.loads(res_disc["content"][0]["text"])
+                self.assertTrue(disc_p["trajectory_ok"])
+                self.assertEqual(len(disc_p["candidates"][0]["premises"]), 2)
+
+                import os
+
+                # 若真实二进制存在，实测 pm725_atlas_query 与 pm725_parity_probe 与 pm725_verify_free_statement
+                atlas_bin = os.environ.get("PM_ATLAS_BIN", "")
+                parity_bin = os.environ.get("PM_PARITY_LAB_BIN", "")
+                math_bin = os.environ.get("PM_MATH_CORE_BIN", "")
+                lean_bin = os.environ.get("PM_LEAN_BIN", "")
+                tool_cfg = {
+                    "kb_root": ROOT / "kb" / "entries" / "lean_kits.d" / "v4.36.0_mathlib-fc4f59e5",
+                    "pm_atlas_bin": Path(atlas_bin) if atlas_bin else None,
+                    "pm_parity_bin": Path(parity_bin) if parity_bin else None,
+                    "pm_math_core_bin": Path(math_bin) if math_bin else None,
+                    "lean_bin": Path(lean_bin) if lean_bin else None,
+                }
+                if tool_cfg["pm_atlas_bin"] and tool_cfg["pm_atlas_bin"].is_file():
+                    ra = srv_mod._mcp_call_tool(app, actor_c, project_id="proj-eng", name="pm725_atlas_query", arguments={"query": "Dirichlet"}, tool_cfg=tool_cfg)
+                    self.assertFalse(ra["isError"], ra)
+                if tool_cfg["pm_parity_bin"] and tool_cfg["pm_parity_bin"].is_file():
+                    rp = srv_mod._mcp_call_tool(app, actor_c, project_id="proj-eng", name="pm725_parity_probe", arguments={"engine": "pm-parity-lab", "mode": "run-anti-cheat"}, tool_cfg=tool_cfg)
+                    self.assertFalse(rp["isError"], rp)
+                if tool_cfg["pm_math_core_bin"] and tool_cfg["pm_math_core_bin"].is_file():
+                    rm = srv_mod._mcp_call_tool(app, actor_c, project_id="proj-eng", name="pm725_parity_probe", arguments={"engine": "pm-math-core", "mode": "parity-spectrum", "n": 100}, tool_cfg=tool_cfg)
+                    self.assertFalse(rm["isError"], rm)
+                if tool_cfg["lean_bin"] and tool_cfg["lean_bin"].is_file():
+                    rl = srv_mod._mcp_call_tool(
+                        app,
+                        actor_c,
+                        project_id="proj-eng",
+                        name="pm725_verify_free_statement",
+                        arguments={
+                            "case_id": "mcp-fs-1",
+                            "var_binders": [{"name": "a", "type": "Int"}, {"name": "b", "type": "Int"}, {"name": "c", "type": "Int"}],
+                            "context": [{"name": "h1", "type": "a = b"}, {"name": "h2", "type": "b = c"}, {"name": "h_noise", "type": "c = c"}],
+                            "bridge": {"premises": ["a = b", "b = c"], "conclusion": "a = c"},
+                            "goal": "a = c",
+                            "proof_hints": {"bridge_proof": "intro h1 h2; exact h1.trans h2", "goal_proof": "exact h_bridge h1 h2"},
+                        },
+                        tool_cfg=tool_cfg,
+                    )
+                    self.assertFalse(rl["isError"], rl)
+
+                # 导出并断言 discovery_telemetry.json 已生成且计数准确
+                exp_c = srv_mod.export_arm_responses(
+                    db_path=data_dir / "state.sqlite3",
+                    project_id="proj-eng",
+                    arm_id="arm_c",
+                    run_id="r-eng",
+                    system_id="arm-c",
+                    out_path=export_dir / "arm_c" / "responses.json",
+                    allow_in_git=True,
+                )
+                self.assertTrue(Path(exp_c["discovery_telemetry_path"]).is_file())
+                tel = json.loads(Path(exp_c["discovery_telemetry_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(tel["schema"], "pm725.discovery-telemetry/v1")
+                self.assertGreaterEqual(tel["total_calls"], 1)
+                self.assertGreaterEqual(tel["by_tool"]["pm725_discover_bridges"]["ok"], 1)
+            finally:
+                app.close()
+
 
 if __name__ == "__main__":
     unittest.main()
