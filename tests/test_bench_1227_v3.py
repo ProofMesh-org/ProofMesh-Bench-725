@@ -1300,6 +1300,27 @@ class VerifierReconcileTests(unittest.TestCase):
                 self.assertEqual(replay["dependency"], "helper")
                 self.assertEqual(replay["verdict"], "unverified")
 
+    def test_real_lean_unrelated_have_does_not_count_as_routine_failure(self):
+        replacement = "theorem demo : True := by\n  have unrelated : False := by skip\n  trivial"
+        replay = three_way_replay(self.helper + self.consumer, self.consumer, replacement,
+                                  declaration="demo", command=self._lean_command())
+        self.assertEqual(replay["dependency"], "helper")
+        self.assertIn("⊢ False", replay["replacement"]["stdout"])
+        self.assertEqual(replay["verdict"], "unverified")
+
+    def test_real_lean_disguised_skip_does_not_count_as_routine_failure(self):
+        cmd = self._lean_command()
+        for replacement in (
+            "theorem demo : True := by (skip)",
+            "macro_rules | `(tactic| simp) => `(tactic| skip)\ntheorem demo : True := by simp",
+        ):
+            with self.subTest(replacement=replacement):
+                replay = three_way_replay(self.helper + self.consumer, self.consumer, replacement,
+                                          declaration="demo", command=cmd)
+                self.assertEqual(replay["dependency"], "helper")
+                self.assertIn("unsolved goals", replay["replacement"]["stdout"])
+                self.assertEqual(replay["verdict"], "unverified")
+
     def test_real_lean_typed_routine_failure(self):
         cmd = self._lean_command()
         helper = "theorem helper (p : Prop) (h : p) : p := h\n"

@@ -183,19 +183,59 @@ private def sameType (base : Environment) (header : Elab.HeaderSyntax)
   let .ok same := Kernel.isDefEq base {} a b | return false
   return same
 
-private def tacticSpan (commands : Array Syntax) (map : FileMap) (name : Name) : Json := Id.run do
+private def steps (seq : Syntax) : Array Syntax :=
+  if seq.isOfKind ``Parser.Tactic.tacticSeq && seq[0].isOfKind ``Parser.Tactic.tacticSeq1Indented
+  then seq[0][0].getSepArgs else #[]
+
+-- Match complete syntax nodes, never tokens found inside a nested proof.
+private partial def routineStep (base : Environment) (t : Syntax) (allowExact : Bool) : Bool := Id.run do
+  if t.isOfKind ``Parser.Tactic.«tactic_<;>_» then
+    return (t[0].isOfKind ``Parser.Tactic.intros || routineStep base t[0] allowExact) &&
+           routineStep base t[2] allowExact
+  if allowExact && t.isOfKind ``Parser.Tactic.exact then
+    let arg := t[1]
+    return arg.isIdent || (arg.isOfKind ``Parser.Term.app && arg[0].isIdent &&
+      arg[1].getArgs.all fun a => a.isIdent || a.isNatLit?.isSome)
+  let keyword := t[0].getAtomVal
+  unless ["simp", "simp_all", "omega", "decide", "trivial", "rfl", "grind", "aesop",
+          "linarith", "norm_num", "ring", "tauto"].contains keyword do return false
+  let .ok bare := Parser.runParserCategory base `tactic keyword | return false
+  return t == bare
+
+private def routineGoal (base : Environment) (proof : Syntax) : Option Syntax := do
+  let ts := steps proof[1]
+  if !ts.isEmpty && ts.all (fun t => routineStep base t true) then return proof[0]
+  -- #109 uses first with one or more solve branches and a final goal check.
+  let #[choice] := ts | none
+  guard (choice.isOfKind ``Parser.Tactic.first)
+  let branches := choice[1].getArgs
+  guard (branches.size >= 2)
+  for branch in branches.pop do
+    let #[attempt] := steps branch[1] | none
+    guard (attempt.isOfKind ``Lean.solveTactic)
+    let #[alt] := attempt[1].getArgs | none
+    let #[t] := steps alt[1] | none
+    guard (routineStep base t false)
+  let #[last] := steps (← branches.back?)[1] | none
+  guard (last.isOfKind ``Parser.Tactic.done)
+  return last
+
+private def routineSpan (base : Environment) (commands : Array Syntax) (map : FileMap)
+    (name : Name) : Json := Id.run do
   for cmd in commands do
-    unless cmd.isOfKind ``Parser.Command.declaration do continue
+    -- A local macro or tactic registration can give a trusted spelling new semantics.
+    if [``Parser.Command.open, ``Parser.Command.section, ``Parser.Command.variable,
+        ``Parser.Command.namespace, ``Parser.Command.set_option].contains cmd.getKind then continue
+    unless cmd.isOfKind ``Parser.Command.declaration && cmd[0][1].isNone do return .null
     let d := cmd[1]
     unless d.isOfKind ``Parser.Command.theorem && d[1][0].getId == name &&
         d[3].isOfKind ``Parser.Command.declValSimple do continue
     let proof := d[3][1]
     unless proof.isOfKind ``Parser.Term.byTactic do continue
-    -- Empty 'by' has an unsolved-goals diagnostic but attempted no tactic.
-    unless (proof[1].find? fun s => s.isAtom && !["skip", "done"].contains s.getAtomVal).isSome do
-      continue
+    let some goal := routineGoal base proof | continue
+    let some start := goal.getPos? | continue
     let some r := proof.getRange? | continue
-    let a := map.toPosition r.start
+    let a := map.toPosition start
     let b := map.toPosition r.stop
     return toJson #[a.line, a.column, b.line, b.column]
   return .null
@@ -236,7 +276,7 @@ private def inspectSource (source target helper original : String) : Elab.Comman
                  ("independent", toJson independent)] ++ fields
       if !original.isEmpty && (independent || !st.commandState.messages.hasErrors) then
         fields := [("sameType", toJson (← sameType base hdr original info)),
-                   ("proofSpan", tacticSpan st.commands ctx.fileMap name)] ++ fields
+                   ("routineSpan", routineSpan base st.commands ctx.fileMap name)] ++ fields
     return Json.mkObj (fields ++ result)
 
 private def report (tag source target helper original : String) : Elab.Command.CommandElabM Unit := do

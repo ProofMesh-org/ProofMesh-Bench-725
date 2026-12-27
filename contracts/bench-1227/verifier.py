@@ -200,11 +200,12 @@ def _routine_failed(result: dict[str, Any], source: str) -> bool:
     if len(errors) != 1 or axioms.difference(local_contract.AXIOMS) != {"sorryAx"}:
         return False
     line, col, kind, message = errors[0]
-    proof = result["replay"].get("proofSpan")
-    if not proof or not proof[:2] <= [line, col] < proof[2:]:
+    routine = result["replay"].get("routineSpan")
+    if not routine or not routine[:2] <= [line, col] < routine[2:]:
         return False
     if kind == "Tactic.unsolvedGoals":
-        return True
+        # Only the outer by or the final done in a checked first/solve block.
+        return [line, col] == routine[:2]
     # This specific simp diagnostic has no named error tag in Lean 4.36.
     lines = source.split("\n")
     return (message == "`simp` made no progress" and 1 <= line <= len(lines)
