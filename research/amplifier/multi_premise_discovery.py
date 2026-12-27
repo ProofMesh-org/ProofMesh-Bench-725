@@ -207,52 +207,179 @@ def _split_conjuncts(expr: str) -> list[str]:
     return [expr.strip()] if expr.strip() else []
 
 
+_MUL_VAR_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_']*)\s*\*\s*([A-Za-z_][A-Za-z0-9_']*)")
+_STRICT_SIGN_PAT_RE = re.compile(
+    r"^\s*(?:0\s*<\s*.+|.+\s*>\s*0|[A-Za-z_][A-Za-z0-9_']*\s*(?:≠|!=)\s*0|0\s*(?:≠|!=)\s*[A-Za-z_][A-Za-z0-9_']*)\s*$"
+)
+_WEAK_UNARY_BOUND_RE = re.compile(
+    r"^\s*(?:0\s*(?:≤|<=)\s*[A-Za-z_][A-Za-z0-9_']*|[A-Za-z_][A-Za-z0-9_']*\s*(?:≥|>=)\s*0|"
+    r"[A-Za-z_][A-Za-z0-9_']*\s*(?:≤|<=)\s*\d+|\d+\s*(?:≤|<=)\s*[A-Za-z_][A-Za-z0-9_']*)\s*$"
+)
+_ZERO_EQ_GOAL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_']*)\s*=\s*0\b|\b0\s*=\s*([A-Za-z_][A-Za-z0-9_']*)\b")
+DISCOVERY_TOOL_VERSION = "multi-premise-discovery/v1.2"
+
+
+def _multiplicative_vars(expr: str) -> set[str]:
+    """提取乘积表达式两侧出现的变量符号（领域无关）。"""
+    out: set[str] = set()
+    for m in _MUL_VAR_RE.finditer(expr):
+        for g in (m.group(1), m.group(2)):
+            if g not in _STOP_TOKENS and not g.isdigit():
+                out.add(g)
+    return out
+
+
+def _is_strict_sign_condition(fact: str) -> bool:
+    """识别 `0 < x` / `x > 0` / `x ≠ 0` / `0 < a * b` 等严格正性或非零侧条件。"""
+    s = fact.strip()
+    if "→" in s or "->" in s or "≤" in s or "<=" in s or "≥" in s or ">=" in s:
+        return False
+    return _STRICT_SIGN_PAT_RE.match(s) is not None
+
+
+def _is_weak_unary_bound(fact: str) -> bool:
+    """识别单变量弱非负或常数上下界（如 `0 ≤ r_alg`、`theta_bv ≤ 1`）。"""
+    s = fact.strip()
+    return len(_tokens(s)) == 1 and _WEAK_UNARY_BOUND_RE.match(s) is not None
+
+
+def _goal_zero_eq_vars(goal: str) -> set[str]:
+    """提取目标中显式要求归零的变量（如 `sha_p_corank = 0`）。"""
+    out: set[str] = set()
+    for m in _ZERO_EQ_GOAL_RE.finditer(goal):
+        v = m.group(1) or m.group(2)
+        if v and v not in _STOP_TOKENS:
+            out.add(v)
+    return out
+
+
+def _fact_priority_tier(
+    fact: str,
+    fact_toks: set[str],
+    *,
+    zero_eq_vars: set[str],
+    active_mul_vars: set[str],
+    active_imp_ant_vars: set[str],
+) -> int:
+    """四级领域无关优先级：
+    - Tier 3：与闭包中乘积因子/蕴含前件直接匹配的严格正性/非零侧条件（防漏 `0 < c_tamagawa`）；
+    - Tier 2：多变量主干关系（含 >=2 个变量）或目标显式归零变量的非负下界（如 `0 ≤ sha_p_corank`）；
+    - Tier 1：其余单变量等式或严格不等式（如 `extra_zero_defect = 0`、`0 < C2_num`）；
+    - Tier 0：单变量弱非负/常数界（如 `0 ≤ r_alg`、`0 ≤ r_an`），仅在空位富余时纳入。
+    """
+    if _is_strict_sign_condition(fact) and (fact_toks & (active_mul_vars | active_imp_ant_vars)):
+        return 3
+    if len(fact_toks) >= 2:
+        return 2
+    if len(fact_toks) == 1 and (fact_toks & zero_eq_vars) and _is_weak_unary_bound(fact):
+        # 仅当目标形如 `var = 0` 时，其非负下界 `0 ≤ var` 属于夹逼主干
+        if "0 ≤" in fact or "0 <=" in fact or "≥ 0" in fact or ">= 0" in fact:
+            return 2
+    if _is_weak_unary_bound(fact):
+        return 0
+    return 1
+
+
+def _select_coupled_facts_with_meta(
+    target_text: str,
+    available_facts: list[str],
+    *,
+    max_premises: int,
+) -> tuple[list[str], dict[str, Any]]:
+    """四级侧条件优先的多跳变量闭包 BFS（返回选中子集及是否发生截断的元数据）。"""
+    if not available_facts:
+        return [], {"truncated": False, "omitted_coupled_facts": [], "full_closure_count": 0}
+    target_toks = _tokens(target_text)
+    zero_eq_vars = _goal_zero_eq_vars(target_text)
+    fact_toks = [_tokens(f) for f in available_facts]
+    fact_mul_vars = [_multiplicative_vars(f) for f in available_facts]
+    fact_imp_ant_vars: list[set[str]] = []
+    for f in available_facts:
+        imp = _split_top_level_implication(f)
+        fact_imp_ant_vars.append(_tokens(imp[0]) if imp is not None else set())
+
+    # 1) 计算无截断完整变量闭包，用于准确报告截断（truncated）与遗漏项
+    full_seen: set[int] = set()
+    full_frontier = set(target_toks)
+    while True:
+        added = False
+        for j, ft in enumerate(fact_toks):
+            if j in full_seen:
+                continue
+            if full_frontier & ft:
+                full_seen.add(j)
+                full_frontier |= ft
+                added = True
+        if not added:
+            break
+    if not full_seen:
+        # 目标无共享词元时回退到前缀切片，并明确标记无符号闭合
+        sliced = available_facts[: max(1, min(max_premises, len(available_facts)))]
+        return sliced, {
+            "truncated": len(sliced) < len(available_facts),
+            "omitted_coupled_facts": available_facts[len(sliced) :],
+            "full_closure_count": len(available_facts),
+        }
+
+    # 2) 按四级优先级执行受上限约束的多跳 BFS（防止弱非负项挤占乘积/蕴含正性侧条件）
+    selected: list[int] = []
+    seen: set[int] = set()
+    frontier_toks = set(target_toks)
+    active_mul_vars = set(_multiplicative_vars(target_text))
+    active_imp_ant_vars: set[str] = set()
+
+    while len(selected) < max_premises:
+        best_i: int | None = None
+        best_key: tuple[int, int, int] = (-1, -1, 1)
+        for j in sorted(full_seen):
+            if j in seen:
+                continue
+            ov = len(frontier_toks & fact_toks[j])
+            if ov <= 0:
+                continue
+            tier = _fact_priority_tier(
+                available_facts[j],
+                fact_toks[j],
+                zero_eq_vars=zero_eq_vars,
+                active_mul_vars=active_mul_vars,
+                active_imp_ant_vars=active_imp_ant_vars,
+            )
+            key = (tier, ov, -j)
+            if key > best_key:
+                best_key = key
+                best_i = j
+        if best_i is None:
+            break
+        seen.add(best_i)
+        selected.append(best_i)
+        frontier_toks |= fact_toks[best_i]
+        active_mul_vars |= fact_mul_vars[best_i]
+        active_imp_ant_vars |= fact_imp_ant_vars[best_i]
+
+    # 统计若忽略弱非负干扰项（Tier 0）时是否仍存在核心未闭合项被截断
+    omitted_core = [
+        available_facts[k]
+        for k in sorted(full_seen - seen)
+        if not _is_weak_unary_bound(available_facts[k])
+    ]
+    omitted_all = [available_facts[k] for k in sorted(full_seen - seen)]
+    meta = {
+        "truncated": bool(omitted_core),
+        "omitted_coupled_facts": omitted_core if omitted_core else [],
+        "omitted_weak_bounds": [f for f in omitted_all if _is_weak_unary_bound(f)],
+        "full_closure_count": len(full_seen),
+    }
+    return [available_facts[k] for k in sorted(selected)], meta
+
+
 def _select_coupled_facts(
     target_text: str,
     available_facts: list[str],
     *,
     max_premises: int,
 ) -> list[str]:
-    """完整多跳变量闭包 BFS 筛选相关前提子集（自动排除孤立干扰项）。"""
-    if not available_facts:
-        return []
-    target_toks = _tokens(target_text)
-    fact_toks = [_tokens(f) for f in available_facts]
-
-    # 0 跳种子：与目标共享至少一个核心符号
-    direct = [len(target_toks & ft) for ft in fact_toks]
-    seed_idxs = sorted((i for i, sc in enumerate(direct) if sc > 0), key=lambda i: (-direct[i], i))
-    if not seed_idxs:
-        return available_facts[: max(1, min(max_premises, len(available_facts)))]
-
-    selected: list[int] = []
-    seen: set[int] = set()
-    frontier_toks = set(target_toks)
-    for i in seed_idxs:
-        seen.add(i)
-        selected.append(i)
-        frontier_toks |= fact_toks[i]
-        if len(selected) >= max_premises:
-            return [available_facts[k] for k in sorted(selected)]
-
-    # 多跳闭包扩展：持续吸收与当前闭包共享符号的关联前提，直至不动点或达到上限
-    while len(selected) < max_premises:
-        best_i = None
-        best_sc = 0
-        for j, ft in enumerate(fact_toks):
-            if j in seen:
-                continue
-            ov = len(frontier_toks & ft)
-            if ov > best_sc:
-                best_sc = ov
-                best_i = j
-        if best_i is None or best_sc == 0:
-            break
-        seen.add(best_i)
-        selected.append(best_i)
-        frontier_toks |= fact_toks[best_i]
-
-    return [available_facts[k] for k in sorted(selected)]
+    selected, _ = _select_coupled_facts_with_meta(target_text, available_facts, max_premises=max_premises)
+    return selected
 
 
 def _analyze_sub_bridges(goal: str, facts: list[str], *, max_premises: int) -> list[dict[str, Any]]:
@@ -261,7 +388,7 @@ def _analyze_sub_bridges(goal: str, facts: list[str], *, max_premises: int) -> l
     conjuncts = _split_conjuncts(goal)
     if len(conjuncts) >= 2:
         for idx, sub_goal in enumerate(conjuncts):
-            coupled = _select_coupled_facts(sub_goal, facts, max_premises=max_premises)
+            coupled, meta = _select_coupled_facts_with_meta(sub_goal, facts, max_premises=max_premises)
             if coupled:
                 sub_bridges.append(
                     {
@@ -270,13 +397,42 @@ def _analyze_sub_bridges(goal: str, facts: list[str], *, max_premises: int) -> l
                         "sub_goal": sub_goal,
                         "premises": coupled,
                         "premise_count": len(coupled),
+                        "truncated": meta["truncated"],
+                        "omitted_coupled_facts": meta["omitted_coupled_facts"],
                     }
                 )
     return sub_bridges
 
 
+def _find_missing_multiplicative_side_conditions(facts: list[str]) -> list[dict[str, Any]]:
+    """检查乘积不等式/关系中的变量是否缺少严格正性或非零侧条件。"""
+    signed_vars: set[str] = set()
+    for f in facts:
+        if _is_strict_sign_condition(f):
+            signed_vars |= _tokens(f)
+    missing: list[dict[str, Any]] = []
+    for f in facts:
+        if _is_strict_sign_condition(f):
+            continue
+        mvars = _multiplicative_vars(f)
+        if not mvars:
+            continue
+        # 若表达式形如 `a * b ≤ c * d` 且存在尚未具严格正性约束的因子变量，给出提示
+        if any(op in f for op in ("≤", "<=", "≥", ">=", "<", ">")):
+            lacking = sorted(v for v in mvars if v not in signed_vars)
+            if lacking:
+                missing.append(
+                    {
+                        "fact": f,
+                        "unconstrained_factors": lacking,
+                        "signal": "multiplicative_factor_missing_strict_sign",
+                    }
+                )
+    return missing
+
+
 def _analyze_structural_diagnostics(goal: str, facts: list[str]) -> dict[str, Any]:
-    """领域无关的结构诊断：识别未触发蕴含门与单侧界目标（潜在缺前提/奇偶壁垒信号）。"""
+    """领域无关的结构诊断：识别未触发蕴含门、单侧界目标与缺失乘积因子正性侧条件。"""
     fact_norms = {_norm(f) for f in facts}
     implication_concls: set[str] = set()
     gates: list[dict[str, str]] = []
@@ -318,9 +474,11 @@ def _analyze_structural_diagnostics(goal: str, facts: list[str]) -> dict[str, An
                 }
             )
 
+    missing_mul_signs = _find_missing_multiplicative_side_conditions(facts)
     return {
         "untriggered_implication_gates": untriggered,
         "one_sided_bound_targets": one_sided,
+        "missing_multiplicative_side_conditions": missing_mul_signs,
     }
 
 
@@ -402,6 +560,7 @@ def discover_multi_premise_bridges(
         score: float,
         rule_decl: str | None = None,
         rule_slot: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         clean_p = [p.strip() for p in premises if p.strip()]
         clean_c = conclusion.strip()
@@ -422,6 +581,14 @@ def discover_multi_premise_bridges(
         seen_keys.add(key)
         v5_aligned = (slot_id is None) or (rule_slot is None) or (rule_slot == slot_id)
         cid_seed = canonical_json_bytes({"p": sorted(clean_p), "c": clean_c, "s": strategy, "r": rule_decl})
+        trunc = bool((meta or {}).get("truncated", False))
+        omitted = list((meta or {}).get("omitted_coupled_facts") or [])
+        cand_mul_missing = _find_missing_multiplicative_side_conditions(clean_p)
+        penalty = 0.0
+        if trunc:
+            penalty -= 0.15
+        if cand_mul_missing:
+            penalty -= 0.25
         candidates.append(
             {
                 "candidate_id": f"mp-{sha256_hex(cid_seed)[:10]}",
@@ -432,7 +599,12 @@ def discover_multi_premise_bridges(
                 "rule_decl": rule_decl,
                 "rule_slot_id": rule_slot,
                 "v5_aligned": v5_aligned,
-                "score": round(score + (0.2 if v5_aligned else -0.5), 4),
+                "sufficiency_verified": False,
+                "verification_status": "unverified_heuristic_hint",
+                "truncated": trunc,
+                "omitted_coupled_facts": omitted,
+                "missing_multiplicative_side_conditions": cand_mul_missing,
+                "score": round(score + (0.2 if v5_aligned else -0.5) + penalty, 4),
             }
         )
 
@@ -448,7 +620,7 @@ def discover_multi_premise_bridges(
         missing_prems = [p for p in rule.premises if _norm(p) not in fact_norms]
         if missing_prems:
             for mp in missing_prems:
-                coupled = _select_coupled_facts(mp, facts, max_premises=max_bridge_premises)
+                coupled, cmeta = _select_coupled_facts_with_meta(mp, facts, max_premises=max_bridge_premises)
                 push_candidate(
                     coupled,
                     mp,
@@ -456,9 +628,10 @@ def discover_multi_premise_bridges(
                     score=1.0 + ov + 0.1 * len(coupled),
                     rule_decl=rule.qualified_name,
                     rule_slot=rule.slot_id,
+                    meta=cmeta,
                 )
         elif _norm(rule.conclusion) != goal_norm:
-            coupled = _select_coupled_facts(goal, facts, max_premises=max_bridge_premises)
+            coupled, cmeta = _select_coupled_facts_with_meta(goal, facts, max_premises=max_bridge_premises)
             push_candidate(
                 coupled,
                 goal,
@@ -466,16 +639,18 @@ def discover_multi_premise_bridges(
                 score=0.9 + ov,
                 rule_decl=rule.qualified_name,
                 rule_slot=rule.slot_id,
+                meta=cmeta,
             )
 
-    # 路径 B：多前提直接汇聚桥（从含干扰项的上下文筛选必要关联真子集）
-    coupled_goal = _select_coupled_facts(goal, facts, max_premises=max_bridge_premises)
+    # 路径 B：多前提直接汇聚桥（从含干扰项的上下文优先筛选主干与乘积/蕴含正性侧条件真子集）
+    coupled_goal, coupled_meta = _select_coupled_facts_with_meta(goal, facts, max_premises=max_bridge_premises)
     if coupled_goal:
         push_candidate(
             coupled_goal,
             goal,
             strategy="focused_multi_premise_subset",
-            score=0.8 + 0.15 * len(coupled_goal) + (0.3 if len(coupled_goal) < len(facts) else 0.0),
+            score=0.95 + 0.15 * len(coupled_goal) + (0.3 if len(coupled_goal) < len(facts) else 0.0),
+            meta=coupled_meta,
         )
     # 另生成一组仅取“与目标直接共享词元（0跳）”的紧凑子集候选，供存在弱关联干扰项时竞争排序
     gt = _tokens(goal)
@@ -496,6 +671,7 @@ def discover_multi_premise_bridges(
             sb["sub_goal"],
             strategy="sub_bridge_decomposition",
             score=0.72 + 0.1 * len(sb["premises"]),
+            meta={"truncated": sb.get("truncated", False), "omitted_coupled_facts": sb.get("omitted_coupled_facts") or []},
         )
     structural_diagnostics = _analyze_structural_diagnostics(goal, facts)
 
@@ -511,6 +687,13 @@ def discover_multi_premise_bridges(
 
     out = {
         "schema": DISCOVERY_SCHEMA,
+        "tool_version": DISCOVERY_TOOL_VERSION,
+        "parameters": {
+            "max_bridge_premises": max_bridge_premises,
+            "top_k": max(1, top_k),
+            "allow_full_context": allow_full_context,
+            "slot_id": slot_id,
+        },
         "goal": goal.strip(),
         "available_facts_count": len(facts),
         "visible_rules_count": len(rules),
@@ -665,6 +848,9 @@ def discover_and_verify_with_lean(
             olean_cache_dir=olean_cache_dir,
         )
         enriched = dict(cand)
+        is_ok = bool(v_res["verdict"] == "supported" and v_res["kernel_verified"])
+        enriched["sufficiency_verified"] = is_ok
+        enriched["verification_status"] = "kernel_verified" if is_ok else "kernel_rejected"
         enriched["kernel_verification"] = {
             "verdict": v_res["verdict"],
             "reason": v_res["reason"],
@@ -673,7 +859,7 @@ def discover_and_verify_with_lean(
             "hidden_hits": v_res.get("hidden_hits", []),
             "result_sha256": v_res["result_sha256"],
         }
-        if v_res["verdict"] == "supported" and res["trajectory_ok"]:
+        if is_ok and res["trajectory_ok"]:
             any_supported = True
         verified_candidates.append(enriched)
 

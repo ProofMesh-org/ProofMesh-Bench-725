@@ -353,18 +353,25 @@ def run_driver(
                 else:
                     hit_map[qname]["matched_queries"].append(q)
 
-        # 若关键词精确检索全空，补充从已建索引返回前 limit 条代表性条目，标记 fallback=true
-        atlas_hits = sorted(
+        # 严格四态分离：direct_hits 与 fallback_recommendations 绝不混为一谈
+        direct_hits = sorted(
             hit_map.values(),
             key=lambda x: (-len(x["matched_queries"]), x["qualified_name"]),
         )[:limit]
-        used_fallback = False
-        if not atlas_hits and atlas_entries:
+        fallback_recommendations: list[dict[str, Any]] = []
+        if not atlas_entries:
+            retrieval_status = "kb_empty"
+            used_fallback = False
+        elif direct_hits:
+            retrieval_status = "direct_hit"
+            used_fallback = False
+        else:
+            retrieval_status = "zero_direct_hits"
             used_fallback = True
             for h in atlas_entries[:limit]:
                 qname = h.get("qualified_name") or h.get("decl_name") or h.get("id")
                 if isinstance(qname, str) and qname:
-                    atlas_hits.append(
+                    fallback_recommendations.append(
                         {
                             "id": h.get("id"),
                             "qualified_name": qname,
@@ -373,8 +380,11 @@ def run_driver(
                             "primitive_only": h.get("primitive_only"),
                             "signature": h.get("signature"),
                             "matched_queries": [],
+                            "is_fallback": True,
                         }
                     )
+        # 仅保留真实直接命中在 atlas_hits 中，零命中时不伪装成相关引理
+        atlas_hits = list(direct_hits)
 
         neighbors: dict[str, list[str]] = {}
         for h in atlas_hits:
@@ -415,6 +425,9 @@ def run_driver(
                 "parsed_goal_prop": parsed_goal,
                 "parsed_context_props": parsed_props,
                 "queries_run": queries_run,
+                "retrieval_status": retrieval_status,
+                "direct_hits": direct_hits,
+                "fallback_recommendations": fallback_recommendations,
                 "atlas_hits": atlas_hits,
                 "atlas_hits_fallback": used_fallback,
                 "graph_neighbors": neighbors,

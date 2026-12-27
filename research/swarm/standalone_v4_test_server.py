@@ -63,8 +63,26 @@ ENGINE_TOOLS = frozenset(
         "pm725_verify_free_statement",
         "pm725_atlas_query",
         "pm725_parity_probe",
+        "pm725_record_obstacle_outcome",
     }
 )
+VALID_ERROR_CATEGORIES = frozenset({"none", "math_gap", "syntax_error", "env_error", "timeout"})
+
+
+def _classify_verify_error(v_res: dict[str, Any]) -> str:
+    """将 free_statement 核验结果严格归类为 5 种错误类别（不混淆数学缺口与环境/语法故障）。"""
+    if v_res.get("kernel_verified") and v_res.get("verdict") == "supported":
+        return "none"
+    reason = str(v_res.get("reason") or "").lower()
+    detail = str(v_res.get("stderr_tail") or v_res.get("detail") or "").lower()
+    blob = f"{reason} {detail}"
+    if "timeout" in blob or "timed out" in blob:
+        return "timeout"
+    if any(k in blob for k in ("lean_unavailable", "not_found", "no such file", "permissionerror", "oserror", "env_error", "internal_error")):
+        return "env_error"
+    if any(k in blob for k in ("parse", "syntax", "unexpected token", "unknown identifier", "type mismatch", "elaboration")):
+        return "syntax_error"
+    return "math_gap"
 FORBIDDEN_SEED_KEYS = frozenset(
     {
         "answer", "answers", "answer_key", "salt", "salts", "order_seed",
@@ -1479,16 +1497,16 @@ def export_arm_responses(
 
 
 def export_discovery_telemetry(*, db_path: Path, project_id: str, arm_id: str) -> dict[str, Any]:
-    """从 SQLite events 表汇总指定臂的 Arm C 数学发现引擎调用遥测（零泄题，不含正文）。"""
+    """从 SQLite events 表汇总指定臂的 Arm C 数学发现引擎调用遥测与障碍归因链（零泄题）。"""
     conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     try:
         rows = conn.execute(
             """
-            SELECT e.work_id, e.actor_id, e.detail_json, e.created_at
+            SELECT e.work_id, e.actor_id, e.kind, e.detail_json, e.created_at
             FROM events e
-            WHERE e.project_id = ? AND e.kind = 'engine_tool'
+            WHERE e.project_id = ? AND e.kind IN ('engine_tool', 'obstacle_outcome')
             ORDER BY e.event_id ASC
             """,
             (project_id,),
@@ -1497,6 +1515,8 @@ def export_discovery_telemetry(*, db_path: Path, project_id: str, arm_id: str) -
         conn.close()
 
     by_tool: dict[str, dict[str, int]] = {}
+    by_error_category: dict[str, int] = {k: 0 for k in sorted(VALID_ERROR_CATEGORIES)}
+    obstacles: dict[str, dict[str, Any]] = {}
     calls: list[dict[str, Any]] = []
     total_ms = 0
     fs_verified = 0
@@ -1509,9 +1529,32 @@ def export_discovery_telemetry(*, db_path: Path, project_id: str, arm_id: str) -
             continue
         if not isinstance(det, dict) or det.get("arm_id") != arm_id:
             continue
+        if r["kind"] == "obstacle_outcome":
+            oid = str(det.get("obstacle_id") or "").strip()
+            if oid:
+                ob = obstacles.setdefault(
+                    oid,
+                    {"obstacle_id": oid, "item_id": str(det.get("item_id") or ""), "tool_calls": [], "candidates": [], "verifications": [], "outcome": None},
+                )
+                ob["outcome"] = {
+                    "goal_version": str(det.get("goal_version") or ""),
+                    "failure_category": str(det.get("failure_category") or "none"),
+                    "gap_summary": str(det.get("gap_summary") or ""),
+                    "candidate_id": str(det.get("candidate_id") or ""),
+                    "verification_status": str(det.get("verification_status") or ""),
+                    "reused_in_proof": bool(det.get("reused_in_proof")),
+                    "proof_ref": str(det.get("proof_ref") or ""),
+                    "remaining_gap": str(det.get("remaining_gap") or ""),
+                    "recorded_at": int(r["created_at"]),
+                }
+            continue
         tname = str(det.get("tool") or "unknown")
         ok = bool(det.get("ok"))
         dur = int(det.get("duration_ms") or 0)
+        err_cat = str(det.get("error_category") or ("none" if ok else "math_gap"))
+        if err_cat not in by_error_category:
+            by_error_category[err_cat] = 0
+        by_error_category[err_cat] += 1
         total_ms += max(0, dur)
         slot = by_tool.setdefault(tname, {"calls": 0, "ok": 0, "errors": 0, "duration_ms": 0})
         slot["calls"] += 1
@@ -1527,26 +1570,48 @@ def export_discovery_telemetry(*, db_path: Path, project_id: str, arm_id: str) -
                 fs_self_verified += 1
         if tname == "pm725_parity_probe" and ok:
             parity_ok += 1
-        calls.append(
-            {
-                "tool": tname,
-                "item_id": str(det.get("item_id") or ""),
-                "ok": ok,
-                "duration_ms": dur,
-                "created_at": int(r["created_at"]),
-            }
-        )
+        call_entry: dict[str, Any] = {
+            "tool": tname,
+            "tool_version": str(det.get("tool_version") or ""),
+            "item_id": str(det.get("item_id") or ""),
+            "obstacle_id": str(det.get("obstacle_id") or ""),
+            "candidate_id": str(det.get("candidate_id") or ""),
+            "ok": ok,
+            "error_category": err_cat,
+            "duration_ms": dur,
+            "created_at": int(r["created_at"]),
+        }
+        calls.append(call_entry)
+        oid = call_entry["obstacle_id"]
+        if oid:
+            ob = obstacles.setdefault(
+                oid,
+                {"obstacle_id": oid, "item_id": call_entry["item_id"], "tool_calls": [], "candidates": [], "verifications": [], "outcome": None},
+            )
+            ob["tool_calls"].append({"tool": tname, "ok": ok, "error_category": err_cat, "candidate_id": call_entry["candidate_id"], "created_at": call_entry["created_at"]})
+            if call_entry["candidate_id"] and call_entry["candidate_id"] not in ob["candidates"]:
+                ob["candidates"].append(call_entry["candidate_id"])
+            if tname == "pm725_verify_free_statement":
+                ob["verifications"].append({
+                    "candidate_id": call_entry["candidate_id"],
+                    "kernel_verified": bool(det.get("kernel_verified")),
+                    "error_category": err_cat,
+                    "created_at": call_entry["created_at"],
+                })
 
     return {
         "schema": DISCOVERY_TELEMETRY_SCHEMA,
         "project_id": project_id,
         "arm_id": arm_id,
+        "telemetry_status": "empty_zero_calls" if not calls else "active_calls",
         "total_calls": len(calls),
         "total_duration_ms": total_ms,
         "free_statement_kernel_verified": fs_verified,
         "free_statement_bridge_self_verified": fs_self_verified,
         "parity_probe_ok_calls": parity_ok,
         "by_tool": by_tool,
+        "by_error_category": by_error_category,
+        "obstacles": obstacles,
         "calls": calls[-100:],
     }
 
@@ -1779,6 +1844,8 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
                     "max_bridge_premises": {"type": "integer", "minimum": 1, "maximum": 16, "default": 12},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
                     "use_semantic_index": {"type": "boolean", "default": True},
+                    "obstacle_id": {"type": "string"},
+                    "candidate_id": {"type": "string"},
                 },
                 "additionalProperties": False,
             },
@@ -1801,13 +1868,15 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
                     "check_premises_from_context": {"type": "boolean", "default": True},
                     "require_bridge_used": {"type": "boolean", "default": True},
                     "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 60, "default": 45},
+                    "obstacle_id": {"type": "string"},
+                    "candidate_id": {"type": "string"},
                 },
                 "additionalProperties": False,
             },
         },
         {
             "name": "pm725_atlas_query",
-            "description": "【仅 Arm C】在受限脱敏 kb_root 沙箱内缓存索引并执行 pm-atlas query + 图谱邻接查询。",
+            "description": "【仅 Arm C】在受限脱敏 kb_root 沙箱内缓存索引并执行 pm-atlas query + 图谱邻接查询（严格区分 kb_empty/query_failed/zero_direct_hits/direct_hit）。",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
@@ -1815,6 +1884,7 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
                     "query": {"type": "string", "minLength": 1},
                     "item_id": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 8},
+                    "obstacle_id": {"type": "string"},
                 },
                 "additionalProperties": False,
             },
@@ -1833,6 +1903,28 @@ def _mcp_tools_spec() -> list[dict[str, Any]]:
                     "u": {"type": "integer", "minimum": 2, "maximum": 1000, "default": 10},
                     "v": {"type": "integer", "minimum": 2, "maximum": 1000, "default": 10},
                     "timeout_secs": {"type": "integer", "minimum": 5, "maximum": 60, "default": 30},
+                    "obstacle_id": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "pm725_record_obstacle_outcome",
+            "description": "【仅 Arm C】记录结构化障碍归因闭环事实（不收集思维过程）：障碍编号、失败分类、候选与验证状态、是否回用原证明与剩余缺口。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["obstacle_id", "item_id", "failure_category", "reused_in_proof"],
+                "properties": {
+                    "obstacle_id": {"type": "string", "minLength": 1},
+                    "item_id": {"type": "string", "minLength": 1},
+                    "goal_version": {"type": "string"},
+                    "failure_category": {"type": "string", "enum": ["none", "math_gap", "syntax_error", "env_error", "timeout"]},
+                    "gap_summary": {"type": "string"},
+                    "candidate_id": {"type": "string"},
+                    "verification_status": {"type": "string"},
+                    "reused_in_proof": {"type": "boolean"},
+                    "proof_ref": {"type": "string"},
+                    "remaining_gap": {"type": "string"},
                 },
                 "additionalProperties": False,
             },
@@ -1877,6 +1969,32 @@ def _mcp_call_tool(
         cfg = tool_cfg or _default_tool_cfg()
         t0 = time.perf_counter_ns()
         item_id = str(arguments.get("item_id") or arguments.get("case_id") or "").strip()
+        obstacle_id = str(arguments.get("obstacle_id") or "").strip()[:64]
+        candidate_id = str(arguments.get("candidate_id") or "").strip()[:64]
+
+        if name == "pm725_record_obstacle_outcome":
+            if not obstacle_id or not item_id:
+                return _mcp_text_result({"error": "missing_obstacle_or_item_id"}, is_error=True)
+            fail_cat = str(arguments.get("failure_category") or "none")
+            if fail_cat not in VALID_ERROR_CATEGORIES:
+                return _mcp_text_result({"error": "invalid_failure_category", "allowed": sorted(VALID_ERROR_CATEGORIES)}, is_error=True)
+            detail = {
+                "arm_id": actor.get("arm_id"),
+                "obstacle_id": obstacle_id,
+                "item_id": item_id,
+                "goal_version": str(arguments.get("goal_version") or "")[:64],
+                "failure_category": fail_cat,
+                "gap_summary": str(arguments.get("gap_summary") or "")[:300],
+                "candidate_id": candidate_id,
+                "verification_status": str(arguments.get("verification_status") or "")[:64],
+                "reused_in_proof": bool(arguments.get("reused_in_proof")),
+                "proof_ref": str(arguments.get("proof_ref") or "")[:120],
+                "remaining_gap": str(arguments.get("remaining_gap") or "")[:300],
+            }
+            wid = f"{actor.get('arm_id')}__{item_id}"
+            with app._tx():
+                app._add_event(project_id, wid, "obstacle_outcome", str(actor["user_id"]), detail)
+            return _mcp_text_result({"ok": True, "recorded": detail})
 
         if name == "pm725_discover_bridges":
             from research.amplifier import multi_premise_discovery as mpd
@@ -1928,11 +2046,22 @@ def _mcp_call_tool(
                 top_k=top_k,
             )
             dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
+            top_cid = candidate_id or (str(res["candidates"][0]["candidate_id"]) if res.get("candidates") else "")
+            t_ok = bool(res.get("trajectory_ok"))
             _record_engine_event(
-                app, actor, project_id=project_id, tool=name, item_id=item_id, ok=bool(res.get("trajectory_ok")), duration_ms=dur,
-                extra={"candidates": len(res.get("candidates") or []), "sub_bridges": len(res.get("sub_bridges") or [])},
+                app, actor, project_id=project_id, tool=name, item_id=item_id, ok=t_ok, duration_ms=dur,
+                extra={
+                    "tool_version": str(res.get("tool_version") or "multi-premise-discovery/v1.2"),
+                    "obstacle_id": obstacle_id,
+                    "candidate_id": top_cid,
+                    "error_category": "none" if t_ok else "math_gap",
+                    "candidates": len(res.get("candidates") or []),
+                    "sub_bridges": len(res.get("sub_bridges") or []),
+                },
             )
-            return _mcp_text_result(res, is_error=not bool(res.get("trajectory_ok")))
+            if obstacle_id:
+                res["obstacle_id"] = obstacle_id
+            return _mcp_text_result(res, is_error=not t_ok)
 
         if name == "pm725_verify_free_statement":
             from research.relation_evidence import free_statement as fs
@@ -1956,9 +2085,24 @@ def _mcp_call_tool(
             dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
             k_ok = bool(v_res.get("kernel_verified"))
             s_ok = bool(v_res.get("bridge_self_verified"))
+            err_cat = _classify_verify_error(v_res)
+            v_res["tool_version"] = "pm725-verify-free-statement/v2"
+            v_res["error_category"] = err_cat
+            if obstacle_id:
+                v_res["obstacle_id"] = obstacle_id
+            if candidate_id:
+                v_res["candidate_id"] = candidate_id
             _record_engine_event(
                 app, actor, project_id=project_id, tool=name, item_id=req["case_id"], ok=k_ok, duration_ms=dur,
-                extra={"kernel_verified": k_ok, "bridge_self_verified": s_ok, "reason": str(v_res.get("reason") or "")},
+                extra={
+                    "tool_version": "pm725-verify-free-statement/v2",
+                    "obstacle_id": obstacle_id,
+                    "candidate_id": candidate_id,
+                    "error_category": err_cat,
+                    "kernel_verified": k_ok,
+                    "bridge_self_verified": s_ok,
+                    "reason": str(v_res.get("reason") or ""),
+                },
             )
             return _mcp_text_result(v_res, is_error=not k_ok)
 
@@ -1969,15 +2113,27 @@ def _mcp_call_tool(
             limit = max(1, min(20, int(arguments.get("limit", 8))))
             if not kb_root or not kb_root.is_dir() or not atlas_bin or not atlas_bin.is_file():
                 dur = max(1, (time.perf_counter_ns() - t0) // 1_000_000)
-                _record_engine_event(app, actor, project_id=project_id, tool=name, item_id=item_id, ok=False, duration_ms=dur)
-                return _mcp_text_result({"error": "atlas_or_kb_root_not_configured"}, is_error=True)
+                _record_engine_event(
+                    app, actor, project_id=project_id, tool=name, item_id=item_id, ok=False, duration_ms=dur,
+                    extra={"tool_version": "pm725-atlas-query/v2", "obstacle_id": obstacle_id, "error_category": "env_error", "retrieval_status": "query_failed"},
+                )
+                return _mcp_text_result(
+                    {"ok": False, "error": "atlas_or_kb_root_not_configured", "retrieval_status": "query_failed", "hits": [], "direct_hit_count": 0, "fallback_recommendations": []},
+                    is_error=True,
+                )
             if not query:
-                return _mcp_text_result({"error": "empty_query"}, is_error=True)
+                return _mcp_text_result({"ok": False, "error": "empty_query", "retrieval_status": "query_failed", "hits": [], "direct_hit_count": 0, "fallback_recommendations": []}, is_error=True)
             atlas_path, _, graph_path = _ensure_atlas_cache(
                 data_dir=app.db_path.parent,
                 kb_root=kb_root,
                 pm_atlas_bin=atlas_bin,
             )
+            indexed_entries_count = 0
+            try:
+                adoc = json.loads(atlas_path.read_text(encoding="utf-8"))
+                indexed_entries_count = len(adoc.get("entries") or [])
+            except Exception:
+                indexed_entries_count = 0
             pq = subprocess.run(
                 [str(atlas_bin), "query", "--atlas", str(atlas_path), "--query", query, "--limit", str(limit)],
                 capture_output=True,
@@ -1999,6 +2155,18 @@ def _mcp_call_tool(
                         hits = qd
                 except json.JSONDecodeError:
                     hits = []
+            if pq.returncode != 0:
+                retrieval_status = "query_failed"
+                err_cat = "env_error"
+            elif indexed_entries_count == 0:
+                retrieval_status = "kb_empty"
+                err_cat = "none"
+            elif not hits:
+                retrieval_status = "zero_direct_hits"
+                err_cat = "none"
+            else:
+                retrieval_status = "direct_hit"
+                err_cat = "none"
             neighbors: dict[str, list[str]] = {}
             if graph_path.is_file() and hits:
                 try:
@@ -2022,10 +2190,29 @@ def _mcp_call_tool(
             ok = pq.returncode == 0
             _record_engine_event(
                 app, actor, project_id=project_id, tool=name, item_id=item_id, ok=ok, duration_ms=dur,
-                extra={"hits": len(hits)},
+                extra={
+                    "tool_version": "pm725-atlas-query/v2",
+                    "obstacle_id": obstacle_id,
+                    "error_category": err_cat,
+                    "retrieval_status": retrieval_status,
+                    "hits": len(hits),
+                },
             )
             return _mcp_text_result(
-                {"ok": ok, "query": query, "hits": hits, "graph_neighbors": neighbors, "duration_ms": dur},
+                {
+                    "ok": ok,
+                    "tool_version": "pm725-atlas-query/v2",
+                    "parameters": {"query": query, "limit": limit},
+                    "retrieval_status": retrieval_status,
+                    "indexed_entries_count": indexed_entries_count,
+                    "direct_hit_count": len(hits),
+                    "query": query,
+                    "hits": hits,
+                    "fallback_recommendations": [],
+                    "graph_neighbors": neighbors,
+                    "duration_ms": dur,
+                    **({"obstacle_id": obstacle_id} if obstacle_id else {}),
+                },
                 is_error=not ok,
             )
 
@@ -2079,10 +2266,28 @@ def _mcp_call_tool(
             out_sha = _sha256_text(raw_out)
             _record_engine_event(
                 app, actor, project_id=project_id, tool=name, item_id=item_id, ok=ok, duration_ms=dur,
-                extra={"engine": engine, "mode": mode, "n": n_val},
+                extra={
+                    "tool_version": "pm725-parity-probe/v2",
+                    "obstacle_id": obstacle_id,
+                    "error_category": "none" if ok else "env_error",
+                    "engine": engine,
+                    "mode": mode,
+                    "n": n_val,
+                },
             )
             return _mcp_text_result(
-                {"ok": ok, "engine": engine, "mode": mode, "exit_code": proc.returncode, "output_sha256": out_sha, "duration_ms": dur, "result": parsed_out, "stderr_tail": (proc.stderr or "")[-400:]},
+                {
+                    "ok": ok,
+                    "tool_version": "pm725-parity-probe/v2",
+                    "engine": engine,
+                    "mode": mode,
+                    "exit_code": proc.returncode,
+                    "output_sha256": out_sha,
+                    "duration_ms": dur,
+                    "result": parsed_out,
+                    "stderr_tail": (proc.stderr or "")[-400:],
+                    **({"obstacle_id": obstacle_id} if obstacle_id else {}),
+                },
                 is_error=not ok,
             )
 

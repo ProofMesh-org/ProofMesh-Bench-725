@@ -292,6 +292,76 @@ class MultiPremiseRealCorpusTests(unittest.TestCase):
         self.assertEqual(len(one_sided), 1)
         self.assertEqual(one_sided[0]["variable"], "goldbach_pairs")
 
+    def test_r2_gb04_22_facts_keeps_strict_sign_condition_and_marks_unverified(self) -> None:
+        """二测真实回归：pm725-gb04 全 22 条上下文（含 0 ≤ r_alg / 0 ≤ r_an 弱干扰），
+        max_bridge_premises=12 时首选候选必须包含 `0 < c_tamagawa` 全部 11 条最小前提，
+        且未核验候选须显式标 `sufficiency_verified=False` 与 `unverified_heuristic_hint`。
+        """
+        full_22_facts = [
+            "selmer_corank = r_alg + sha_p_corank",
+            "0 ≤ sha_p_corank",
+            "selmer_corank ≤ char_ord_p",
+            "char_ord_p ≤ padic_L_ord",
+            "padic_L_ord ≤ r_an + extra_zero_defect",
+            "extra_zero_defect = 0",
+            "0 < nt_reg_det → ind_pts ≤ r_alg",
+            "deriv_L_norm * omega_scale ≤ nt_reg_det * c_tamagawa",
+            "0 < deriv_L_norm * omega_scale",
+            "0 < c_tamagawa",
+            "r_an ≤ ind_pts",
+            "torsion_order ≤ 16",
+            "1 ≤ torsion_order",
+            "11 ≤ conductor_N",
+            "a_p * a_p ≤ 4 * p_good",
+            "2 ≤ p_good",
+            "0 < real_period_lo",
+            "1 ≤ tamagawa_2",
+            "root_num * root_num = 1",
+            "1 ≤ heegner_disc",
+            "0 ≤ r_alg",
+            "0 ≤ r_an",
+        ]
+        res = mpd.discover_multi_premise_bridges(
+            goal="goal_gb04 (selmer_corank r_alg sha_p_corank char_ord_p padic_L_ord r_an extra_zero_defect nt_reg_det ind_pts deriv_L_norm omega_scale c_tamagawa : Int) : r_alg = r_an ∧ sha_p_corank = 0",
+            available_facts=full_22_facts,
+            max_bridge_premises=12,
+            top_k=5,
+        )
+        self.assertEqual(res["tool_version"], "multi-premise-discovery/v1.2")
+        self.assertIn("parameters", res)
+        top = res["candidates"][0]
+        self.assertEqual(top["strategy"], "focused_multi_premise_subset")
+        self.assertIn("0 < c_tamagawa", top["premises"])
+        self.assertIn("0 ≤ sha_p_corank", top["premises"])
+        for req_p in full_22_facts[:11]:
+            self.assertIn(req_p, top["premises"], f"missing required premise: {req_p}")
+        self.assertFalse(top["sufficiency_verified"])
+        self.assertEqual(top["verification_status"], "unverified_heuristic_hint")
+
+        # 负例：删掉 `0 < c_tamagawa` 时，结构诊断必须提示乘积因子缺少严格正性侧条件
+        without_tam = [f for f in full_22_facts if f != "0 < c_tamagawa"]
+        res_miss = mpd.discover_multi_premise_bridges(
+            goal="r_alg = r_an ∧ sha_p_corank = 0",
+            available_facts=without_tam,
+            max_bridge_premises=12,
+            top_k=3,
+        )
+        mul_miss = res_miss["structural_diagnostics"]["missing_multiplicative_side_conditions"]
+        self.assertTrue(
+            any("c_tamagawa" in m["unconstrained_factors"] for m in mul_miss),
+            mul_miss,
+        )
+
+        # 截断告警：限制 max_bridge_premises=5 时必须标 truncated=True 且给出 omitted_coupled_facts
+        res_trunc = mpd.discover_multi_premise_bridges(
+            goal="r_alg = r_an ∧ sha_p_corank = 0",
+            available_facts=full_22_facts[:11],
+            max_bridge_premises=5,
+            top_k=3,
+        )
+        self.assertTrue(res_trunc["candidates"][0]["truncated"])
+        self.assertTrue(res_trunc["candidates"][0]["omitted_coupled_facts"])
+
 
 if __name__ == "__main__":
     unittest.main()
