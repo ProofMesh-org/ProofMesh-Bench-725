@@ -10,7 +10,7 @@ from pathlib import Path
 
 from benchmarks.blind.blindlib.canonical import digest_obj, load_json
 
-from .leakcheck import decoded_forms, folded, scan_tree
+from .leakcheck import CAMEL_BOUNDARY, decoded_forms, folded, scan_tree
 from .manifest import checked, commit, inventory, read_run, seal_dir, stage, write
 from .schema import ARMS, fields, now, require
 from .workspace import history
@@ -18,6 +18,14 @@ from .workspace import history
 PACKETS = tuple(f"PACKET-{i:02d}" for i in range(1, 4))
 CONTENT = {"statement", "proof", "summary", "findings", "reasoning", "evidence",
            "conclusion", "result", "analysis", "assumptions", "barriers", "claim"}
+# Reserve every suffix in the arm metadata namespace.
+ARM_PREFIX = re.compile(r"(?<![a-z0-9])arm[ \t]*\\?[_-]", re.I)
+
+
+def _arm_field(text: str) -> bool:
+    return bool(ARM_PREFIX.search(CAMEL_BOUNDARY.sub("_", text)))
+
+
 # Never delete just the key in a key/value line. The remaining value (often a
 # single letter) would disclose the mapping just as effectively as the label.
 METADATA = re.compile(
@@ -113,7 +121,7 @@ def _visible_lines(text: str):
         if skip_indent is not None and (indent > skip_indent or re.fullmatch(r"[\W_]*[abc][\W_]*", folded(line))):
             continue
         skip_indent = None
-        if any(METADATA.search(s) or TRACE.search(s)
+        if any(_arm_field(s) or METADATA.search(s) or TRACE.search(s)
                or (re.search(r"[:=|]", s) and FINGERPRINT.search(s)) for s in decoded_forms(line)):
             if re.search(r"[:=]\s*[|>{\[]?\s*$", folded(line)):
                 skip_indent = indent
@@ -174,7 +182,7 @@ def _audit_rendered(text: str, *, work: bool) -> None:
         compact = re.sub(r"[\W_]+", "", body)
         markers = ("experimentarm", "armlabel", "armassignment", "gitignore", "gitattributes",
                    "tokensusedbytask", "wallclockms", "pm1227", "pmatlas", "kbv3", "truststate")
-        require(not any(marker in compact for marker in markers)
+        require(not _arm_field(value) and not any(marker in compact for marker in markers)
                 and not FINGERPRINT.search(body) and not METADATA.search(body)
                 and not any(HEADING.search(line) or TRACE.search(line) for line in value.splitlines()),
                 "arm/tool fingerprint in reviewer packet")

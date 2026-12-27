@@ -16,6 +16,7 @@ import unittest
 from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
+from textwrap import indent
 from unittest.mock import patch
 
 from benchmarks.blind.blindlib.canonical import digest_obj, load_json
@@ -169,6 +170,60 @@ class CustodyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "leakcheck"):
             self.seal("A", 0, obs)
 
+    def test_padded_family_ids_and_camel_case_in_paths_and_contents(self):
+        target = self.base / "rejected"
+        cases = ["ProofsATG", "MoreProofsATGExamples", "Proofs%41%54%47", "Family No. 0000384",
+                 "Family_Ｎｏ_０３８５", "Family ID ٠٣٨٤", *[f"Family_No_{n:04d}" for n in range(382, 387)]]
+        for i, token in enumerate(cases):
+            for in_name in (True, False):
+                seed = self.base / f"seed-{i}-{in_name}"
+                filename = (token if in_name else "safe") + ".json"
+                manifest.write(seed / "lemmas" / filename, dict(
+                    id="canary", trust_state="reviewed", findings="Neutral" if in_name else token))
+                with self.subTest(token=token, in_name=in_name), self.assertRaisesRegex(ValueError, "leakcheck"):
+                    manifest.freeze_run(target, demo.sample_plan(), "Task", seed, demo.sample_suite(),
+                                        answers=["private solution"])
+                self.assertFalse(target.exists())
+        for safe in ("Family_No_0381", "Family ID 0387", "Family_No_03820", "ProofsAtlas", "Nat.gcd"):
+            scan_text(safe, [])
+
+    def test_timestamped_roles_block_seal_and_legacy_forwarding(self):
+        first = self.start()
+        obs = self.obs(first)
+        for role in ("**User (09:30):**", "**Assistant [12:00]:**", "User (UTC):",
+                     "> __SYSTEM [10:20] (UTC)__：", "### Developer (12:15:02)",
+                     "Assistant 09:31:", "User &#40;09:30&#41;:"):
+            (first / "note.md").write_text(role + "\nPrivate canary.")
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "chat history"):
+                self.seal("A", 0, obs)
+            self.assertFalse((self.root / "seals/A/one-hop").exists())
+        # Simulate a previously accepted transcript. Its hashes still match,
+        # so the fresh projection must run today's gate before releasing it.
+        (first / "note.md").write_text("**User (09:30):** Ask.\n**Assistant (09:31):** Reply.")
+        with patch.object(workspace, "scan_tree"):
+            self.seal("A", 0, obs)
+        second = self.start(index=1)
+        self.seal("A", 1, self.obs(second, index=1))
+        with self.assertRaisesRegex(ValueError, "chat history"):
+            self.start(index=2)
+        self.assertFalse((self.root / "sessions/A/last-hop").exists())
+
+    def test_any_arm_prefix_removed_and_blocked_at_release(self):
+        packets = self.base / "packets"
+        for packet in blinding.PACKETS:
+            manifest.write(packets / packet / "submission.json", {"problem": "Task", "work": ["A result."]})
+        for field in ("arm_letter", "arm_tag", "arm_x9", "arm_代号", "EXPERIMENT_ARM_ALIAS",
+                      "experiment_arm_new_field", "armLetter", "experimentArmTag", "arm%5Ffuture", r"arm\_marker"):
+            for value in (f"{field}: C", f"{field} = B", json.dumps({"summary": f"{field} = A"}),
+                          f"~~~yaml\n{field}: B\n~~~"):
+                with self.subTest(value=value):
+                    self.assertEqual(blinding.scrub("A result.\n" + value), "A result.")
+                    alter(packets / "PACKET-01/submission.json",
+                          json.dumps({"problem": "Task", "work": [value]}).encode())
+                    with self.assertRaises(ValueError):
+                        blinding.audit_packets(packets, [], 1)
+        self.assertEqual(blinding.scrub("farm_size = n"), "farm_size = n")
+
     def test_p1_7_markdown_transcripts_cannot_reach_synthesis(self):
         first = self.start()
         obs = self.obs(first)
@@ -194,7 +249,9 @@ class CustodyTests(unittest.TestCase):
                 work = self.start(arm, i)
                 obs = self.obs(work, arm, i)
                 if not i:
-                    note = ["Apply induction.", json.dumps({"arm_id": arm, "experiment_arm_label": arm}),
+                    note = ["Apply induction.", json.dumps({"arm_id": arm, "experiment_arm_label": arm,
+                                                            "summary": f"arm_letter = {arm}"}),
+                            f"arm_tag: {arm}",
                             "arm_label:\n  " + arm, f"experimentArmId = {arm}", f"**Arm ID**: {arm}",
                             "Arm A/B/C", f"session_id: {arm}",
                             f"~~~yaml\narm: {arm}\n~~~", f"试验分组代号为 {arm}，结论成立。"]
@@ -562,6 +619,32 @@ class CustodyTests(unittest.TestCase):
 
 @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
 class LeanTests(unittest.TestCase):
+    def test_opaque_local_helpers_cannot_hide_discarded_dependencies(self):
+        header = lean.theorem_header("conclusion", demo.PROP)
+        body = ("by\n  have h := stepResult\n  have main : " + demo.PROP + " := "
+                + indent(demo.REDO, "  ").lstrip() + "  exact discardFirst h main\n")
+        helper = "theorem discardFirst {P Q : Prop} (_ : P) (q : Q) : Q := q\n"
+        upstream = demo.UPSTREAM + helper
+        source = upstream + header + " " + body
+        result = lean.replay(source, upstream, "conclusion", demo.PROP,
+                             dict(dependency="stepResult", redo_by="separate", redo_proof=demo.REDO))
+        self.assertTrue(result["direct_before_reduction"])
+        self.assertFalse(result["dependency_in_proof"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["contract_verdict"], "no_downstream_dep")
+        # Chase nested declarations too. A real use through an identity helper
+        # must survive, so rejecting every submitted helper would fail this test.
+        wrapper = "theorem wrap {P Q : Prop} (p : P) (q : Q) : Q := discardFirst p q\n"
+        nested = (demo.UPSTREAM + helper.replace("theorem", "def") + wrapper + header + " "
+                  + body.replace("discardFirst", "wrap"))
+        keep = "theorem retain {P : Prop} (p : P) : P := p\n"
+        genuine = demo.UPSTREAM + keep + demo.DOWNSTREAM.replace("stepResult f", "(retain stepResult) f")
+        for text, expected in ((nested, False), (genuine, True)):
+            probe = lean._inspect(text, "conclusion", demo.PROP, "stepResult")
+            self.assertTrue(lean.checked_lean(probe))
+            self.assertTrue(probe["direct"])
+            self.assertEqual(probe["live"], expected)
+
     def test_p0_1_dead_binding_and_discarded_projection_never_earn_reuse(self):
         upstream = "theorem marker : True := True.intro\n"
         header = lean.theorem_header("conclusion", demo.PROP)

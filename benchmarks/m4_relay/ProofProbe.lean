@@ -3,6 +3,18 @@ import Lean.Meta.Reduce
 import Lean.Meta.Transform
 import Lean.Util.CollectAxioms
 
+open Lean in
+private def expandLocalHelpers (base env : Environment) (dep : Name) (proof : Expr) : CoreM Expr := do
+  -- Ordinary reduction leaves theorem applications opaque. Expose submitted
+  -- bodies recursively, retaining the candidate itself as the reference to test.
+  let expanded ← Core.transform proof (pre := fun e => do
+    let .const name levels := e | return .continue
+    if name == dep || base.contains name then return .done e
+    let some info := env.toKernelEnv.find? name | throwError "unresolved local constant"
+    unless info.hasValue (allowOpaque := true) do return .done e
+    return .visit (← Core.instantiateValueLevelParams info levels (allowOpaque := true)))
+  Core.betaReduce expanded
+
 /- The driver passes four quoted strings to this already elaborated command.
    The target and the submission each start from the same immutable base.
    Nothing after the worker code is parsed with the worker's notation. -/
@@ -41,7 +53,8 @@ def m4Inspect (source decl statement dependency : String) : Elab.Command.Command
         -- And.left/right are opaque theorems, so eliminate the projection of
         -- an explicit constructor too. The kernel rechecks the resulting term.
         let proof ← Elab.Command.liftTermElabM do
-          let body ← Meta.reduceAll (← Meta.zetaReduce thm.value)
+          let expanded ← expandLocalHelpers base env dep thm.value
+          let body ← Meta.reduceAll (← Meta.zetaReduce expanded)
           let body ← Core.transform body (post := fun e => do
             if e.isAppOfArity ``And.left 3 || e.isAppOfArity ``And.right 3 then
               let pair := e.appArg!.consumeMData

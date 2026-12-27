@@ -18,24 +18,26 @@ from .schema import require, strings
 
 FORBIDDEN = re.compile(
     r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))|open[\W_]*ai[\W_]*math"
-    r"|(?:family|家族)[\W_]*(?:(?:number|no|id|编号)[\W_]*)?3[\W_]*8[\W_]*[2-6](?!\d)"
     r"|f[\W_]*u[\W_]*z[\W_]*e[\W_]*y[\W_]*a[\W_]*m"
     r"|(?:blind[\W_]*)?(?:answer[\W_]*key|gold[\W_]*answer|standard[\W_]*answer)"
     r"|blind[\W_]*(?:test[\W_]*)?(?:answer|solution)|sealed[\W_]*bundle|标准答案|盲测答案"
     r'|["\'](?:answer|proof_body|order_seed)["\']\s*:'
 )
-COMPACT_FORBIDDEN = re.compile(r"openaimath|(?:family|家族)(?:number|no|id|编号)?38[2-6](?!\d)")
+FAMILY_ID = re.compile(r"(?:family|家族)[\W_]*(?:(?:number|no|id|编号)[\W_]*)?(\d+)")
+CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+ROLE = (r"(?:assistant|user|system|developer)\]?"
+        r"(?:[ \t]*(?:\([^()\r\n]*\)|\[[^\]\r\n]*\]|\d{1,2}:\d{2}(?::\d{2})?))*")
 CHAT = re.compile(
     r"""["']?role["']?\s*:\s*["'](?:assistant|user|system|developer)["']"""
     r"|(?:chat|conversation)[\W_]*(?:history|transcript)|<\|im_start\|>|<\|assistant\|>"
     r"|(?:^|/)(?:\.codex|\.claude|\.chatgpt|chats?|transcripts?)(?:[./]|$)"
-    r"""|(?:^|[\s"'\[:])(?:assistant|user|system|developer)\]?\s*:"""
+    rf"""|(?:^|[\s"'\[:]){ROLE}[ \t]*:"""
 )
 ESCAPE = re.compile(r'\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
                     r'|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|["\\/bfnrt])')
 SEPARATORS = re.compile(r"[\W_]+")
 MARKDOWN = str.maketrans("", "", "*_~\x60#>")
-ROLE_LINE = re.compile(r"(?m)^[ \t|+-]*(?:user|assistant|developer|system)[ \t]*(?:[:|]|$)")
+ROLE_LINE = re.compile(rf"(?m)^[ \t|+-]*{ROLE}[ \t]*(?:[:|]|\r?$)")
 
 
 def normalized(s: str) -> str:
@@ -78,12 +80,29 @@ def deny_terms(answers: list[str], bundle: dict | None, commitment: dict | None)
     return sorted({folded(t) for t in terms})
 
 
+def _excluded_family(text: str) -> bool:
+    for match in FAMILY_ID.finditer(text):
+        # Accumulate decimal digits so even long or Unicode zero padding works
+        # without converting an unbounded string to a Python integer.
+        number = 0
+        for digit in match[1]:
+            number = number * 10 + int(digit)
+            if number > 386:
+                break
+        if 382 <= number <= 386:
+            return True
+    return False
+
+
 def scan_text(s: str, terms: list[str], *, chat: bool = True) -> None:
     # Never echo a matched answer (even when the match is in a filename).
     for decoded in decoded_forms(s):
+        words = CAMEL_BOUNDARY.sub(" ", decoded).casefold()
         body = decoded.casefold()
         compact = SEPARATORS.sub("", body)
-        require("\x00" not in body and not FORBIDDEN.search(body) and not COMPACT_FORBIDDEN.search(compact),
+        require("\x00" not in body and not FORBIDDEN.search(body)
+                and (words == body or not FORBIDDEN.search(words)) and "openaimath" not in compact
+                and not _excluded_family(body) and not _excluded_family(compact),
                 "leakcheck: prohibited or binary material")
         if chat:
             plain = body.translate(MARKDOWN)
