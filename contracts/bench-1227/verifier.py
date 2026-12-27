@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import os
+import re
+import secrets
 import shlex
 import shutil
 import sys
@@ -22,20 +24,17 @@ if str(_PM_BRIDGE_DIR) not in sys.path:
 import local_contract  # noqa: E402
 
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
-_WINDOWS_DEFAULT_LEAN = Path(
-    r"D:\哥德巴赫\数学\哥德巴赫猜想\lean4-v4.36.0\lean-4.36.0-windows\bin\lean.exe"
-)
 
 
 def detect_lean_command(explicit_command: list[str] | None = None) -> list[str]:
-    """按优先级探测 Lean 命令：显式参数 > `LEAN_COMMAND` 环境变量 > 本机直装 Lean 4.36.0 > PATH。"""
+    """按优先级探测 Lean 命令：显式参数 > `LEAN_COMMAND` 环境变量 > `PM_LEAN_BIN` > PATH。"""
     if explicit_command:
         return list(explicit_command)
     env_cmd = os.environ.get("LEAN_COMMAND", "").strip()
     if env_cmd:
         return shlex.split(env_cmd, posix=(os.name != "nt"))
-    if _WINDOWS_DEFAULT_LEAN.is_file():
-        return [str(_WINDOWS_DEFAULT_LEAN), "--stdin"]
+    if binary := os.environ.get("PM_LEAN_BIN", "").strip():
+        return [binary, "--stdin"]
     which_lean = shutil.which("lean")
     if which_lean:
         return [which_lean, "--stdin"]
@@ -62,6 +61,38 @@ def verify_lean_source(
     return res
 
 
+_DECL = re.compile(r"\s*(?:theorem|lemma|def)\s+([\w.']+)")
+
+
+def _deleted_dependency(original: str, removed: str, target: str, result: dict) -> str | None:
+    """只接受单一声明删除和消费者位置的 Lean 缺名诊断，证据不足则保持未核验。"""
+    if result.get("exit_code") != 1 or result.get("stdout_truncated") or result.get("stderr"):
+        return None
+    before, after = original.splitlines(), removed.splitlines()
+    count = len(before) - len(after)
+    start = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), len(after))
+    if count <= 0 or before[start + count:] != after[start:]:
+        return None
+    deleted = [m[1] for line in before[start:start + count] if (m := _DECL.match(line))]
+    if len(deleted) != 1 or not re.fullmatch(r"[\w.']+", target):
+        return None
+    consumers = [i for i, line in enumerate(after) if (m := _DECL.match(line)) and m[1] == target]
+    if len(consumers) != 1 or consumers[0] < start:
+        return None
+    first = consumers[0]
+    end = next((i for i in range(first + 1, len(after))
+                if after[i].strip() and not after[i][0].isspace()), len(after))
+    stdout = result.get("stdout", "")
+    errors = re.findall(r"^<stdin>:(\d+):\d+: error(?:\([^)]*\))?:", stdout, re.M)
+    if not errors or any(not first < int(line) <= end for line in errors):
+        return None
+    name = re.escape(deleted[0])
+    if re.search(rf"(?:Unknown (?:identifier|constant) [`']{name}[`']|"
+                 rf"Hint: The identifier `{name}` is unknown)", stdout):
+        return deleted[0]
+    return None
+
+
 def three_way_replay(
     original_src: str,
     removed_src: str,
@@ -78,7 +109,7 @@ def three_way_replay(
     - `compile_failed`：原始源码未能通过内核校验或公理检查；
     - `no_downstream_dep`：删除目标引理后仍可通过编译（无真实下游依赖）；
     - `replaceable_wrapper`：删除后报错，但常规替代源码可通过编译且未引入非标准公理；
-    - `verified_irreplaceable`：删除后报错，且未提供可编译的常规替代（或替代编译失败）。
+    - `verified_irreplaceable`：删除后目标缺名且 Lean 确认直接引用，未提供替代。
     """
     cmd = detect_lean_command(command)
     orig = verify_lean_source(original_src, declaration=declaration, command=cmd, timeout=timeout)
@@ -100,47 +131,35 @@ def three_way_replay(
         }
 
     rem = verify_lean_source(removed_src, declaration=declaration, command=cmd, timeout=timeout)
-    if rem["status"] == "unverified":
-        return {
-            "verdict": "unverified",
-            "declaration": declaration,
-            "original": orig,
-            "removed": rem,
-            "replacement": None,
-        }
+    result = {"verdict": "unverified", "declaration": declaration,
+              "original": orig, "removed": rem, "replacement": None}
     if rem["status"] == "kernel_checked":
-        return {
-            "verdict": "no_downstream_dep",
-            "declaration": declaration,
-            "original": orig,
-            "removed": rem,
-            "replacement": None,
-        }
+        result["verdict"] = "no_downstream_dep"
+        return result
 
-    rep: dict[str, Any] | None = None
-    if replacement_src is not None:
+    helper = _deleted_dependency(original_src, removed_src, declaration, rem)
+    if not helper:
+        return result
+
+    # 独立读取消费者的类型和证明项，排除仅供 #check、attribute 或未使用的 tactic 引用。
+    marker = secrets.token_hex(16)
+    probe = f"""import Lean.Elab.Command
+{original_src}
+run_cmd do
+  let some ci := (← Lean.getEnv).find? `{declaration} | throwError "missing declaration"
+  let uses := fun (e : Lean.Expr) => e.getUsedConstants.contains `{helper}
+  if uses ci.type || (ci.value? (allowOpaque := true)).any uses then
+    Lean.logInfo "{marker}"
+"""
+    check = verify_lean_source(probe, declaration=declaration, command=cmd, timeout=timeout)
+    if check["status"] != "kernel_checked" or marker not in check["stdout"].splitlines():
+        return result
+    result["dependency"] = helper
+    if replacement_src is None:
+        result["verdict"] = "verified_irreplaceable"
+    else:
         rep = verify_lean_source(replacement_src, declaration=declaration, command=cmd, timeout=timeout)
-        if rep["status"] == "unverified":
-            return {
-                "verdict": "unverified",
-                "declaration": declaration,
-                "original": orig,
-                "removed": rem,
-                "replacement": rep,
-            }
+        result["replacement"] = rep
         if rep["status"] == "kernel_checked":
-            return {
-                "verdict": "replaceable_wrapper",
-                "declaration": declaration,
-                "original": orig,
-                "removed": rem,
-                "replacement": rep,
-            }
-
-    return {
-        "verdict": "verified_irreplaceable",
-        "declaration": declaration,
-        "original": orig,
-        "removed": rem,
-        "replacement": rep,
-    }
+            result["verdict"] = "replaceable_wrapper"
+    return result

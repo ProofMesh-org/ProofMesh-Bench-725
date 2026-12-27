@@ -140,14 +140,15 @@ def validate_receipt(bound: dict[str, str], receipt: dict[str, str], *, now: int
 
 def lean_check(source: str, *, declaration: str = "smoke_true", command: list[str] | None = None, timeout: float = 20.0) -> dict[str, Any]:
     """Run fixed supplied Lean text in a fresh Lean process; timeout is unverified."""
-    if re.search(r"\b(sorry|admit)\b", source): return {"status": "rejected", "reason": "placeholder_proof_forbidden", "duration_ms": 0}
+    if re.search(r"\b(sorry|sorryAx|admit)\b", source): return {"status": "rejected", "reason": "placeholder_proof_forbidden", "duration_ms": 0}
     start = time.monotonic()
     try:
         proc = subprocess.run(command or ["lean", "--stdin"], input=source + f"\n#print axioms {declaration}\n", text=True, capture_output=True, timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        return {"status": "unverified", "reason": "lean_missing" if isinstance(exc, FileNotFoundError) else "timeout", "duration_ms": int((time.monotonic()-start)*1000)}
-    declaration_line = next((line.strip() for line in proc.stdout.splitlines()
-                             if line.strip().startswith(f"'{declaration}' ")), None)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"status": "unverified", "reason": "lean_missing" if isinstance(exc, OSError) else "timeout", "duration_ms": int((time.monotonic()-start)*1000)}
+    lines = [line.strip() for line in proc.stdout.splitlines()
+             if line.strip().startswith(f"'{declaration}' ")]
+    declaration_line = lines[0] if len(lines) == 1 else None
     axioms = None
     if declaration_line:
         no_axioms = re.fullmatch(
@@ -166,7 +167,7 @@ def lean_check(source: str, *, declaration: str = "smoke_true", command: list[st
     status = "rejected" if proc.returncode else ("kernel_checked" if axioms is not None else "unverified")
     if axioms is not None and any(a not in AXIOMS for a in axioms): status = "rejected"
     return {"status": status, "exit_code": proc.returncode, "axioms": axioms,
-            "stdout": proc.stdout[-2000:], "stderr": proc.stderr[-4000:], "duration_ms": int((time.monotonic()-start)*1000)}
+            "stdout_truncated": len(proc.stdout) > 2000, "stdout": proc.stdout[-2000:], "stderr": proc.stderr[-4000:], "duration_ms": int((time.monotonic()-start)*1000)}
 
 def stages(*, exploration: str, accepted: bool | None, kernel: dict[str, Any], axioms: list[str] | None) -> dict[str, Any]:
     if accepted is not None and type(accepted) is not bool: raise ContractError("accepted must be boolean or null")

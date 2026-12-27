@@ -1,6 +1,6 @@
 # 1227 数学研究台（V3.0）轻量化接入指南
 
-> 适用分支：`bench/1227-research-v3`（与旧版 `parity-725` 根 `bench.json` 及证明台 `lean4-proof` 完全隔离，可挂载在同一个 ProofMesh v4 项目下并行协同）。
+> 适用分支：`dev`（与旧版 `parity-725` 根 `bench.json` 及证明台 `lean4-proof` 完全隔离，可挂载在同一个 ProofMesh v4 项目下并行协同）。
 
 ---
 
@@ -32,11 +32,13 @@ python contracts/bench-1227/workbench_cli.py bind --project alpha --dry-run
 确认输出无误后去掉 `--dry-run` 正式绑定。
 
 ### 3. 编译并启动 Rust 常驻检索引擎 `pm-atlas`
-Windows 本机需使用 `gnu` 工具链 + ASCII `CARGO_TARGET_DIR`（避免 `hermes/git/usr/bin/link.exe` 冲突与非 ASCII 路径报错）：
+从仓库根目录运行 `cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-atlas`。将产物路径写入 `PM_ATLAS_BIN`，或把产物所在目录加入 `PATH`。以下示例中的 `<repo-root>` 和 `<toolchain-bin>` 分别替换为本机仓库根目录和工具链可执行文件目录。
+
+若 Windows 上存在链接器冲突，可使用 GNU 工具链和 ASCII 构建路径。
 ```powershell
-$env:PATH = "d:\哥德巴赫\scratch\w64devkit\bin;" + $env:PATH
+$env:PATH = "<toolchain-bin>;" + $env:PATH
 $env:CARGO_TARGET_DIR = "$env:TEMP\pm725_v3_target"
-cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.toml -p pm-atlas
+cargo +stable-x86_64-pc-windows-gnu build --release --locked --manifest-path rust/Cargo.toml -p pm-atlas
 ```
 常驻模式（二选一）：
 - **长连接 stdio（推荐用于 MCP / 本地嵌入）**：
@@ -50,12 +52,13 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
   "mcpServers": {
     "proofmesh-research-1227": {
       "command": "python",
-      "args": ["d:/哥德巴赫/scratch/pm725_work_fixes/contracts/bench-1227/mcp_server.py"],
+      "args": ["<repo-root>/contracts/bench-1227/mcp_server.py"],
       "env": {
         "PM_BASE_URL": "https://<proofmesh-host>",
         "PM_TOKEN": "<member-bearer-token>",
-        "PM1227_KB_V3_ROOT": "d:/哥德巴赫/scratch/pm725_work_fixes/kb/v3",
-        "PM1227_TELEMETRY_PATH": "d:/哥德巴赫/scratch/pm725_work_fixes/.pm1227_telemetry_calls.jsonl"
+        "PM1227_ARTIFACT_ROOT": "<repo-root>/artifacts",
+        "PM1227_KB_V3_ROOT": "<repo-root>/kb/v3",
+        "PM1227_TELEMETRY_PATH": "<repo-root>/.pm1227_telemetry_calls.jsonl"
       }
     }
   }
@@ -84,4 +87,18 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 | `barriers` | 当前卡死原因与失败边界 | 非空 |
 | `next_steps` | 给下一棒的可执行切入点 | 非空列表 |
 
-其余元数据（`artifact_hashes`、`author_id`、`model_id`、`wall_clock_ms`、`tokens_used_by_task` 等）自动记录；未知 Token 严格保持 `null`。
+未知的 `tokens_used_by_task` 保持 `null`。有实测值时填写正整数。提交时请按以下规则准备工件和父项。
+
+- CLI 以交接单 JSON 所在目录为工件根目录。MCP 使用服务端的 `PM1227_ARTIFACT_ROOT`，缺省使用 KB 根目录。路径用 `/` 分隔，禁止绝对路径、点段和链接。提交前按原始字节复算 SHA-256，已有摘要必须一致。
+- 交接单及工件不得引用 ATG 或 `openai/math` Family 382–386，包括快照中 ABC 和 ExtendedRiemannHypothesis 的路径和 Lean 模块。
+- `parent_ids` 必须指向本地 KB 中唯一的父项，不能成环。无条件交接单的所有祖先都必须已核验且无条件。
+
+## 四、核验与检索结果
+
+Lean 命令按显式参数、`LEAN_COMMAND`、`PM_LEAN_BIN`、`PATH` 的顺序选择。三路重放要求只删除一个声明，缺名诊断必须落在目标声明中，且 Lean 必须能在原声明的类型或证明项中找到直接引用。命令报错、超时或无法确认的替代均保留为 `unverified`。未提供替代时，`verified_irreplaceable` 仅表示本次删除验证了直接依赖，不能据此排除所有其他证明。
+
+`unconditional_only=true` 要求命中项及其 `depends_on`、`parent_ids`、`referenced_decls` 和 `derived_from` 祖先均为 `verified` 且无条件。缺失父项、循环依赖和仅经静态解析的声明均不入选。坏 JSON 会使刷新失败，旧快照继续服务。
+
+查询返回 `direct_hit`、`zero_direct_hits`、`kb_empty` 或 `query_failed`。客户端默认 RPC 超时 30 秒。服务不可达、超时或响应矛盾时返回 `query_failed`。七个工具均可传入 `challenge_id` 和 `artifact_path` 供 JSONL 遥测关联。非检索调用的 `retrieval_status` 为 `null`。
+
+常驻进程将 stdio 单帧（含换行）和 HTTP 请求体限制为 8 MiB。回环 HTTP 最多同时处理 32 个连接，请求头上限 16 KiB，读写超时 10 秒。

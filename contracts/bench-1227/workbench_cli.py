@@ -31,7 +31,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
-from handoff import handoff_from_dict  # noqa: E402
+from handoff import _open_regular, handoff_from_dict  # noqa: E402
 from mcp_server import build_app_from_env, serve_stdio  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
@@ -171,9 +171,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "submit-handoff":
         pm = _make_pm_client(args)
-        handoff = handoff_from_dict(json.loads(Path(args.handoff_json).read_text(encoding="utf-8")))
+        path = Path(args.handoff_json)
+        with _open_regular(path.parent, path.name) as stream:
+            handoff = handoff_from_dict(json.load(stream))
+        handoff.compute_artifact_hashes(path.parent)
         content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=args.entry_id)
-        saved_path = handoff.save_to_kb_v3(args.kb_v3_root, args.entry_id)
+        saved_path = handoff.save_to_kb_v3(args.kb_v3_root, args.entry_id, artifact_root=path.parent)
         rec = pm.prepare_delivery(
             project_id=args.project,
             work_id=args.work,

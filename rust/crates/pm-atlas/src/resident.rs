@@ -18,11 +18,14 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HEADER_BYTES: u64 = 16 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_KB_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SKIP_DIRS: [&str; 4] = [".git", ".lake", "target", "node_modules"];
 
@@ -69,6 +72,7 @@ impl SearchDocument {
     /// 严格无条件判定：任何带有前提、`sorry` 或猜想/障碍/反例标签的条目一律返回 `false`。
     pub fn is_strict_unconditional(&self) -> bool {
         self.conditionality == "unconditional"
+            && self.verification_status == "verified"
             && !self.has_sorry
             && self.assumptions.is_empty()
             && !matches!(
@@ -200,7 +204,8 @@ pub struct ResidentStats {
 struct ResidentSnapshot {
     docs: Vec<SearchDocument>,
     id_to_idx: HashMap<String, usize>,
-    /// 词元 -> `(doc_idx, weight)` 倒排表，按 `doc_idx` 升序排列。
+    eligible: OnceLock<Vec<bool>>,
+    /// 词元 -> `(doc_idx, weight)` 倒排表，按权重降序排列。
     inverted: HashMap<String, Vec<(u32, f32)>>,
     /// 邻接表：出边（当前文档引用/反驳/取代的目标）。
     graph_out: HashMap<String, Vec<(String, String)>>,
@@ -262,6 +267,7 @@ impl ResidentSnapshot {
         Self {
             docs,
             id_to_idx,
+            eligible: OnceLock::new(),
             inverted,
             graph_out,
             graph_in,
@@ -277,7 +283,7 @@ impl ResidentSnapshot {
     /// 增量插入或覆盖单条文档（实时生效，无需全库重建）。
     fn upsert_in_place(&mut self, doc: SearchDocument) {
         let key = doc.doc_id.to_lowercase();
-        let is_new = !self.id_to_idx.contains_key(&key);
+        self.eligible.take();
         let idx = if let Some(&old_idx) = self.id_to_idx.get(&key) {
             // 更新统计计数：先减旧后加新。
             let old = &self.docs[old_idx];
@@ -286,12 +292,25 @@ impl ResidentSnapshot {
                 "ledger_failure" => self.ledger_doc_count = self.ledger_doc_count.saturating_sub(1),
                 _ => self.kb_doc_count = self.kb_doc_count.saturating_sub(1),
             }
+            let mut previous = HashMap::new();
+            collect_doc_token_weights(old, &mut previous);
+            for token in previous.keys() {
+                if let Some(list) = self.inverted.get_mut(token) {
+                    list.retain(|(id, _)| *id != old_idx as u32);
+                    if list.is_empty() {
+                        self.inverted.remove(token);
+                    }
+                }
+            }
             // 移除旧图边（防止邻居脏数据）。
             if let Some(old_edges) = self.graph_out.remove(&key) {
                 self.edge_count = self.edge_count.saturating_sub(old_edges.len());
                 for (rel, target) in old_edges {
                     if let Some(in_list) = self.graph_in.get_mut(&target) {
                         in_list.retain(|(r, src)| !(r == &rel && src == &key));
+                        if in_list.is_empty() {
+                            self.graph_in.remove(&target);
+                        }
                     }
                 }
             }
@@ -310,21 +329,12 @@ impl ResidentSnapshot {
             "ledger_failure" => self.ledger_doc_count += 1,
             _ => self.kb_doc_count += 1,
         }
-        if is_new {
-            index_doc_tokens(idx as u32, doc_ref, &mut self.inverted);
-        } else {
-            // 覆盖旧 doc_id 时重建该文档相关的倒排权重：先追加新词元权重，再去重旧项。
-            let mut weights: HashMap<String, f32> = HashMap::new();
-            collect_doc_token_weights(doc_ref, &mut weights);
-            let idx_u32 = idx as u32;
-            for (tok, w) in weights {
-                let list = self.inverted.entry(tok).or_default();
-                if let Some(slot) = list.iter_mut().find(|(d, _)| *d == idx_u32) {
-                    slot.1 = w;
-                } else {
-                    list.push((idx_u32, w));
-                }
-            }
+        let mut weights = HashMap::new();
+        collect_doc_token_weights(doc_ref, &mut weights);
+        for (token, weight) in weights {
+            let list = self.inverted.entry(token).or_default();
+            let pos = list.partition_point(|&(_, w)| w >= weight);
+            list.insert(pos, (idx as u32, weight));
         }
         for (rel, target) in doc_ref.all_edges() {
             if target.trim().is_empty() {
@@ -357,11 +367,53 @@ impl ResidentSnapshot {
         }
     }
 
-    fn matches_filters(&self, doc: &SearchDocument, q: &ResidentQuery) -> bool {
+    // 仅从已核验且没有前提的根开始放行。缺失、歧义、环及其后代不会入队。
+    // 声明名区分大小写，不能使用全文检索的折叠键解析依赖。
+    fn eligible(&self) -> &[bool] {
+        self.eligible.get_or_init(|| {
+            let mut ids = HashMap::new();
+            for (idx, doc) in self.docs.iter().enumerate() {
+                ids.entry(doc.doc_id.as_str())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(idx));
+            }
+            let mut allowed = vec![false; self.docs.len()];
+            let mut pending = vec![0usize; self.docs.len()];
+            let mut children = vec![Vec::new(); self.docs.len()];
+            let mut ready = Vec::new();
+            for (idx, doc) in self.docs.iter().enumerate() {
+                if !doc.is_strict_unconditional() || ids[doc.doc_id.as_str()].is_none() {
+                    continue;
+                }
+                for parent in doc.depends_on.iter().chain(&doc.derived_from) {
+                    pending[idx] += 1;
+                    if let Some(Some(p)) = ids.get(parent.as_str()) {
+                        children[*p].push(idx);
+                    }
+                }
+                if pending[idx] == 0 {
+                    ready.push(idx);
+                }
+            }
+            while let Some(idx) = ready.pop() {
+                allowed[idx] = true;
+                for &child in &children[idx] {
+                    pending[child] -= 1;
+                    if pending[child] == 0 {
+                        ready.push(child);
+                    }
+                }
+            }
+            allowed
+        })
+    }
+
+    fn matches_filters(&self, idx: usize, q: &ResidentQuery) -> bool {
+        let doc = &self.docs[idx];
         if !q.include_barriers && doc.is_barrier_like() {
             return false;
         }
-        if q.unconditional_only && !doc.is_strict_unconditional() {
+        if q.unconditional_only && !self.eligible()[idx] {
             return false;
         }
         if q.primitive_only && !doc.primitive_only {
@@ -400,7 +452,7 @@ impl ResidentSnapshot {
         true
     }
 
-    fn gather_neighbors(&self, doc_id: &str) -> Vec<NeighborSummary> {
+    fn gather_neighbors(&self, doc_id: &str, q: &ResidentQuery) -> Vec<NeighborSummary> {
         let key = doc_id.to_lowercase();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut out: Vec<NeighborSummary> = Vec::new();
@@ -413,6 +465,14 @@ impl ResidentSnapshot {
             }
             if let Some(&idx) = self.id_to_idx.get(other_key) {
                 let d = &self.docs[idx];
+                // 仍可提示明确标注的条件邻居，不能借邻居泄漏伪无条件标签。
+                if (q.unconditional_only
+                    && d.conditionality == "unconditional"
+                    && !self.eligible()[idx])
+                    || (!q.include_barriers && d.is_barrier_like())
+                {
+                    return;
+                }
                 out.push(NeighborSummary {
                     doc_id: d.doc_id.clone(),
                     relation: rel.to_string(),
@@ -467,7 +527,7 @@ impl ResidentSnapshot {
         let mut scored: Vec<(f32, usize)> = Vec::new();
         if tokens.is_empty() {
             for (idx, doc) in self.docs.iter().enumerate() {
-                if self.matches_filters(doc, q) {
+                if self.matches_filters(idx, q) {
                     let boost = if doc.is_strict_unconditional() {
                         1.1
                     } else {
@@ -538,7 +598,7 @@ impl ResidentSnapshot {
                     for &(doc_idx, w) in postings {
                         let idx = doc_idx as usize;
                         let doc = &self.docs[idx];
-                        if !self.matches_filters(doc, q) {
+                        if !self.matches_filters(idx, q) {
                             continue;
                         }
                         let mut score = w * idf;
@@ -557,11 +617,10 @@ impl ResidentSnapshot {
                         }
                     }
                     if let Some(exact_idx) = exact_idx_opt {
-                        if !touched_results.iter().any(|(_, i)| *i == exact_idx) {
-                            let doc = &self.docs[exact_idx];
-                            if self.matches_filters(doc, q) {
-                                touched_results.push((20.0, exact_idx));
-                            }
+                        if !touched_results.iter().any(|(_, i)| *i == exact_idx)
+                            && self.matches_filters(exact_idx, q)
+                        {
+                            touched_results.push((20.0, exact_idx));
                         }
                     }
                     return;
@@ -603,7 +662,7 @@ impl ResidentSnapshot {
                     sc.hits[idx] = 0;
 
                     let doc = &self.docs[idx];
-                    if !self.matches_filters(doc, q) {
+                    if !self.matches_filters(idx, q) {
                         continue;
                     }
                     if hit_terms < min_terms && base_score < 15.0 {
@@ -651,7 +710,7 @@ impl ResidentSnapshot {
                     primitive_only: d.primitive_only,
                     assumptions: d.assumptions.clone(),
                     tags: d.tags.clone(),
-                    neighbors: self.gather_neighbors(&d.doc_id),
+                    neighbors: self.gather_neighbors(&d.doc_id, q),
                 }
             })
             .collect();
@@ -687,8 +746,6 @@ impl ResidentSnapshot {
 
 /// 按文件指纹缓存解析结果，支持秒级增量刷新。
 struct FileCacheRecord {
-    mtime_secs: u64,
-    len: u64,
     sha256: String,
     docs: Vec<SearchDocument>,
 }
@@ -716,7 +773,7 @@ impl Default for ResidentConfig {
 /// 线程安全常驻检索服务核心。
 pub struct ResidentEngine {
     cfg: ResidentConfig,
-    file_cache: RwLock<HashMap<PathBuf, FileCacheRecord>>,
+    file_cache: Mutex<HashMap<PathBuf, Arc<FileCacheRecord>>>,
     ledger_docs: Vec<SearchDocument>,
     snapshot: Arc<RwLock<ResidentSnapshot>>,
 }
@@ -730,7 +787,7 @@ impl ResidentEngine {
         };
         let engine = Self {
             cfg,
-            file_cache: RwLock::new(HashMap::new()),
+            file_cache: Mutex::new(HashMap::new()),
             ledger_docs,
             snapshot: Arc::new(RwLock::new(ResidentSnapshot::from_docs(Vec::new(), 0, 0))),
         };
@@ -747,7 +804,7 @@ impl ResidentEngine {
                 include_ledger: false,
                 ..ResidentConfig::default()
             },
-            file_cache: RwLock::new(HashMap::new()),
+            file_cache: Mutex::new(HashMap::new()),
             ledger_docs: Vec::new(),
             snapshot: Arc::new(RwLock::new(snap)),
         }
@@ -775,6 +832,10 @@ impl ResidentEngine {
     }
 
     pub fn upsert(&self, doc: SearchDocument) -> Result<ResidentStats, String> {
+        let _writer = self
+            .file_cache
+            .lock()
+            .map_err(|_| "file cache lock poisoned")?;
         let mut snap = self
             .snapshot
             .write()
@@ -783,9 +844,15 @@ impl ResidentEngine {
         Ok(snap.stats())
     }
 
-    /// 执行增量刷新：按 `(mtime, len, sha256)` 仅重解析变更文件，随后原子切换读视图。
+    /// 执行增量刷新：按 SHA-256 仅重解析变更文件，随后原子切换读视图。
     pub fn refresh(&self) -> Result<ResidentStats, String> {
         let t0 = Instant::now();
+        // 与 upsert 串行发布，整个构建期间旧快照仍可读。
+        let mut cache = self
+            .file_cache
+            .lock()
+            .map_err(|_| "file cache lock poisoned")?;
+        let mut next_cache = HashMap::new();
         let mut all_docs: Vec<SearchDocument> = Vec::with_capacity(self.ledger_docs.len());
         all_docs.extend(self.ledger_docs.iter().cloned());
 
@@ -850,74 +917,41 @@ impl ResidentEngine {
             }
         }
 
-        // 2. `kb/v3/` 目录增量扫描（按 mtime/len/sha256 命中缓存）。
-        let mut live_files: HashSet<PathBuf> = HashSet::new();
-        let mut parsed_kb_docs: Vec<SearchDocument> = Vec::new();
-        let mut cache_guard = self
-            .file_cache
-            .write()
-            .map_err(|_| "file cache lock poisoned".to_string())?;
-
+        // 2. 即使时间戳与长度均相同也要核对内容。失败时丢弃暂存缓存。
+        let mut kb_ids = HashSet::new();
         for root in &self.cfg.kb_v3_roots {
-            if !root.is_dir() {
+            if !root.try_exists().map_err(|e| e.to_string())? {
                 continue;
             }
             let mut files = Vec::new();
-            collect_kb_files(root, &mut files);
+            collect_kb_files(root, &mut files).map_err(|e| e.to_string())?;
             files.sort();
             for path in files {
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() || meta.len() > MAX_KB_FILE_BYTES {
-                    continue;
+                let mut raw = Vec::new();
+                fs::File::open(&path)
+                    .and_then(|file| file.take(MAX_KB_FILE_BYTES + 1).read_to_end(&mut raw))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if raw.len() as u64 > MAX_KB_FILE_BYTES {
+                    return Err(format!("oversized KB file: {}", path.display()));
                 }
-                let mtime_secs = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let len = meta.len();
-                live_files.insert(path.clone());
-
-                if let Some(rec) = cache_guard.get(&path) {
-                    if rec.mtime_secs == mtime_secs && rec.len == len {
-                        parsed_kb_docs.extend(rec.docs.iter().cloned());
-                        continue;
+                let sha256 = sha256_hex(&raw);
+                let rec = match cache.get(&path) {
+                    Some(rec) if rec.sha256 == sha256 => Arc::clone(rec),
+                    _ => {
+                        let docs = parse_kb_file(root, &path, &raw, &sha256)
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                        Arc::new(FileCacheRecord { sha256, docs })
                     }
-                }
-
-                let Ok(raw_bytes) = fs::read(&path) else {
-                    continue;
                 };
-                let sha256 = sha256_hex(&raw_bytes);
-                if let Some(rec) = cache_guard.get_mut(&path) {
-                    if rec.sha256 == sha256 {
-                        rec.mtime_secs = mtime_secs;
-                        rec.len = len;
-                        parsed_kb_docs.extend(rec.docs.iter().cloned());
-                        continue;
+                for doc in &rec.docs {
+                    if !kb_ids.insert(doc.doc_id.to_lowercase()) {
+                        return Err(format!("duplicate KB id: {}", doc.doc_id));
                     }
+                    all_docs.push(doc.clone());
                 }
-
-                let docs = parse_kb_file(root, &path, &raw_bytes, &sha256);
-                parsed_kb_docs.extend(docs.iter().cloned());
-                cache_guard.insert(
-                    path,
-                    FileCacheRecord {
-                        mtime_secs,
-                        len,
-                        sha256,
-                        docs,
-                    },
-                );
+                next_cache.insert(path, rec);
             }
         }
-        cache_guard.retain(|p, _| live_files.contains(p));
-        drop(cache_guard);
-
-        all_docs.extend(parsed_kb_docs);
 
         let next_gen = self
             .snapshot
@@ -933,6 +967,7 @@ impl ResidentEngine {
             .write()
             .map_err(|_| "snapshot lock poisoned".to_string())?;
         *guard = new_snap;
+        *cache = next_cache;
         Ok(stats)
     }
 }
@@ -990,25 +1025,21 @@ fn load_barrier_ledger_docs() -> Result<Vec<SearchDocument>, String> {
     Ok(docs)
 }
 
-fn collect_kb_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for ent in rd.flatten() {
+fn collect_kb_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
         let p = ent.path();
         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
             if name.starts_with('.') || SKIP_DIRS.contains(&name) {
                 continue;
             }
         }
-        let Ok(ft) = ent.file_type() else {
-            continue;
-        };
+        let ft = ent.file_type()?;
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            collect_kb_files(&p, out);
+            collect_kb_files(&p, out)?;
         } else if ft.is_file() {
             if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                 if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("md") {
@@ -1017,6 +1048,7 @@ fn collect_kb_files(dir: &Path, out: &mut Vec<PathBuf>) {
             }
         }
     }
+    Ok(())
 }
 
 fn infer_kind_from_rel_path(rel_path: &str) -> &'static str {
@@ -1046,7 +1078,38 @@ fn parse_string_vec(val: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<SearchDocument> {
+// 文件和 RPC 共用边解析规则，不允许畸形字段被静默解释为空依赖。
+fn dependency_fields(obj: &serde_json::Value) -> Result<Vec<String>, String> {
+    let mut deps = Vec::new();
+    for key in [
+        "depends_on",
+        "parent_ids",
+        "referenced_decls",
+        "derived_from",
+        "assumptions",
+    ] {
+        if let Some(value) = obj.get(key) {
+            let items = value.as_array().ok_or_else(|| format!("invalid {key}"))?;
+            for item in items {
+                let name = item
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("invalid {key}"))?;
+                if !matches!(key, "derived_from" | "assumptions") {
+                    deps.push(name.to_owned());
+                }
+            }
+        }
+    }
+    Ok(deps)
+}
+
+fn parse_kb_file(
+    root: &Path,
+    path: &Path,
+    raw: &[u8],
+    sha256: &str,
+) -> Result<Vec<SearchDocument>, String> {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -1060,12 +1123,9 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
         .to_ascii_lowercase();
 
     if ext == "json" {
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else {
-            return Vec::new();
-        };
-        let Some(obj) = v.as_object() else {
-            return Vec::new();
-        };
+        let v: serde_json::Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        let obj = v.as_object().ok_or("expected KB object")?;
+        let depends_on = dependency_fields(&v)?;
         let doc_id = obj
             .get("id")
             .or_else(|| obj.get("canonical_id"))
@@ -1095,7 +1155,6 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
         let assumptions = parse_string_vec(obj.get("assumptions"));
         let next_steps = parse_string_vec(obj.get("next_steps"));
         let tags = parse_string_vec(obj.get("tags"));
-        let depends_on = parse_string_vec(obj.get("depends_on"));
         let refutes = parse_string_vec(obj.get("refutes"));
         let supersedes = parse_string_vec(obj.get("supersedes"));
         let derived_from = parse_string_vec(obj.get("derived_from"));
@@ -1113,6 +1172,13 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
         // 防混标：只要含实质前提或属于猜想/障碍，绝不允许保持 unconditional。
         if conditionality == "unconditional"
             && (!assumptions.is_empty()
+                || obj
+                    .get("dependency_tier")
+                    .is_some_and(|v| v != "unconditional")
+                || matches!(
+                    obj.get("status").and_then(|s| s.as_str()),
+                    Some("refuted" | "counterexample" | "conditional" | "unverified" | "retracted")
+                )
                 || matches!(kind.as_str(), "conjecture" | "barrier" | "counterexample"))
         {
             conditionality = "conditional".to_string();
@@ -1141,7 +1207,7 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
             next_steps.join(" "),
             tags.join(" ")
         );
-        return vec![SearchDocument {
+        return Ok(vec![SearchDocument {
             doc_id,
             kind,
             title: truncate_chars(&title, 180),
@@ -1152,7 +1218,7 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
             sha256: sha256.to_string(),
             conditionality,
             verification_status,
-            has_sorry: false,
+            has_sorry: obj.get("has_sorry").is_some_and(|v| v != false),
             primitive_only: false,
             assumptions,
             tags,
@@ -1161,7 +1227,7 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
             supersedes,
             derived_from,
             search_text,
-        }];
+        }]);
     }
 
     // Markdown 文件按摘要文档收录。
@@ -1172,7 +1238,7 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
         .map(|l| l.trim().trim_start_matches('#').trim())
         .unwrap_or(&rel)
         .to_string();
-    vec![SearchDocument {
+    Ok(vec![SearchDocument {
         doc_id: format!("md:{rel}"),
         kind: inferred_kind.to_string(),
         title: truncate_chars(&title, 180),
@@ -1192,7 +1258,7 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
         supersedes: Vec::new(),
         derived_from: Vec::new(),
         search_text: format!("{rel} {text}"),
-    }]
+    }])
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1382,7 +1448,13 @@ pub fn handle_rpc_request(
             let Some(doc_val) = req.get("doc") else {
                 return serde_json::json!({"ok": false, "error": "missing doc"});
             };
-            match serde_json::from_value::<SearchDocument>(doc_val.clone()) {
+            let parsed = dependency_fields(doc_val).and_then(|deps| {
+                let mut doc: SearchDocument =
+                    serde_json::from_value(doc_val.clone()).map_err(|e| e.to_string())?;
+                doc.depends_on = deps;
+                Ok(doc)
+            });
+            match parsed {
                 Ok(doc) => match engine.upsert(doc) {
                     Ok(stats) => serde_json::json!({"ok": true, "stats": stats}),
                     Err(e) => serde_json::json!({"ok": false, "error": e}),
@@ -1408,8 +1480,26 @@ pub fn serve_stdio(engine: Arc<ResidentEngine>) -> Result<(), String> {
     let mut out = io::BufWriter::new(stdout.lock());
     let shutdown = AtomicBool::new(false);
 
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
+    let mut input = stdin.lock();
+    loop {
+        let mut raw = Vec::new();
+        let size = input
+            .by_ref()
+            .take(MAX_REQUEST_BYTES as u64 + 1)
+            .read_until(b'\n', &mut raw)
+            .map_err(|e| format!("stdin read failed: {e}"))?;
+        if size == 0 {
+            break;
+        }
+        if size > MAX_REQUEST_BYTES {
+            // 关闭当前会话，绝不将超限帧的后缀当作另一条指令。
+            let error = serde_json::json!({"ok":false, "retrieval_status":STATUS_QUERY_FAILED, "error":"body_too_large"});
+            writeln!(out, "{error}")
+                .and_then(|_| out.flush())
+                .map_err(|e| e.to_string())?;
+            break;
+        }
+        let line = std::str::from_utf8(&raw).map_err(|e| e.to_string())?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1459,11 +1549,26 @@ pub fn serve_http(engine: Arc<ResidentEngine>, addr_str: &str) -> Result<(), Str
         let Ok(stream) = stream else {
             continue;
         };
+        // 单一 accept 循环，每个工作线程恰好持有一份 shutdown 引用。
+        if Arc::strong_count(&shutdown) > MAX_CONNECTIONS {
+            let mut stream = stream;
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            let _ = write_http_json(
+                &mut stream,
+                503,
+                &serde_json::json!({
+                    "ok": false, "retrieval_status": STATUS_QUERY_FAILED, "error": "busy"
+                }),
+            );
+            continue;
+        }
         let eng = Arc::clone(&engine);
         let sd = Arc::clone(&shutdown);
-        thread::spawn(move || {
-            let _ = handle_http_connection(stream, &eng, &sd);
-        });
+        thread::Builder::new()
+            .spawn(move || {
+                let _ = handle_http_connection(stream, &eng, &sd);
+            })
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -1473,7 +1578,9 @@ fn handle_http_connection(
     engine: &ResidentEngine,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let mut reader = BufReader::new(stream.try_clone()?).take(MAX_HEADER_BYTES);
     let mut req_line = String::new();
     if reader.read_line(&mut req_line)? == 0 {
         return Ok(());
@@ -1482,34 +1589,45 @@ fn handle_http_connection(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
 
-    let mut content_length = 0usize;
+    let bad_header = serde_json::json!({"ok":false,"retrieval_status":STATUS_QUERY_FAILED,"error":"invalid_headers"});
+    let mut length = None;
     loop {
         let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
+        reader.read_line(&mut header)?;
+        if !header.ends_with('\n') {
+            return write_http_json(&mut stream, 400, &bad_header);
+        }
+        if header.trim().is_empty() {
             break;
         }
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            break;
+        let Some((k, v)) = header.split_once(':') else {
+            return write_http_json(&mut stream, 400, &bad_header);
+        };
+        if k.trim().eq_ignore_ascii_case("transfer-encoding") {
+            return write_http_json(&mut stream, 400, &bad_header);
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !v.trim().bytes().all(|b| b.is_ascii_digit()) {
+                return write_http_json(&mut stream, 400, &bad_header);
             }
+            let Ok(n) = v.trim().parse::<usize>() else {
+                return write_http_json(&mut stream, 400, &bad_header);
+            };
+            length = Some(n);
         }
     }
-
-    if content_length > MAX_HTTP_BODY_BYTES {
+    let content_length = length.unwrap_or_default();
+    if content_length > MAX_REQUEST_BYTES {
         return write_http_json(
             &mut stream,
             413,
-            &serde_json::json!({"ok": false, "error": "body_too_large"}),
+            &serde_json::json!({"ok": false, "retrieval_status":STATUS_QUERY_FAILED,"error": "body_too_large"}),
         );
     }
 
     let mut body_bytes = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut body_bytes)?;
+        reader.into_inner().read_exact(&mut body_bytes)?;
     }
 
     let (status, payload) = match (method, path) {
@@ -1563,6 +1681,7 @@ fn write_http_json(stream: &mut TcpStream, status: u16, val: &serde_json::Value)
         400 => "Bad Request",
         404 => "Not Found",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let head = format!(
@@ -1805,7 +1924,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("pm_atlas_resident_{tag}_{nanos}"));
@@ -2024,5 +2143,121 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(eng.stats().doc_count, 8);
+    }
+
+    #[test]
+    fn refresh_is_atomic_and_propagates_all_parent_edges() {
+        let dir = temp_dir("isolation");
+        let put = |id: &str, key: &str, parents: &[&str]| {
+            let doc = serde_json::json!({
+                "id":id, "kind":"lemma", "conditionality":"unconditional",
+                "verification_status":"verified", key: parents
+            });
+            fs::write(dir.join(format!("{id}.json")), doc.to_string()).unwrap();
+        };
+        put("Base", "depends_on", &[]);
+        put("Use", "referenced_decls", &["Base"]);
+        put("Next", "parent_ids", &["Use"]);
+        put("Final", "depends_on", &["Next"]);
+        put("Cycle", "derived_from", &["Cycle"]);
+        let engine = ResidentEngine::open(ResidentConfig {
+            kb_v3_roots: vec![dir.clone()],
+            include_ledger: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let count = || {
+            engine
+                .query(&ResidentQuery {
+                    unconditional_only: true,
+                    limit: 20,
+                    ..Default::default()
+                })
+                .returned
+        };
+        assert_eq!(count(), 4);
+        let base = dir.join("Base.json");
+        let good = fs::read(&base).unwrap();
+        let before = engine.stats().generation;
+        // 同一次刷新包含删除和坏文件时，原快照和代数都不能改变。
+        fs::remove_file(&base).unwrap();
+        fs::write(dir.join("broken.json"), "{").unwrap();
+        assert!(engine.refresh().is_err());
+        assert_eq!(engine.stats().generation, before);
+        assert_eq!(count(), 4);
+        fs::remove_file(dir.join("broken.json")).unwrap();
+        engine.refresh().unwrap();
+        assert_eq!(count(), 0);
+        for (key, value) in [
+            ("conditionality", "conditional"),
+            ("conditionality", "refuted"),
+            ("conditionality", "counterexample"),
+            ("verification_status", "unverified"),
+        ] {
+            let mut doc: serde_json::Value = serde_json::from_slice(&good).unwrap();
+            doc[key] = value.into();
+            fs::write(&base, doc.to_string()).unwrap();
+            engine.refresh().unwrap();
+            assert_eq!(count(), 0);
+        }
+        fs::write(&base, good).unwrap();
+        engine.refresh().unwrap();
+        assert_eq!(count(), 4);
+        let path = dir.join("Use.json");
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        put("Use", "referenced_decls", &["Gone"]);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        engine.refresh().unwrap();
+        assert_eq!(count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rpc_upsert_replaces_tokens_and_invalidates_dependency_closure() {
+        let eng = ResidentEngine::from_documents(vec![]);
+        let write = |id: &str, title: &str, parents: Vec<&str>| {
+            let req = serde_json::json!({"op":"upsert","doc":{
+                "doc_id":id, "kind":"lemma", "title":title, "summary":"", "slot_id":"test",
+                "source_path":"test", "line_no":1, "sha256":"", "has_sorry":false,
+                "primitive_only":false, "conditionality":"unconditional",
+                "verification_status":"verified", "parent_ids":[], "referenced_decls":parents
+            }});
+            assert_eq!(
+                handle_rpc_request(&eng, &req, &AtomicBool::new(false))["ok"],
+                true
+            );
+        };
+        let strict = ResidentQuery {
+            unconditional_only: true,
+            limit: 10,
+            ..Default::default()
+        };
+        write("child", "dependent", vec!["root"]);
+        assert_eq!(eng.query(&strict).returned, 0);
+        write("root", "oldword", vec![]);
+        assert_eq!(eng.query(&strict).returned, 2);
+        write("root", "newword", vec!["child"]);
+        assert_eq!(eng.query(&strict).returned, 0);
+        assert_eq!(
+            eng.query(&ResidentQuery {
+                query: "oldword".into(),
+                ..Default::default()
+            })
+            .returned,
+            0
+        );
+        assert_eq!(
+            eng.query(&ResidentQuery {
+                query: "newword".into(),
+                ..Default::default()
+            })
+            .returned,
+            1
+        );
     }
 }

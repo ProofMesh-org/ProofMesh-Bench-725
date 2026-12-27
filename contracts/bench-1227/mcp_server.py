@@ -31,7 +31,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
         sys.path.insert(0, _p)
 
 import client as pm_bridge  # noqa: E402
-from atlas_client import ResidentAtlasClient  # noqa: E402
+from atlas_client import ResidentAtlasClient, checked_query_response  # noqa: E402
 from handoff import handoff_from_dict  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
@@ -164,6 +164,13 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 
+for _spec in TOOL_SPECS:
+    _spec["inputSchema"]["properties"].update({
+        "challenge_id": {"type": "string"},
+        "artifact_path": {"type": "string"},
+    })
+
+
 class TelemetryLogger:
     """全量无截断 JSONL 遥测记录器（覆盖所有成功、业务拒绝与内部异常）。"""
 
@@ -177,6 +184,8 @@ class TelemetryLogger:
         tool: str,
         ok: bool,
         duration_ms: float,
+        challenge_id: str | None = None,
+        artifact_path: str | None = None,
         error_category: str = "none",
         retrieval_status: str | None = None,
         error_message: str | None = None,
@@ -185,21 +194,31 @@ class TelemetryLogger:
         event: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "tool": tool,
+            "challenge_id": challenge_id,
+            "artifact_path": artifact_path,
             "ok": bool(ok),
             "duration_ms": round(duration_ms, 3),
             "error_category": error_category,
             "retrieval_status": retrieval_status,
         }
         if error_message:
-            event["error_message"] = error_message[:500]
+            event["error_message"] = error_message
         if extra:
             event["extra"] = extra
-        raw = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        raw = (json.dumps(event) + "\n").encode("utf-8")
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("ab") as f:
-                f.write(raw)
-                f.flush()
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(self.path, flags, 0o600), "ab", buffering=0) as stream:
+                if os.name == "posix":
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                remaining = memoryview(raw)
+                while remaining:
+                    written = stream.write(remaining)
+                    if not written:
+                        raise OSError("telemetry append failed")
+                    remaining = remaining[written:]
 
 
 def _mcp_tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
@@ -219,6 +238,7 @@ class Research1227App:
         atlas_client: ResidentAtlasClient | None = None,
         kb_v3_root: str | Path | None = None,
         telemetry_path: str | Path | None = None,
+        artifact_root: str | Path | None = None,
         lean_command: list[str] | None = None,
     ) -> None:
         self.pm_client = pm_client
@@ -226,6 +246,7 @@ class Research1227App:
         self.kb_v3_root = Path(kb_v3_root) if kb_v3_root else None
         self.telemetry = TelemetryLogger(Path(telemetry_path or "telemetry_calls.jsonl"))
         self.lean_command = lean_command
+        self.artifact_root = Path(artifact_root) if artifact_root else self.kb_v3_root
 
     def _require_pm(self) -> pm_bridge.PMBridgeClient:
         if self.pm_client is None:
@@ -238,209 +259,168 @@ class Research1227App:
         return self.atlas_client
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
-        args = dict(arguments or {})
         t0 = time.perf_counter()
-        retrieval_status: str | None = None
+        args = arguments if isinstance(arguments, dict) else {}
+        query = name == "pm1227_atlas_query"
         try:
-            if name == "pm1227_atlas_query":
-                res = self._require_atlas().query(
-                    str(args["query"]),
-                    kind=args.get("kind"),
-                    conditionality=args.get("conditionality"),
-                    slot=args.get("slot"),
-                    tag=args.get("tag"),
-                    assumption=args.get("assumption"),
-                    primitive_only=bool(args.get("primitive_only", False)),
-                    unconditional_only=bool(args.get("unconditional_only", False)),
-                    include_barriers=bool(args.get("include_barriers", True)),
-                    limit=int(args.get("limit", 10)),
-                )
-                retrieval_status = str(res.get("retrieval_status") or "query_failed")
-                ok = bool(res.get("ok", False))
-                self.telemetry.record(
-                    tool=name,
-                    ok=ok,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    error_category="none" if ok else "atlas_error",
-                    retrieval_status=retrieval_status,
-                )
-                return _mcp_tool_result(res, is_error=not ok)
-
-            if name == "pm1227_atlas_refresh":
-                res = self._require_atlas().refresh()
-                ok = bool(res.get("ok", False))
-                self.telemetry.record(
-                    tool=name,
-                    ok=ok,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    error_category="none" if ok else "atlas_error",
-                )
-                return _mcp_tool_result(res, is_error=not ok)
-
-            if name == "pm1227_pm_list_work":
-                res = self._require_pm().list_work(
-                    str(args["project_id"]),
-                    claimable=bool(args.get("claimable", False)),
-                    limit=int(args.get("limit", 20)),
-                    after=args.get("after"),
-                )
-                self.telemetry.record(
-                    tool=name,
-                    ok=True,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-                return _mcp_tool_result(res)
-
-            if name == "pm1227_pm_claim":
-                res = self._require_pm().claim_work(
-                    str(args["project_id"]),
-                    str(args["work_id"]),
-                    work_version=int(args["work_version"]),
-                    expected_epoch=int(args["expected_epoch"]),
-                )
-                self.telemetry.record(
-                    tool=name,
-                    ok=True,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-                return _mcp_tool_result(res)
-
-            if name == "pm1227_pm_submit_handoff":
-                pm = self._require_pm()
-                entry_id = str(args["entry_id"])
-                handoff = handoff_from_dict(args["handoff"])
-                category = args.get("category")
-                content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=entry_id)
-
-                saved_path: str | None = None
-                if self.kb_v3_root is not None:
-                    saved = handoff.save_to_kb_v3(self.kb_v3_root, entry_id, category=category)
-                    saved_path = str(saved)
-
-                record = pm.prepare_delivery(
-                    project_id=str(args["project_id"]),
-                    work_id=str(args["work_id"]),
-                    work_version=int(args["work_version"]),
-                    lease_epoch=int(args["lease_epoch"]),
-                    request_id=str(args["request_id"]),
-                    kind=handoff.delivery_kind,
-                    config_sha256=cfg_sha,
-                    evidence_level=handoff.evidence_level,
-                    content_text=content_text,
-                    input_fingerprint=fp,
-                )
-                receipt = pm.submit_delivery(record)
-
-                knowledge_receipt: dict[str, Any] | None = None
-                if bool(args.get("sync_knowledge", False)):
-                    ke = handoff.to_pm_knowledge_entry(entry_id, category=category)
-                    knowledge_receipt = pm.record_knowledge(
-                        project_id=str(args["project_id"]),
-                        **ke,
-                    )
-
-                atlas_stats: dict[str, Any] | None = None
-                if bool(args.get("refresh_atlas", False)) and self.atlas_client is not None:
-                    atlas_stats = self.atlas_client.refresh()
-
-                out = {
-                    "ok": True,
-                    "entry_id": entry_id,
-                    "kb_v3_path": saved_path,
-                    "receipt": receipt,
-                    "knowledge_receipt": knowledge_receipt,
-                    "atlas_stats": atlas_stats,
-                }
-                self.telemetry.record(
-                    tool=name,
-                    ok=True,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    extra={"entry_id": entry_id, "delivery_kind": handoff.delivery_kind},
-                )
-                return _mcp_tool_result(out)
-
-            if name == "pm1227_pm_review":
-                res = self._require_pm().review_delivery(
-                    project_id=str(args["project_id"]),
-                    delivery_id=str(args["delivery_id"]),
-                    version=int(args["version"]),
-                    decision=str(args["decision"]),
-                    note=str(args["note"]),
-                    reviewer_id=str(args["reviewer_id"]),
-                    author_id=str(args["author_id"]),
-                    statement_false=bool(args.get("statement_false", False)),
-                )
-                self.telemetry.record(
-                    tool=name,
-                    ok=True,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-                return _mcp_tool_result(res)
-
-            if name == "pm1227_lean_verify":
-                timeout_secs = float(args.get("timeout_secs", DEFAULT_LEAN_TIMEOUT_SECS))
-                if args.get("removed_source") is not None:
-                    res = three_way_replay(
-                        str(args["source"]),
-                        str(args["removed_source"]),
-                        str(args["replacement_source"]) if args.get("replacement_source") is not None else None,
-                        declaration=str(args["declaration"]),
-                        command=self.lean_command,
-                        timeout=timeout_secs,
-                    )
-                    ok = res["verdict"] in ("verified_irreplaceable", "replaceable_wrapper")
-                else:
-                    res = verify_lean_source(
-                        str(args["source"]),
-                        declaration=str(args["declaration"]),
-                        command=self.lean_command,
-                        timeout=timeout_secs,
-                    )
-                    ok = res["status"] == "kernel_checked"
-                self.telemetry.record(
-                    tool=name,
-                    ok=ok,
-                    duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    error_category="none" if ok else "lean_verify_nonpass",
-                )
-                return _mcp_tool_result(res, is_error=not ok)
-
-            self.telemetry.record(
-                tool=name,
-                ok=False,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                error_category="unknown_tool",
-                error_message=f"未知工具：{name}",
-            )
-            return _mcp_tool_result({"ok": False, "error": f"unknown_tool:{name}"}, is_error=True)
-
-        except pm_bridge.BridgeError as exc:
-            self.telemetry.record(
-                tool=name,
-                ok=False,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                error_category=exc.error_code or "bridge_error",
-                retrieval_status=retrieval_status,
-                error_message=str(exc),
-            )
-            return _mcp_tool_result(
-                {"ok": False, "error": exc.error_code or "bridge_error", "message": str(exc)},
-                is_error=True,
-            )
+            if arguments is not None and not isinstance(arguments, dict):
+                raise ValueError("arguments 必须为对象")
+            payload, ok, category = self._dispatch(name, args)
+            result = _mcp_tool_result(payload, is_error=not ok)
         except Exception as exc:
-            err_cat = type(exc).__name__
-            self.telemetry.record(
-                tool=name,
-                ok=False,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
-                error_category=err_cat,
-                retrieval_status=retrieval_status,
-                error_message=str(exc),
+            ok = False
+            category = (exc.error_code or "bridge_error") if isinstance(exc, pm_bridge.BridgeError) else type(exc).__name__
+            payload = {"ok": False, "error": category, "message": str(exc)}
+            if query:
+                payload.update(retrieval_status="query_failed", hits=[])
+            result = _mcp_tool_result(payload, is_error=True)
+
+        handoff = args.get("handoff")
+        extra = None
+        if isinstance(handoff, dict):
+            extra = {"entry_id": args.get("entry_id"), "delivery_kind": handoff.get("delivery_kind", "research_handoff")}
+        paths = handoff.get("artifact_paths") if isinstance(handoff, dict) else None
+        artifact = paths[0] if isinstance(paths, list) and paths else None
+        self.telemetry.record(
+            tool=name, ok=ok, duration_ms=(time.perf_counter() - t0) * 1000,
+            error_category="none" if ok else category,
+            error_message=None if ok else payload.get("message") or payload.get("error"),
+            retrieval_status=payload.get("retrieval_status") if query else None,
+            challenge_id=args.get("challenge_id", args.get("work_id")),
+            artifact_path=args.get("artifact_path") or artifact or payload.get("kb_v3_path"),
+            extra=extra,
+        )
+        return result
+
+    def _dispatch(self, name: str, args: dict[str, Any]) -> tuple[dict, bool, str]:
+        if name == "pm1227_atlas_query":
+            res = self._require_atlas().query(
+                str(args["query"]),
+                kind=args.get("kind"),
+                conditionality=args.get("conditionality"),
+                slot=args.get("slot"),
+                tag=args.get("tag"),
+                assumption=args.get("assumption"),
+                primitive_only=bool(args.get("primitive_only", False)),
+                unconditional_only=bool(args.get("unconditional_only", False)),
+                include_barriers=bool(args.get("include_barriers", True)),
+                limit=int(args.get("limit", 10)),
             )
-            return _mcp_tool_result(
-                {"ok": False, "error": err_cat, "message": str(exc)},
-                is_error=True,
+            res = checked_query_response(res)
+            return res, res.get("ok") is True, res.get("error_category", "atlas_error")
+
+        if name == "pm1227_atlas_refresh":
+            res = self._require_atlas().refresh()
+            return res, res.get("ok") is True, res.get("error_category", "atlas_error")
+
+        if name == "pm1227_pm_list_work":
+            res = self._require_pm().list_work(
+                str(args["project_id"]),
+                claimable=bool(args.get("claimable", False)),
+                limit=int(args.get("limit", 20)),
+                after=args.get("after"),
             )
+            return res, res.get("ok", True) is True, "bridge_error"
+
+        if name == "pm1227_pm_claim":
+            res = self._require_pm().claim_work(
+                str(args["project_id"]),
+                str(args["work_id"]),
+                work_version=int(args["work_version"]),
+                expected_epoch=int(args["expected_epoch"]),
+            )
+            return res, res.get("ok", True) is True, "bridge_error"
+
+        if name == "pm1227_pm_submit_handoff":
+            pm = self._require_pm()
+            entry_id = str(args["entry_id"])
+            handoff = handoff_from_dict(args["handoff"])
+            category = args.get("category")
+            if handoff.parent_ids and self.kb_v3_root is None:
+                raise ValueError("父项校验需要 KB 根目录")
+            if handoff.artifact_paths or handoff.artifact_hashes:
+                if self.artifact_root is None:
+                    raise ValueError("未配置工件根目录")
+                handoff.compute_artifact_hashes(self.artifact_root)
+            content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=entry_id, category=category)
+
+            saved_path: str | None = None
+            if self.kb_v3_root is not None:
+                saved = handoff.save_to_kb_v3(self.kb_v3_root, entry_id, category=category, artifact_root=self.artifact_root)
+                saved_path = str(saved)
+
+            record = pm.prepare_delivery(
+                project_id=str(args["project_id"]),
+                work_id=str(args["work_id"]),
+                work_version=int(args["work_version"]),
+                lease_epoch=int(args["lease_epoch"]),
+                request_id=str(args["request_id"]),
+                kind=handoff.delivery_kind,
+                config_sha256=cfg_sha,
+                evidence_level=handoff.evidence_level,
+                content_text=content_text,
+                input_fingerprint=fp,
+            )
+            receipt = pm.submit_delivery(record)
+
+            knowledge_receipt: dict[str, Any] | None = None
+            if bool(args.get("sync_knowledge", False)):
+                ke = handoff.to_pm_knowledge_entry(entry_id, category=category)
+                knowledge_receipt = pm.record_knowledge(
+                    project_id=str(args["project_id"]),
+                    **ke,
+                )
+
+            atlas_stats: dict[str, Any] | None = None
+            if bool(args.get("refresh_atlas", False)) and self.atlas_client is not None:
+                atlas_stats = self.atlas_client.refresh()
+
+            out = {
+                "ok": True,
+                "entry_id": entry_id,
+                "kb_v3_path": saved_path,
+                "receipt": receipt,
+                "knowledge_receipt": knowledge_receipt,
+                "atlas_stats": atlas_stats,
+            }
+            return out, True, "none"
+
+        if name == "pm1227_pm_review":
+            res = self._require_pm().review_delivery(
+                project_id=str(args["project_id"]),
+                delivery_id=str(args["delivery_id"]),
+                version=int(args["version"]),
+                decision=str(args["decision"]),
+                note=str(args["note"]),
+                reviewer_id=str(args["reviewer_id"]),
+                author_id=str(args["author_id"]),
+                statement_false=bool(args.get("statement_false", False)),
+            )
+            return res, res.get("ok", True) is True, "bridge_error"
+
+        if name == "pm1227_lean_verify":
+            timeout_secs = float(args.get("timeout_secs", DEFAULT_LEAN_TIMEOUT_SECS))
+            if args.get("removed_source") is not None:
+                res = three_way_replay(
+                    str(args["source"]),
+                    str(args["removed_source"]),
+                    str(args["replacement_source"]) if args.get("replacement_source") is not None else None,
+                    declaration=str(args["declaration"]),
+                    command=self.lean_command,
+                    timeout=timeout_secs,
+                )
+                ok = res["verdict"] in ("verified_irreplaceable", "replaceable_wrapper")
+            else:
+                res = verify_lean_source(
+                    str(args["source"]),
+                    declaration=str(args["declaration"]),
+                    command=self.lean_command,
+                    timeout=timeout_secs,
+                )
+                ok = res["status"] == "kernel_checked"
+            return res, ok, "lean_verify_nonpass"
+
+        return {"ok": False, "error": f"unknown_tool:{name}"}, False, "unknown_tool"
 
     def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """处理单条 MCP JSON-RPC 2.0 消息（通知返回 None）。"""
@@ -495,15 +475,11 @@ def build_app_from_env() -> Research1227App:
     kb_v3_root = Path(os.environ.get("PM1227_KB_V3_ROOT", str(repo_root / "kb" / "v3")))
     lean_roots_raw = os.environ.get("PM1227_LEAN_ROOTS", "").strip()
     lean_roots = [x.strip() for x in lean_roots_raw.split(";") if x.strip()] if lean_roots_raw else []
-    atlas_client: ResidentAtlasClient | None = None
-    try:
-        atlas_client = ResidentAtlasClient(
-            kb_roots=[kb_v3_root],
-            lean_roots=lean_roots,
-            include_ledger=os.environ.get("PM1227_INCLUDE_LEDGER", "1") != "0",
-        )
-    except FileNotFoundError:
-        atlas_client = None
+    atlas_client = ResidentAtlasClient(
+        kb_roots=[kb_v3_root],
+        lean_roots=lean_roots,
+        include_ledger=os.environ.get("PM1227_INCLUDE_LEDGER", "1") != "0",
+    )
     telemetry_path = Path(
         os.environ.get("PM1227_TELEMETRY_PATH", str(repo_root / ".pm1227_telemetry_calls.jsonl"))
     )
@@ -512,6 +488,7 @@ def build_app_from_env() -> Research1227App:
         atlas_client=atlas_client,
         kb_v3_root=kb_v3_root,
         telemetry_path=telemetry_path,
+        artifact_root=os.environ.get("PM1227_ARTIFACT_ROOT"),
     )
 
 
