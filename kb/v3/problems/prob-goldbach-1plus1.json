@@ -1,0 +1,40 @@
+{
+  "id": "prob-goldbach-1plus1",
+  "category": "problems",
+  "kind": "problem",
+  "title": "Goldbach 1+1 · a prime pair for every even integer N≥4",
+  "summary": "Find primes p,q with N=p+q for every even N≥4. Repetition is allowed. Positivity of the ordered count R(N) is the target, including every possible exception.",
+  "statement": "For N∈ℕ put R(N)=∑_{p=2}^{N−2}1_{p prime}1_{N−p prime}. Decide whether ∀N≥4, N≡0 mod 2 ⇒ R(N)>0. A single even N with authenticated R(N)=0 would refute this statement.",
+  "quantifier_domain": "every-even-integer",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "The universal claim is open. For an unconditional solution allow no unproved distribution or zero hypotheses."
+  ],
+  "evidence": [
+    "The case N=4 has witness 2+2. For N>4 lemma-goldbach-ordered-odd proves the odd half-range equivalence.",
+    "The finite baseline exp-goldbach-counts uses ordered pairs. The exceptional-set theorem in ref-goldbach-exceptions has a weaker conclusion."
+  ],
+  "depends_on": [
+    "lemma-goldbach-ordered-odd"
+  ],
+  "derived_from": [
+    "ref-goldbach-exceptions"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "every-even-integer",
+    "Goldbach",
+    "1+1",
+    "binary Goldbach",
+    "pointwise",
+    "哥德巴赫",
+    "逐偶数",
+    "强哥德巴赫猜想"
+  ],
+  "acceptance_test": "For a specified N, test all p≤N/2 by exact primality and include the diagonal. For an affirmative global solution give a uniform theorem covering every N in an infinite tail and a complete proof for the remaining finite interval.",
+  "barriers": "A prime plus a product, a finite search, an average asymptotic, or infinitely many successful targets each leaves part of the quantifier unresolved.",
+  "status": "open"
+}

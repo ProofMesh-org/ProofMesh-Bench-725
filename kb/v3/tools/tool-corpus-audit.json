@@ -1,0 +1,50 @@
+{
+  "id": "tool-corpus-audit",
+  "category": "tools",
+  "kind": "tool",
+  "title": "Read-only Lean receipt and dependency DAG audit",
+  "summary": "Recompute source hashes and dependency order, propagate each refutation source through the graph, and optionally replay every named Lean declaration.",
+  "statement": "Reject duplicate identifiers or JSON keys, invalid edge endpoints, dependency cycles, unbound code, inconsistent hashes, stale verified claims and unexpected axioms. A topological pass computes independent invalidation sets for comparison with Atlas.",
+  "quantifier_domain": "finite-corpus",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "The default root is the parent of tools/. Use --root for a separate copy. The report includes both immediate and transitive invalidation causes.",
+    "The external unittest suite additionally replays the eight Python programs and calls the repository verifier for each theorem. The audit never writes to the corpus."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-corpus",
+    "audit",
+    "Lean 4.36.0",
+    "DAG",
+    "refutes",
+    "needs_recheck",
+    "依赖失活",
+    "公理检查"
+  ],
+  "barriers": "Static mode checks recorded receipts only. Pass --lean with the path to Lean 4.36.0 to compile the files and compare the actual axiom reports. Mathematical interpretation and review remain separate.",
+  "artifact_paths": [
+    "kb/v3/tools/audit_corpus.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/tools/audit_corpus.py": "acff69f882a2284815c8197f220f00a066d16c5e0dfb8f948cf5e04636365aff"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/tools/audit_corpus.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 121,
+    "stdout_sha256": "1b8f87255834e0e9bb7e6f083b95e6bde11b9e56096e68cba6ba635a336806a2",
+    "stdout": "{\"categories\": {\"barriers\": 9, \"conjectures\": 5, \"counterexamples\": 5, \"experiments\": 4, \"handoffs\": 3, \"lemmas\": 8, \"problems\": 6, \"references\": 5, \"routes\": 6, \"tools\": 4}, \"documents\": 55, \"edges\": 106, \"invalidated_by\": {\"exp-short-window-dominance\": [\"bar-trivial-short-sum\", \"cex-short-window-minor-arc\", \"route-naive-short-sum\"], \"route-naive-short-sum\": [\"bar-trivial-short-sum\", \"cex-short-window-minor-arc\", \"route-naive-short-sum\"], \"tool-window-coverage\": [\"bar-trivial-short-sum\", \"cex-short-window-minor-arc\", \"route-naive-short-sum\"]}, \"receipts\": 16}\n"
+  }
+}

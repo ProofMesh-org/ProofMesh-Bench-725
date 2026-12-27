@@ -1,0 +1,59 @@
+{
+  "id": "lemma-chen-residue-split",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Chen-type 1+2 versus 1+1 · a finite residue separation",
+  "summary": "Split the enlarged representation count into the prime channel and the product-only channel. In ℤ/8ℤ with both prime masks {3}, target 4 is reached only by 3+3·3.",
+  "statement": "For masks A,B on ℤ/mℤ with m≥1 set R(A,C;t)=#{x∈A : t−x∈C}. Then R(A,B∪B²;t)=R(A,B;t)+R(A,B²∖B;t), with B² the product set. At m=8, t=4, A=B={3}, the enlarged count is 1 and the prime count is 0.",
+  "quantifier_domain": "finite-residue-model",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Chen.chen_split in kb/v3/lemmas/lean/ChenResidues.lean",
+    "Split the Boolean test pointwise and count each x only once, even when a product has several presentations. The finite instance reduces by decision in the kernel."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-residue-model",
+    "Chen",
+    "1+2",
+    "1+1",
+    "semiprime",
+    "residue",
+    "陈氏定理",
+    "剩余类"
+  ],
+  "barriers": "The masks deliberately omit prime classes. This refutes a formal projection from the larger channel in arbitrary masks. It says nothing adverse about the actual integer 4.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/ChenResidues.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/ChenResidues.lean": "b6898503c79132abbb43255d69a1fa4e129ffece2d5e66db012ebe85dc5743f9"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Chen.chen_split' depends on axioms: [propext, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 679,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Chen.chen_split",
+    "source_path": "kb/v3/lemmas/lean/ChenResidues.lean",
+    "source_sha256": "b6898503c79132abbb43255d69a1fa4e129ffece2d5e66db012ebe85dc5743f9",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

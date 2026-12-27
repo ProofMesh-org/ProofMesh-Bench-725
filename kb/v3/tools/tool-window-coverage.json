@@ -1,0 +1,50 @@
+{
+  "id": "tool-window-coverage",
+  "category": "tools",
+  "kind": "tool",
+  "title": "Coverage audit for the refuted short-sum reduction",
+  "summary": "Recheck the choice of covered indices inherited from the failed route. Even after reflection the window covers only 1802 of 999999 indices at N=10⁶.",
+  "statement": "For each supplied integer N≥8 form I=[⌈∛N⌉,⌊√N⌋] and N−I. Return the full list of uncovered integer intervals in [1,N−1] and the sizes of the union and complement. The routine uses exact integer roots and counts overlaps once.",
+  "quantifier_domain": "finite-window",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "Give space-separated N values as positional arguments. The default includes N=9 where a cube-root ceiling changes the lower endpoint.",
+    "The N=64 complement is [1,3]∪[9,55]∪[61,63]. These 53 indices are available to a countermodel."
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "route-naive-short-sum"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-window",
+    "short sum",
+    "coverage",
+    "complement",
+    "短和",
+    "区间覆盖"
+  ],
+  "barriers": "The arithmetic describes the attempted domain only. The parent inference is refuted, so using this mask to select all relevant indices requires rechecking. Coverage of summation indices is distinct from coverage of arcs.",
+  "artifact_paths": [
+    "kb/v3/tools/window_coverage.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/tools/window_coverage.py": "985aed395a856c2f1d6cd1343324cefd2babdd0ff2d5a6e3b05217d3449d672b"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/tools/window_coverage.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 84,
+    "stdout_sha256": "c56272a09b2a111b9b49cdeae76864fad564d4215082d02eb22855c23f7a1356",
+    "stdout": "[{\"N\": 8, \"covered\": 2, \"gaps\": [[1, 1], [3, 5], [7, 7]], \"uncovered\": 5, \"windows\": [[2, 2], [6, 6]]}, {\"N\": 9, \"covered\": 2, \"gaps\": [[1, 2], [4, 5], [7, 8]], \"uncovered\": 6, \"windows\": [[3, 3], [6, 6]]}, {\"N\": 64, \"covered\": 10, \"gaps\": [[1, 3], [9, 55], [61, 63]], \"uncovered\": 53, \"windows\": [[4, 8], [56, 60]]}, {\"N\": 10000, \"covered\": 158, \"gaps\": [[1, 21], [101, 9899], [9979, 9999]], \"uncovered\": 9841, \"windows\": [[22, 100], [9900, 9978]]}, {\"N\": 1000000, \"covered\": 1802, \"gaps\": [[1, 99], [1001, 998999], [999901, 999999]], \"uncovered\": 998197, \"windows\": [[100, 1000], [999000, 999900]]}]\n"
+  }
+}

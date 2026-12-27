@@ -1,25 +1,58 @@
-# `kb/v3/` — 1227 数学研究台（V3.0）版本化知识仓库
+# 1227 研究台 · 逐偶数 Goldbach 与奇偶障碍
 
-本目录承载面向多 Agent 持续科研接力的 10 类结构化知识资产，与旧版 `kb/entries/`（`validate_kb.py` 校验）互不干扰，由 Rust 常驻增量检索引擎 `pm-atlas serve` 统一索引。
+从 [Goldbach 1+1](problems/prob-goldbach-1plus1.json) 进入 [四个冻结检查](problems/prob-parity-wall-dag.json)。
+首批 55 张卡区分逐偶数、充分大偶数、平均结论和有限模型。主问题仍然开放。
+例如 [Chen 路线](routes/route-chen-switching.json) 的 `proved` 只适用于 1+2，1+1 仍为 `blocked`。
 
-## 目录分工
+| 目录 | kind | 数量 | 阅读入口 |
+|---|---|---:|---|
+| problems | problem | 6 | [逐点与平均](problems/prob-pointwise-vs-average-gap.json) |
+| routes | route | 6 | [带中心化误差的双线性候选](routes/route-bilinear-dispersion.json) |
+| lemmas | lemma | 8 | [带精确损失的离差不等式](lemmas/lemma-bilinear-dispersion.json) |
+| conjectures | conjecture | 5 | [逐偶数条件归约](conjectures/conj-pointwise-even-reduction.json) |
+| barriers | barrier | 9 | [线性筛端点](barriers/bar-linear-sieve-endpoint.json) |
+| counterexamples | counterexample | 5 | [短和遗漏的中心区间](counterexamples/cex-short-window-minor-arc.json) |
+| experiments | experiment | 4 | [受限矩与分离检验](experiments/exp-selberg-parity-moments.json) |
+| tools | tool | 4 | [只读依赖与回执核查](tools/tool-corpus-audit.json) |
+| references | reference | 5 | [文献与定理适用域](references/ref-maynard-polymath.json) |
+| handoffs | handoff | 3 | [Stage 0 → 1](handoffs/handoff-stage-0-to-1.json) · [1 → 2](handoffs/handoff-stage-1-to-2.json) · [2 → 3](handoffs/handoff-stage-2-to-3.json) |
 
-| 目录 | 对应 `kind` | 说明 |
-|---|---|---|
-| `problems/` | `problem` | 研究问题与预冻结的可判定子目标树 |
-| `routes/` | `route` | 研究路线卡片（状态：`open` / `blocked` / `refuted` / `proved`） |
-| `lemmas/` | `lemma` | 经独立核验、零 `sorry` / 零自定义 `axiom` 的引理记录 |
-| `conjectures/` | `conjecture` | 待验证猜想（显式标注 `conditional` / `unverified`） |
-| `barriers/` | `barrier` | 数学障碍与已证伪路线账本（附适用范围与失败原因） |
-| `counterexamples/` | `counterexample` | 严格反例与退化边界案例 |
-| `experiments/` | `experiment` | 可复现实验配置、摘要与哈希（大文件外置） |
-| `tools/` | `tool` | Agent 自主开发并经独立复核通过的可复用数学工具说明 |
-| `references/` | `reference` | 经典文献索引与出处核验单 |
-| `handoffs/` | `handoff` | 结构化 6 字段研究交接单 |
+## 证据边界
 
-## 硬性红线
+- 分类目录下每个 JSON 对象是一张卡，文件名与 `id` 对应。Atlas 读取 `findings` 或 `summary` 作为摘要。精确陈述、适用域、证据和限制见 `statement`、`quantifier_domain`、`evidence` 和 `barriers`。域也写入 `tags` 供精确筛选。本文档是说明页，Atlas 将它作为默认隐藏的 Markdown 笔记另计。
+- `trust_state` 记录条目的检索级别，`conditionality` 记录结论的适用条件。复核猜想卡只涉及表述与出处。严格无条件检索只命中 8 张无额外前提、未失活且有 Lean 内核回执的引理卡。每个结论仅限于文件中指明的声明。有限数值输出不能晋级为一般定理。
+- 首批卡片按拟合入的检索级别组织，合入须经非作者独立审查。三张基线交接单演示字段与依赖关系，均未冒充平台交付或审批回执。新交付沿用工作台的草稿隔离与独立复核流程。
+- 文献卡按主题合并若干出处。线性筛的维数为 1，下界启动阈值为 2。有限配对只保持指定测试族。EH 的“水平一”指任意固定的 θ<1。各卡分别标明更强输入与已发表结论的界线。
+- 禁用材料、盲测答案及保留基准均不得进入检索库。大日志与二进制留在库外。三测 Windows 原档仍待人工导入，未据缺失文件重建任何参与者成果。
 
-1. 严禁把条件定理标为 `unconditional`；`unconditional` 条目不得含未证前提。
-2. 严禁将未公开盲测答案或未核验猜想混入默认无条件引理集。
-3. 严禁合入任何被禁用的 ATG / `openai/math` Family 382–386 资料。
-4. 巨型原始日志与二进制文件不进 Git 主仓，仅存 SHA-256 摘要、参数与复现入口。
+## 检索与失活复现
+
+在仓库根目录启动 `pm-atlas serve --kb-root kb/v3 --stdio`，每行发一个 JSON 请求。
+PR #106 的状态查询名为 `stats`。默认账本独立计数，可加 `--no-ledger` 只查本目录。
+
+```jsonl
+{"op":"stats"}
+{"op":"query","params":{"query":"小弧 Parseval","kind":"barrier"}}
+{"op":"query","params":{"query":"","tag":"average-over-even","limit":20}}
+{"op":"query","params":{"query":"","unconditional_only":true,"limit":20}}
+{"op":"impact","doc_id":"route-naive-short-sum"}
+{"op":"refresh"}
+{"op":"shutdown"}
+```
+
+[短和陷阱](barriers/bar-trivial-short-sum.json) 与 [显式反例](counterexamples/cex-short-window-minor-arc.json) 分别以 `refutes` 指向被证伪的路线。
+查询该路线的 `impact` 可见两层下游，依次为 `tool-window-coverage` 和 `exp-short-window-dominance`。
+`needs_recheck` 与 `invalidated_by` 由服务计算。复核范围是沿用的区间选择及外推依据，保留可重放的有限测量。
+
+## 本地核查
+
+需要 Python 3.11+ 标准库、Lean 4.36.0（仅 Std）和所叠分支的 pm-atlas。可用 `PM_ATLAS_BIN` 指定二进制，通过 `PATH` 选择 Lean。
+
+```sh
+python3 -I -B kb/v3/tools/audit_corpus.py
+python3 -I -B kb/v3/tools/audit_corpus.py --lean lean
+python3 -m unittest tests/test_kb_v3_corpus.py -v
+```
+
+所有工件路径相对于仓库根目录。脚本卡的 `execution` 保存命令、实测毫秒、标准输出和 SHA-256。输出按 UTF-8、LF 和末尾一个换行计量。
+默认只读审计检查文件、回执与图，传入 `--lean` 后重放每个具名声明的公理检查。单测还会调用 `contracts/bench-1227/verifier.py`、重新执行脚本并与真实 Atlas 结果逐项核对。

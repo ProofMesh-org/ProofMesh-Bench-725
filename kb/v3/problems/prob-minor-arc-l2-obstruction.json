@@ -1,0 +1,41 @@
+{
+  "id": "prob-minor-arc-l2-obstruction",
+  "category": "problems",
+  "kind": "problem",
+  "title": "Minor-arc L² obstruction · test for a strict phase saving",
+  "summary": "On ℤ/4ℤ decide whether selected energy alone forces a strict saving for the signed coefficient. Separate a failed universal estimate from a bound on one chosen spectrum.",
+  "statement": "For each (a,b,c,d)∈{0,…,5}⁴ compute E=2((a−c)²+(b−d)²), C=2((a−c)²−(b−d)²). Does a common rational ρ<1 satisfy |C|≤ρE whenever E>0?",
+  "quantifier_domain": "finite-cyclic-group",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use the unnormalized transform, target zero and the conjugate pair of modes {1,3}. Exclude E=0 before division."
+  ],
+  "evidence": [
+    "The integer identities in lemma-parseval-four give the upper bound. tool-fourier-four reproduces a saturation witness and a phase-sensitive control."
+  ],
+  "depends_on": [
+    "lemma-parseval-four",
+    "tool-fourier-four",
+    "bar-minor-arc-l2"
+  ],
+  "derived_from": [
+    "prob-goldbach-1plus1"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-cyclic-group",
+    "minor arcs",
+    "Parseval",
+    "L2",
+    "phase",
+    "小弧",
+    "相位损失",
+    "圆法"
+  ],
+  "acceptance_test": "Enumerate the 1296 tuples and compare ratios by cross multiplication, or return one exact equality with E>0 and the universal bound |C|≤E. The tuple (5,3,0,3) certifies maximum ratio one.",
+  "barriers": "A saturated finite test rules out a proof by this inequality alone. It leaves the arithmetic structure of Λ and all other frequencies untouched.",
+  "status": "frozen"
+}

@@ -1,0 +1,59 @@
+{
+  "id": "lemma-parseval-four",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Finite Parseval and loss of phase on two Fourier modes",
+  "summary": "An exact four-point Fourier transform gives total energy, the cyclic convolution at zero, and a sharp absolute bound on the contribution of frequencies 1 and 3.",
+  "statement": "For integers a,b,c,d set U=a+b+c+d, V=a−b+c−d, E=2((a−c)²+(b−d)²), C=2((a−c)²−(b−d)²). Then U²+V²+E=4(a²+b²+c²+d²), U²+V²+C=4(a²+2bd+c²), −E≤C≤E, with C=E if b=d.",
+  "quantifier_domain": "finite-cyclic-group",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Fourier.parseval_four in kb/v3/lemmas/lean/FourierFour.lean",
+    "The missing modes of the unnormalized transform are (a−c)±i(b−d). Expand in integer coordinates and use nonnegativity of squares. Fourier inversion divides the displayed coefficients by 4."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-cyclic-group",
+    "Parseval",
+    "minor arcs",
+    "Fourier",
+    "L2",
+    "小弧",
+    "傅里叶"
+  ],
+  "barriers": "This calculation is on ℤ/4ℤ. The mode selection illustrates loss of phase and supplies no estimate for an integral on the circle.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/FourierFour.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/FourierFour.lean": "e92315b9bcbbe1cd5dbc24fcbae15c4ec8caa3eeb7b30f5fb159660550a6bab8"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Fourier.parseval_four' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 905,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Fourier.parseval_four",
+    "source_path": "kb/v3/lemmas/lean/FourierFour.lean",
+    "source_sha256": "e92315b9bcbbe1cd5dbc24fcbae15c4ec8caa3eeb7b30f5fb159660550a6bab8",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "id": "ref-selberg-linear-sieve",
+  "category": "references",
+  "kind": "reference",
+  "title": "Selberg and the dimension-one linear sieve · 1949–2010",
+  "summary": "Separate Selberg’s elementary prime number theorem from the sieve lectures. The sharp dimension-one lower function has threshold 2.",
+  "statement": "For dimension κ=1 write s=log D/log z with D the distribution level. The sifting limit is β(1)=2. The upper Selberg square and the lower linear sieve are different inequalities. The zero of f is a limitation on guaranteed main terms.",
+  "quantifier_domain": "sieve-literature",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Ford, Sieve Methods Lecture Notes (2023), §§1.7.4, 4.2 and the discussion of β(1) on p. 37. https://ford126.web.illinois.edu/sieve2023.pdf",
+    "Tao, 254A Supplement 5 (2015), equations (8)–(13) and Theorem 2 give the delay equations, first branches and sharpness. https://terrytao.wordpress.com/2015/01/29/254a-supplement-5-the-linear-sieve-and-chens-theorem-optional/"
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "sieve-literature",
+    "Selberg",
+    "linear sieve",
+    "Opera de Cribro",
+    "线性筛",
+    "奇偶障碍",
+    "f(2)=0"
+  ],
+  "sources": [
+    {
+      "authors": "Atle Selberg",
+      "year": 1949,
+      "title": "An Elementary Proof of the Prime-Number Theorem",
+      "venue": "Annals of Mathematics (2) 50, 305–313",
+      "url": "https://www.math.lsu.edu/~mahlburg/teaching/handouts/2014-7230/Selberg-ElemPNT1949.pdf",
+      "scope": "Prime-number asymptotics and the symmetry formula. Do not cite this as a proof of the sharp linear sieve."
+    },
+    {
+      "authors": "Atle Selberg",
+      "year": 1991,
+      "title": "Lectures on sieves",
+      "venue": "Collected Papers, Vol. II, Springer, 65–247",
+      "url": "https://link.springer.com/book/9783642410222",
+      "scope": "Sieve majorants, limitations and parity examples. See also Ford’s bibliography [136]."
+    },
+    {
+      "authors": "John Friedlander and Henryk Iwaniec",
+      "year": 2010,
+      "title": "Opera de Cribro",
+      "venue": "American Mathematical Society, Colloquium Publications 57",
+      "url": "https://toc.library.ethz.ch/objects/pdf/e01_978-0-8218-4970-5_01.pdf",
+      "scope": "Systematic treatment of sieve axioms, levels, weights and the linear sieve. Chapter 11 for the sifting limit."
+    }
+  ]
+}

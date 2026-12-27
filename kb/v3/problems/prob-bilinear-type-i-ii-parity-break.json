@@ -1,0 +1,41 @@
+{
+  "id": "prob-bilinear-type-i-ii-parity-break",
+  "category": "problems",
+  "kind": "problem",
+  "title": "Type I/II parity break · supply a separating coefficient",
+  "summary": "Distinguish two finite parity weights that agree on a fixed observable family. Then identify the new analytic estimate that would control the extra observable.",
+  "statement": "On the paired prime powers of cex-paired-prime-powers, test the 8 divisibility sums and 21 residue-restricted bilinear sums through D=8. Given an integer-valued statistic h on those ten points, compute the vector of log p coefficients of ∑h(w₊−w₋).",
+  "quantifier_domain": "restricted-type-i-ii",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Freeze the ten-point support, Λ(1±λ) weights, divisor level and cofactor range before choosing h. Coefficients of h are supplied explicitly."
+  ],
+  "evidence": [
+    "The pairing in lemma-liouville-paired-moments explains the blind family and exp-selberg-parity-moments reports the negative control. The dispersion identity lemma-bilinear-dispersion quantifies the cost of squaring."
+  ],
+  "depends_on": [
+    "cex-paired-prime-powers",
+    "lemma-bilinear-dispersion",
+    "bar-selberg-parity-switch"
+  ],
+  "derived_from": [
+    "prob-goldbach-1plus1"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "restricted-type-i-ii",
+    "Type I",
+    "Type II",
+    "bilinear",
+    "parity breaking",
+    "involution",
+    "双线性",
+    "奇偶破缺"
+  ],
+  "acceptance_test": "Confirm equality on all 29 original coordinates. A nonzero coefficient vector for the new statistic separates the weights by unique factorization after exponentiation. Return the first differing prime, or the all-zero vector for a failed candidate.",
+  "barriers": "Selecting d=m=3 succeeds locally. A single point indicator does not imply useful cancellation at growing scales. Record all X,N-dependent costs and a uniform shifted estimate before any transfer.",
+  "status": "frozen"
+}

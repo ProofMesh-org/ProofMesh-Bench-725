@@ -1,0 +1,38 @@
+{
+  "id": "cex-linear-sieve-zero",
+  "category": "counterexamples",
+  "kind": "counterexample",
+  "title": "Zero lower-sieve guarantee through s=2",
+  "summary": "For every fixed 1<s<2 the even-Ω sequence can have excellent divisor remainders and no sifted mass. The sharp lower function stays zero at 2 by continuity.",
+  "statement": "Take a_n=1+λ(n) for 2≤n≤X and a_1=0. Fix 1<s<2, choose 0<η<1−s/2 and set D=X^(1−η), z=D^(1/s)>√X. Every survivor with no prime factor <z must be prime. Its weight is zero.",
+  "quantifier_domain": "dimension-one-sieve",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "counterexample",
+  "assumptions": [],
+  "evidence": [
+    "For d≤D, A_d=X/d+λ(d)∑_{m≤X/d}λ(m)+O(1). The classical logarithmic savings ∑_{m≤y}λ(m)≪_A y/log^A y apply uniformly since y≥X^η. Summing the absolute remainders gives O_{A,η}(X/log^(A−1)X+D).",
+    "Choose A>2 so this is o(X/log z). Thus no fixed positive lower coefficient works. At s=2 use continuity, or the branch f(s)=2e^γ log(s−1)/s for 2≤s≤4. The initial branch f=0 extends through 0<s≤2.",
+    "For the divisor estimate and sharpness see the Selberg example in ref-bombieri-asymptotic-sieve and the linear sieve theorem in ref-selberg-linear-sieve. The exact endpoint is reproduced in exp-linear-sieve-enclosures."
+  ],
+  "depends_on": [
+    "ref-selberg-linear-sieve",
+    "ref-bombieri-asymptotic-sieve"
+  ],
+  "derived_from": [
+    "exp-linear-sieve-enclosures"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "dimension-one-sieve",
+    "linear sieve",
+    "f(2)=0",
+    "Selberg",
+    "Liouville",
+    "线性筛",
+    "下界消失"
+  ],
+  "target_claim": "Small divisor remainders at level D always force a positive proportion of the predicted dimension-one mass at s≤2.",
+  "barriers": "The no-survivor example uses z>√X strictly. At the endpoint the zero is a statement about the universal main-term coefficient, without asserting that each sequence is empty."
+}

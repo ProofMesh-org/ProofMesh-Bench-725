@@ -1,0 +1,53 @@
+{
+  "id": "exp-linear-sieve-enclosures",
+  "category": "experiments",
+  "kind": "experiment",
+  "title": "Linear sieve F(s), f(s) · certified Buchstab delay enclosures",
+  "summary": "An outward-rounded integer calculation gives f(2) exactly zero and f(5/2) in [0.57771423,0.57774612]. The reported intervals enclose the functions at seven rational arguments.",
+  "statement": "Set U=sF/(2e^γ), V=sf/(2e^γ). Start from U=1,V=0 on 1<s≤2. Above 2 integrate U′=V(s−1)/(s−1), V′=U(s−1)/(s−1) by steps of 1/16384 through 6. Use the right limit at 1. The output encodes s as 2s and interval endpoints in units of 10⁻⁸.",
+  "quantifier_domain": "finite-grid",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "U,V are nonnegative and nondecreasing by the delay equations. For a cell with delayed indices j,j+1, bound its increment by the delayed lower value divided by j+1 and the upper value divided by j, rounding outwards.",
+    "Bound γ between H_n−log(n+1) and H_n−log n, n=200000. Interval Taylor summation of exp(H_n) through order 80 has remaining tail at most twice term 81 since H_n≤16.",
+    "Linear sieve normalization and first branches in ref-selberg-linear-sieve, Tao equations (8)–(11)."
+  ],
+  "depends_on": [
+    "ref-selberg-linear-sieve"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-grid",
+    "linear sieve",
+    "Buchstab",
+    "F(s)",
+    "f(2)=0",
+    "interval arithmetic",
+    "线性筛",
+    "筛函数"
+  ],
+  "barriers": "The zero is exact on the initial branch. Beyond it the values are enclosures, with neither a sign claim outside the grid nor a prime-counting inference.",
+  "artifact_paths": [
+    "kb/v3/experiments/linear_sieve.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/experiments/linear_sieve.py": "0583e885e294a5d4d46bc1cfa1767df2c13560be5325a673dc650381364eb9fb"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/experiments/linear_sieve.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 201,
+    "stdout_sha256": "81737cb53625faeb87d0d431d4b19134927fc714ed33ad44fdd137c646a8be11",
+    "stdout": "{\"denominator\": 100000000, \"intervals\": [{\"F\": [237475728, 237476917], \"f\": [0, 0], \"s_times_two\": 3}, {\"F\": [178106796, 178107688], \"f\": [0, 0], \"s_times_two\": 4}, {\"F\": [142485437, 142486150], \"f\": [57771423, 57774612], \"s_times_two\": 5}, {\"F\": [118737864, 118738459], \"f\": [82301004, 82305040], \"s_times_two\": 6}, {\"F\": [102162644, 102165667], \"f\": [97833345, 97837459], \"s_times_two\": 8}, {\"F\": [100171999, 100176083], \"f\": [99822052, 99826293], \"s_times_two\": 10}, {\"F\": [100008284, 100012847], \"f\": [99987218, 99991795], \"s_times_two\": 12}], \"mesh\": 16384}\n"
+  }
+}

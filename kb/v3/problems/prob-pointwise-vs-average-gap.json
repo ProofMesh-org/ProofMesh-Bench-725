@@ -1,0 +1,39 @@
+{
+  "id": "prob-pointwise-vs-average-gap",
+  "category": "problems",
+  "kind": "problem",
+  "title": "Pointwise versus average · certify a complete even block",
+  "summary": "On a finite interval distinguish a bound on the number of exceptions from a certificate for each even target. Return missing indices explicitly, including any even target with no registered witness.",
+  "statement": "For integers 4≤L≤U form T={N∈[L,U] : N even} and E_T=∑_{N∈T}1_{R(N)=0}. Check whether E_T=0. A proposed upper bound B for E_T suffices on its own only when B<1.",
+  "quantifier_domain": "finite-even-range",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Freeze L,U before checking the list. For the baseline take L=4,U=20000 and the ordered prime-pair convention."
+  ],
+  "evidence": [
+    "The baseline experiment exp-goldbach-counts gives counts. In the control sequence cex-sparse-even-squares the failure at 2k² persists as the mean improves."
+  ],
+  "depends_on": [
+    "bar-average-vs-pointwise",
+    "exp-goldbach-counts"
+  ],
+  "derived_from": [
+    "prob-goldbach-1plus1"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-even-range",
+    "Goldbach",
+    "pointwise",
+    "exceptional set",
+    "平均",
+    "逐偶数",
+    "有限区间"
+  ],
+  "acceptance_test": "Verify a prime witness for every member of T or exhaust every possible pair at an uncovered N. With a rational certificate compare B against 1 exactly. For the baseline require 9999 distinct targets, no omissions and zero failures.",
+  "barriers": "Averages can be exact and still hide a missing index. Passing finitely many blocks cannot cover the infinite tail.",
+  "status": "frozen"
+}

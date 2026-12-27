@@ -1,0 +1,44 @@
+{
+  "id": "route-maynard-tao",
+  "category": "routes",
+  "kind": "route",
+  "title": "Maynard–Tao weights on two shifts",
+  "summary": "Blocked for k=2 in the standard simplex. The weighted average required for two primes exceeds the attainable variational quotient, even before changing to a fixed sum.",
+  "statement": "For two distinct admissible shifts h₁,h₂ and nonnegative weights W(n), seek ∑W(n)(1_P(n+h₁)+1_P(n+h₂)−1)>0. The standard sieve criterion asks for M₂>2/θ.",
+  "quantifier_domain": "admissible-tuples",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use only the standard-simplex criterion at a level 0<θ≤1. The optimistic range may grant distribution conjectures without altering the functional."
+  ],
+  "evidence": [
+    "Maynard (2015) and Polymath (2014) in ref-maynard-polymath and bar-maynard-tao-m2. The conjecture in conj-generalized-elliott-halberstam changes the permitted progression estimates while leaving the standard-simplex quotient unchanged."
+  ],
+  "depends_on": [
+    "bar-maynard-tao-m2"
+  ],
+  "derived_from": [
+    "ref-maynard-polymath",
+    "conj-generalized-elliott-halberstam"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "admissible-tuples",
+    "Maynard",
+    "Tao",
+    "M2",
+    "bounded gaps",
+    "blocked",
+    "多维筛",
+    "小间隔"
+  ],
+  "status": "blocked",
+  "route_status": "blocked",
+  "barriers": "The exact supremum is 1.38593… . A result for k≥3 choosing some pair also lacks control of which pair occurs, and an infinite family of translates does not prescribe an even target.",
+  "next_steps": [
+    "For a new functional give its support, operator norm and positivity threshold.",
+    "Specify how the selected linear forms impose p+q=N at each fixed N before applying a tuple estimate."
+  ]
+}

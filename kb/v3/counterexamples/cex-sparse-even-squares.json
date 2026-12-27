@@ -1,0 +1,35 @@
+{
+  "id": "cex-sparse-even-squares",
+  "category": "counterexamples",
+  "kind": "counterexample",
+  "title": "Cesàro averages permit infinitely many exceptional even integers",
+  "summary": "Define success at 2n to be zero exactly at square indices n=k². The average tends to one with a power saving, yet 2k² fails for every positive k.",
+  "statement": "Let a(2n)=1−1_{n is a square} for n≥1. Then (1/M)∑_{n≤M} a(2n)=1−⌊√M⌋/M, whereas inf_{n≥M}a(2n)=0 for each M.",
+  "quantifier_domain": "average-over-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "counterexample",
+  "assumptions": [],
+  "evidence": [
+    "The number of failures through X is ⌊√⌊X/2⌋⌋. Restricting to targets ≥4 removes only the first failure.",
+    "For any B take n=(B+1)². For M≥Q² the exceptional proportion is ≤1/Q. Both assertions are formalized in lemma-sparse-square-exceptions.",
+    "Even O(log X) exceptions could persist by placing the failures at powers of two."
+  ],
+  "depends_on": [
+    "lemma-sparse-square-exceptions"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-even",
+    "Cesàro",
+    "exceptional set",
+    "pointwise",
+    "平均",
+    "逐偶数",
+    "稀疏例外"
+  ],
+  "target_claim": "If the fraction of unsuccessful even integers through X is O(X^(−1/2)), every sufficiently large even integer succeeds.",
+  "barriers": "The sequence is a logical countermodel to a quantifier change. It is independent of whether any even integer actually lacks a Goldbach pair."
+}

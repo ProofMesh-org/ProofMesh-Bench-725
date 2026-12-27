@@ -1,0 +1,51 @@
+{
+  "id": "tool-divisor-fibres",
+  "category": "tools",
+  "kind": "tool",
+  "title": "Divisor support audit · collisions and the coprime repair",
+  "summary": "Enumerate ordered factorizations n=dm. Group by the two radicals and retain the Liouville sign of d. Repeated prime powers can change the sign without changing either radical.",
+  "statement": "For each positive integer argument compute rad(d), rad(n/d) by trial division. List all groups of size >1 with signed triples (d,n/d,λ(d)). Also test whether a fixed rad(d) ever recurs among coprime splits.",
+  "quantifier_domain": "finite-divisors",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "Positional inputs override 8,24,30,72. At 24 the two pairs with radicals (2,6) are (2,12) and (4,6) with opposite signs.",
+    "At squarefree 30 all eight divisor pairs are coprime and all groups have size one."
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "lemma-mobius-sieve-bounds"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-divisors",
+    "radical",
+    "squarefree",
+    "divisor weights",
+    "Liouville",
+    "无平方支撑",
+    "整除型筛权"
+  ],
+  "barriers": "Runtime grows with the square root of the input per trial factorization. The default four integers are test cases. Uniqueness for coprime splits follows separately by assigning whole prime powers.",
+  "artifact_paths": [
+    "kb/v3/tools/divisor_fibres.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/tools/divisor_fibres.py": "b5af3bc004b6dd05303c8fe71cd024ce5f4df55cee48de6f8c5f2dc5bb20ff9b"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/tools/divisor_fibres.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 73,
+    "stdout_sha256": "1a5954c5848002d379e15b1b37fd36c20f38d842135ffdbe8a9290858f5959df",
+    "stdout": "[{\"collisions\": [{\"d_m_sign\": [[2, 4, -1], [4, 2, 1]], \"radicals\": [2, 2]}], \"coprime_splits\": 2, \"divisors\": 4, \"n\": 8}, {\"collisions\": [{\"d_m_sign\": [[2, 12, -1], [4, 6, 1]], \"radicals\": [2, 6]}, {\"d_m_sign\": [[6, 4, 1], [12, 2, -1]], \"radicals\": [6, 2]}], \"coprime_splits\": 4, \"divisors\": 8, \"n\": 24}, {\"collisions\": [], \"coprime_splits\": 8, \"divisors\": 8, \"n\": 30}, {\"collisions\": [{\"d_m_sign\": [[2, 36, -1], [4, 18, 1]], \"radicals\": [2, 6]}, {\"d_m_sign\": [[18, 4, -1], [36, 2, 1]], \"radicals\": [6, 2]}, {\"d_m_sign\": [[6, 12, 1], [12, 6, -1]], \"radicals\": [6, 6]}], \"coprime_splits\": 4, \"divisors\": 12, \"n\": 72}]\n"
+  }
+}

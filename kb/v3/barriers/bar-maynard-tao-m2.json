@@ -1,0 +1,41 @@
+{
+  "id": "bar-maynard-tao-m2",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Maynard–Tao multidimensional sieve · M₂=1.38593… < 2",
+  "summary": "For the standard simplex even a limiting distribution level one cannot meet the two-prime threshold with k=2. A bounded-gap conclusion also has different quantifiers from Goldbach.",
+  "statement": "On Δ₂={x,y≥0, x+y≤1} let I=∫F², J₁=∫₀¹(∫₀^{1−y}F(x,y)dx)²dy and J₂ the transposed integral. For real square-integrable F with I>0, sup(J₁+J₂)/I=M₂=1/(1−W(1/e)).",
+  "quantifier_domain": "admissible-tuples",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use the usual nonnegative standard-simplex weights and the sufficient criterion M_k>2m/θ for m+1 primes, with 0<θ≤1.",
+    "A fixed admissible tuple of shifts is translated by a single free integer. No enlargement of the variational region is assumed."
+  ],
+  "evidence": [
+    "Polymath (2014), Theorem 3.8 and Corollaries 6.3–6.4 in ref-maynard-polymath. The exact eigenvalue is the positive solution L>1 of 2L−1=L log(L/(L−1))."
+  ],
+  "depends_on": [
+    "ref-maynard-polymath"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "admissible-tuples",
+    "Maynard",
+    "Tao",
+    "M2",
+    "M₂",
+    "1.38593",
+    "twin primes",
+    "Goldbach",
+    "多维筛",
+    "孪生素数"
+  ],
+  "barriers": "For m=1 the threshold is at least 2. Even the elementary upper bound M₂≤2 log 2 is too small. Moreover, infinitely many successful translates of two shifts would not directly provide complements p,N−p for each fixed even N.",
+  "next_steps": [
+    "If modifying support or using a different positivity test, rederive its threshold and its permitted distribution estimates. State a separate transfer to fixed sums."
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "route-bilinear-dispersion",
+  "category": "routes",
+  "kind": "route",
+  "title": "Bilinear dispersion · a shifted Type II residual to test",
+  "summary": "Use an exact Vaughan split and test a signed residual after replacing Λ(N−rm) by a local density. This proposes a checkable extra estimate beyond divisor information.",
+  "statement": "Put U=V=⌊∛N⌋ and b=μ_{>U}*1. Vaughan’s identity is Λ=μ_{≤U}*log−μ_{≤U}*1*Λ_{≤V}+Λ_{≤V}+b*Λ_{>V}. Pair each term with Λ(N−n), 1≤n<N. Write A_N for the first three contributions and B_N=∑_{r>U,m>V,rm<N} b(r)Λ(m)Λ(N−rm).",
+  "quantifier_domain": "every-even-integer",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Choose a cutoff P≥2 before testing. Define W_P(t)=∏_{p≤P}((p/(p−1))·1_{p∤t}) and B₀ by replacing the last Λ in B_N by W_P. All primes and all ranges in the product and sum are fixed for each N.",
+    "Two unproved targets are A_N+B₀≥2cN and B_N−B₀≥−cN for one c>0 and every sufficiently large even N. Failure of this local model is a possible outcome."
+  ],
+  "evidence": [
+    "Vaughan (1977) in ref-goldbach-exceptions and the split in Polymath (2014), proof of Proposition 2.7. Integer dispersion loss is formalized in lemma-bilinear-dispersion.",
+    "If both margins hold, A_N+B_N≥cN and the contribution involving higher prime powers is o(N). The full Type II range must be covered, including boundary boxes intersecting rm=N."
+  ],
+  "depends_on": [
+    "prob-bilinear-type-i-ii-parity-break",
+    "bar-bombieri-asymptotic-sieve",
+    "lemma-bilinear-dispersion"
+  ],
+  "derived_from": [
+    "ref-goldbach-exceptions"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "every-even-integer",
+    "Type I",
+    "Type II",
+    "Vaughan identity",
+    "bilinear dispersion",
+    "parity breaking",
+    "open",
+    "双线性",
+    "离差"
+  ],
+  "status": "open",
+  "route_status": "open",
+  "barriers": "The identity follows from log=1*Λ and μ*1 equal to the convolution unit. For r>U one has b(r)=−∑_{d|r,d≤U}μ(d). Neither positivity of the proposed main term nor a one-sided bound for the centered form follows from the identity. Squaring too early can restore the diagonal loss.",
+  "next_steps": [
+    "Check the convolution identity exactly on small integers and log both margins separately while varying P.",
+    "List dyadic boxes and a summable loss per box. Test the proposed extra statistic on cex-paired-prime-powers before attributing a parity gain."
+  ]
+}
