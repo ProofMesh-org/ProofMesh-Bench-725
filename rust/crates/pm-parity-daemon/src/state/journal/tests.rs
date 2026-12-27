@@ -8,6 +8,9 @@ use crate::{resume_campaign, CampaignSpec};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
 struct Fixture {
     layout: StateLayout,
     payload: CheckpointPayload,
@@ -68,10 +71,27 @@ impl Fixture {
     }
 
     fn complete(&mut self, index: usize) {
+        self.commit_completion(index, "1".repeat(64));
+    }
+
+    fn complete_with_result(&mut self, index: usize) -> std::path::PathBuf {
+        let task = &self.payload.tasks[0];
+        let path = self.layout.resolve(&StateLayout::result_rel(
+            &task.task_id,
+            &task.subtasks[index].subtask_id,
+        ));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = format!(r#"{{"index":{index}}}"#);
+        fs::write(&path, &bytes).unwrap();
+        self.commit_completion(index, sha256_hex(bytes.as_bytes()));
+        path
+    }
+
+    fn commit_completion(&mut self, index: usize, digest: String) {
         let item = &mut self.payload.tasks[0].subtasks[index];
         item.state = STATUS_COMPLETED.into();
         item.result_rel_path = Some(StateLayout::result_rel("budget", &item.subtask_id));
-        item.result_sha256 = Some("1".repeat(64));
+        item.result_sha256 = Some(digest);
         item.completed_at_unix_ms = Some(1);
         self.writer
             .commit(
@@ -244,10 +264,137 @@ fn task_boundaries_restore_success_failure_skip_and_budget_across_segments() {
 }
 
 #[test]
+fn campaign_rejects_overlapping_writers_until_lock_is_released() {
+    use crate::{run_campaign, RunOptions};
+    let fixture = Fixture::new(1, 1);
+    let root = &fixture.layout.root;
+    let options = RunOptions {
+        max_seconds: 0,
+        max_memory_mb: 512,
+    };
+    let fresh = root.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    let run = || run_campaign(&fixture.layout.spec(), &fresh, &options);
+    let layout = StateLayout::new(&fresh);
+    let lock = layout.try_lock().unwrap();
+    let error = run().unwrap_err().message;
+    assert!(error.contains("already locked"), "{error}");
+    let error = resume_campaign(&fresh).unwrap_err().message;
+    assert!(error.contains("already locked"), "{error}");
+    drop(lock);
+    run().unwrap();
+
+    let lock = layout.try_lock().unwrap();
+    let error = resume_campaign(&fresh).unwrap_err().message;
+    assert!(error.contains("already locked"), "{error}");
+    drop(lock);
+    resume_campaign(&fresh).unwrap();
+}
+
+#[test]
+fn resume_rejects_damaged_committed_result_before_recovery() {
+    let mut fixture = Fixture::new(32, 32);
+    fixture.payload.tasks[0].state = STATUS_IN_PROGRESS.into();
+    for index in 0..31 {
+        fixture.complete_with_result(index);
+    }
+    let path = fixture.complete_with_result(31);
+    let layout = &fixture.layout;
+    let original = fs::read(&path).unwrap();
+    fs::write(layout.events(), br#"{"event":"subtask_comp"#).unwrap();
+    let checkpoint = fs::read(layout.checkpoint()).unwrap();
+    let journal = fs::read(layout.journal()).unwrap();
+    let events = fs::read(layout.events()).unwrap();
+    let assert_rejected = |reason: &str| {
+        let error = resume_campaign(&layout.root).unwrap_err().message;
+        assert!(error.contains("tasks/budget/item-000031.json"), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read(layout.checkpoint()).unwrap(), checkpoint);
+        assert_eq!(fs::read(layout.journal()).unwrap(), journal);
+        assert_eq!(fs::read(layout.events()).unwrap(), events);
+        assert!(!layout.hashes().exists());
+        assert!(!layout.report().exists());
+        assert!(!layout.root.join("requests").exists());
+    };
+
+    fs::remove_file(&path).unwrap();
+    assert_rejected("integrity");
+    fs::create_dir(&path).unwrap();
+    assert_rejected("regular file");
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, &original[..original.len() - 1]).unwrap();
+    assert_rejected("digest mismatch");
+    fs::write(&path, &original).unwrap();
+    assert_eq!(resume_campaign(&layout.root).unwrap().promotion_requests, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_rejects_task_directory_symlinks_before_recovery() {
+    fn assert_rejected(replace_tasks_dir: bool) {
+        let mut fixture = Fixture::new(32, 32);
+        let result = fixture.complete_with_result(0);
+        let layout = &fixture.layout;
+        let result_bytes = fs::read(&result).unwrap();
+        let checkpoint = fs::read(layout.checkpoint()).unwrap();
+        let journal = fs::read(layout.journal()).unwrap();
+        fs::write(layout.events(), b"recovery sentinel\n").unwrap();
+        let events = fs::read(layout.events()).unwrap();
+        let external = layout.root.with_extension("external");
+        fs::create_dir_all(&external).unwrap();
+
+        if replace_tasks_dir {
+            let external_task = external.join("budget");
+            fs::create_dir_all(&external_task).unwrap();
+            fs::write(external_task.join("item-000000.json"), &result_bytes).unwrap();
+            fs::remove_dir_all(layout.root.join("tasks")).unwrap();
+            symlink(&external, layout.root.join("tasks")).unwrap();
+        } else {
+            let external_result = external.join("item-000000.json");
+            fs::write(&external_result, &result_bytes).unwrap();
+            fs::remove_dir_all(layout.task_dir("budget")).unwrap();
+            symlink(&external, layout.task_dir("budget")).unwrap();
+        }
+
+        let error = resume_campaign(&layout.root).unwrap_err().message;
+        assert!(error.contains("integrity"), "{error}");
+        assert_eq!(fs::read(layout.checkpoint()).unwrap(), checkpoint);
+        assert_eq!(fs::read(layout.journal()).unwrap(), journal);
+        assert_eq!(fs::read(layout.events()).unwrap(), events);
+        assert!(!layout.hashes().exists());
+        assert!(!layout.report().exists());
+        assert!(!layout.root.join("requests").exists());
+
+        fs::remove_dir_all(external).unwrap();
+    }
+
+    assert_rejected(true);
+    assert_rejected(false);
+}
+
+#[test]
+fn resume_checks_committed_results_of_terminal_tasks() {
+    let mut fixture = Fixture::new(1, 1);
+    let path = fixture.complete_with_result(0);
+    fixture.payload.tasks[0].state = STATUS_COMPLETED.into();
+    fixture.payload.refresh_counters();
+    let layout = &fixture.layout;
+    layout.persist_checkpoint(&fixture.payload).unwrap();
+    let checkpoint = fs::read(layout.checkpoint()).unwrap();
+    fs::write(path, br#"{"index":9}"#).unwrap();
+
+    let error = resume_campaign(&layout.root).unwrap_err().message;
+    assert!(error.contains("digest mismatch"), "{error}");
+    assert_eq!(fs::read(layout.checkpoint()).unwrap(), checkpoint);
+    assert!(!layout.events().exists());
+    assert!(!layout.hashes().exists());
+}
+
+#[test]
 fn resume_repairs_events_once_without_charging_or_restarting_committed_items() {
     let mut fixture = Fixture::new(32, 2);
     fixture.payload.tasks[0].state = STATUS_IN_PROGRESS.into();
-    fixture.complete(0);
+    fixture.complete_with_result(0);
     append_event(
         &fixture.layout,
         json!({
@@ -255,7 +402,7 @@ fn resume_repairs_events_once_without_charging_or_restarting_committed_items() {
         }),
     )
     .unwrap();
-    fixture.complete(1);
+    fixture.complete_with_result(1);
     File::options()
         .append(true)
         .open(fixture.layout.events())
