@@ -13,12 +13,20 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 MAX_DELIVERY_CONTENT_BYTES = 65_536
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -165,6 +173,47 @@ def is_statement_false_note(note: str) -> bool:
     return note == "STATEMENT_FALSE" or note.startswith("STATEMENT_FALSE:")
 
 
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """Lock a stable sibling inode, never the file being atomically replaced."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is not None:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            # Closing releases flock. Unlinking here would split waiting writers
+            # across the old inode and a newly created one.
+            os.close(fd)
+        return
+
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"lock still held: {path.name}") from None
+            time.sleep(0.025)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        path.unlink()
+
+
+def sync_directory(path: Path) -> None:
+    """Persist the renamed directory entry on systems with directory handles."""
+    if hasattr(os, "O_DIRECTORY"):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
@@ -175,6 +224,7 @@ def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        sync_directory(path.parent)
     except Exception:
         try:
             os.unlink(tmp)
@@ -635,15 +685,25 @@ class PMBridgeClient:
 
     def load_outbox(self, project_id: str, work_id: str, request_id: str) -> dict[str, Any] | None:
         """Read a prior attempt without rotating its key or modifying the outbox."""
-        if self.outbox_dir is None:
+        if self.dry_run or self.outbox_dir is None:
             return None
         path = self._outbox_path(project_id, work_id, request_id)
         if not path.is_file():
             return None
         record = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+        if (
+            not isinstance(record, dict)
+            or not isinstance(record.get("payload"), dict)
+            or (record.get("project_id"), record.get("work_id"), record.get("request_id"))
+            != (project_id, work_id, request_id)
+        ):
             raise BridgeError("invalid outbox record", error_code="invalid_record")
         return record
+
+    def _outbox_lock(self, project_id: str, work_id: str, request_id: str):
+        if self.dry_run or self.outbox_dir is None:
+            return nullcontext()
+        return file_lock(self._outbox_path(project_id, work_id, request_id).with_suffix(".lock"))
 
     def prepare_delivery(
         self,
@@ -654,61 +714,76 @@ class PMBridgeClient:
         lease_epoch: int,
         request_id: str,
         kind: str,
-        config_sha256: str,
+        config_sha256: str | None = None,
         evidence_level: str,
-        content_text: str,
+        content_text: str | None = None,
         input_fingerprint: str | None = None,
+        encode: Callable[[dict[str, Any] | None], tuple[str, str, str]] | None = None,
     ) -> dict[str, Any]:
-        """Validate delivery invariants and atomically persist pre-send outbox record."""
+        """Reserve a request key. Dynamic content is encoded under its file lock.
+
+        The encoder may reuse the timestamp of the winning attempt. Its result
+        must still compare equal to the entire original payload on every retry.
+        """
         _validate_id("project_id", project_id)
         _validate_id("work_id", work_id)
         _validate_id("request_id", request_id)
         _validate_protocol_id("kind", kind)
         _validate_protocol_id("evidence_level", evidence_level)
-        if not SHA256_RE.match(config_sha256):
-            raise BridgeError(f"config_sha256 must be 64 lowercase hex chars: {config_sha256!r}")
-        normalized = content_text.replace("\r\n", "\n")
-        if not normalized.endswith("\n"):
-            normalized += "\n"
-        content_bytes = normalized.encode("utf-8")
-        if len(content_bytes) > MAX_DELIVERY_CONTENT_BYTES:
-            raise BridgeError(
-                f"delivery content {len(content_bytes)} bytes exceeds {MAX_DELIVERY_CONTENT_BYTES}"
-            )
-        content_sha256 = _sha256_hex(content_bytes)
-        fp = input_fingerprint or f"sha256:{config_sha256}"
-
-        record = {
-            "schema_version": 1,
-            "state": "prepared",
-            "project_id": project_id,
-            "work_id": work_id,
-            "request_id": request_id,
-            "expected_content_sha256": content_sha256,
-            "payload": {
-                "work_version": work_version,
-                "lease_epoch": lease_epoch,
-                "request_id": request_id,
-                "kind": kind,
-                "input_fingerprint": fp,
-                "config_sha256": config_sha256,
-                "evidence_level": evidence_level,
-                "content": normalized,
-            },
-            "receipt": None,
-        }
-
-        if self.outbox_dir is not None:
+        with self._outbox_lock(project_id, work_id, request_id):
             existing = self.load_outbox(project_id, work_id, request_id)
-            if existing is not None:
-                if existing.get("payload") != record["payload"]:
-                    raise BridgeError(
-                        f"local outbox conflict for request_id={request_id!r}; refuse to rotate key",
-                        error_code="request_id_conflict",
-                    )
-                return existing
-            _atomic_write_json(self._outbox_path(project_id, work_id, request_id), record)
-        return record
+            if encode is not None:
+                if config_sha256 is not None or content_text is not None or input_fingerprint is not None:
+                    raise BridgeError("supply either encode or explicit content", error_code="invalid_record")
+                content_text, config_sha256, input_fingerprint = encode(existing)
+            if not isinstance(config_sha256, str) or not SHA256_RE.match(config_sha256):
+                raise BridgeError(f"config_sha256 must be 64 lowercase hex chars: {config_sha256!r}")
+            if not isinstance(content_text, str):
+                raise BridgeError("missing delivery content", error_code="invalid_record")
+            normalized = content_text.replace("\r\n", "\n")
+            if not normalized.endswith("\n"):
+                normalized += "\n"
+            content_bytes = normalized.encode("utf-8")
+            if len(content_bytes) > MAX_DELIVERY_CONTENT_BYTES:
+                raise BridgeError(f"delivery content {len(content_bytes)} bytes exceeds {MAX_DELIVERY_CONTENT_BYTES}")
+            content_sha256 = _sha256_hex(content_bytes)
+            fp = input_fingerprint or f"sha256:{config_sha256}"
+
+            record = {
+                "schema_version": 1,
+                "state": "prepared",
+                "project_id": project_id,
+                "work_id": work_id,
+                "request_id": request_id,
+                "expected_content_sha256": content_sha256,
+                "payload": {
+                    "work_version": work_version,
+                    "lease_epoch": lease_epoch,
+                    "request_id": request_id,
+                    "kind": kind,
+                    "input_fingerprint": fp,
+                    "config_sha256": config_sha256,
+                    "evidence_level": evidence_level,
+                    "content": normalized,
+                },
+                "receipt": None,
+            }
+
+            if encode is not None:
+                record["generated_content"] = True
+            if self.outbox_dir is not None and not self.dry_run:
+                if existing is not None:
+                    if (
+                        existing["payload"] != record["payload"]
+                        or existing.get("expected_content_sha256") != content_sha256
+                    ):
+                        raise BridgeError(
+                            f"local outbox conflict for request_id={request_id!r}; refuse to rotate key",
+                            error_code="request_id_conflict",
+                        )
+                    return existing
+                _atomic_write_json(self._outbox_path(project_id, work_id, request_id), record)
+            return record
 
     def submit_delivery(self, record: dict[str, Any]) -> dict[str, Any]:
         """Submit or idempotently replay a prepared outbox record."""
@@ -741,7 +816,11 @@ class PMBridgeClient:
             updated["state"] = "submitted"
             updated["receipt"] = resp
             if self.outbox_dir is not None:
-                _atomic_write_json(self._outbox_path(project_id, work_id, request_id), updated)
+                with self._outbox_lock(project_id, work_id, request_id):
+                    existing = self.load_outbox(project_id, work_id, request_id)
+                    if existing is not None and existing["payload"] != payload:
+                        raise BridgeError("outbox changed during submit", error_code="request_id_conflict")
+                    _atomic_write_json(self._outbox_path(project_id, work_id, request_id), updated)
         return resp
 
     def list_deliveries(
@@ -779,6 +858,8 @@ class PMBridgeClient:
         """非作者独立复核；statement_false=True 时自动补齐 `STATEMENT_FALSE:` 保留前缀。"""
         _validate_id("project_id", project_id)
         _validate_id("delivery_id", delivery_id)
+        if type(statement_false) is not bool:
+            raise BridgeError("statement_false must be boolean", error_code="invalid_project_request")
         if reviewer_id == author_id:
             raise BridgeError("self-review forbidden", error_code="self_review_forbidden")
         if decision not in ("accepted", "needs_revision"):
@@ -839,7 +920,7 @@ class PMBridgeClient:
         _validate_id("entry_id", entry_id)
         return self._request("GET", f"/{project_id}/knowledge/{entry_id}")
 
-    def record_knowledge(
+    def prepare_knowledge(
         self,
         *,
         project_id: str,
@@ -850,7 +931,7 @@ class PMBridgeClient:
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """写入 ProofMesh 项目通用知识条目（POST /api/v4/projects/{p}/knowledge）。"""
+        """Validate exactly the body that will be submitted, without a request."""
         _validate_id("project_id", project_id)
         _validate_id("entry_id", entry_id)
         _validate_protocol_id("kind", kind)
@@ -858,6 +939,8 @@ class PMBridgeClient:
             raise BridgeError("kind exceeds 64 chars", error_code="invalid_project_request")
         _validate_text("title", title, MAX_KNOWLEDGE_TITLE_BYTES)
         _validate_text("content", content, MAX_KNOWLEDGE_CONTENT_BYTES)
+        if tags is not None and not isinstance(tags, list):
+            raise BridgeError("tags must be an array", error_code="invalid_project_request")
         tag_list = list(tags or [])
         if len(tag_list) > MAX_KNOWLEDGE_TAGS:
             raise BridgeError(f"tags exceeds {MAX_KNOWLEDGE_TAGS} items", error_code="invalid_project_request")
@@ -867,18 +950,22 @@ class PMBridgeClient:
         if not isinstance(meta_obj, dict):
             raise BridgeError("metadata must be a JSON object", error_code="invalid_project_request")
         _assert_no_nul_json(meta_obj, "metadata")
-        return self._request(
-            "POST",
-            f"/{project_id}/knowledge",
-            body={
-                "entry_id": entry_id,
-                "kind": kind,
-                "title": title,
-                "content": content,
-                "tags": tag_list,
-                "metadata": meta_obj,
-            },
-        )
+        body = {
+            "entry_id": entry_id,
+            "kind": kind,
+            "title": title,
+            "content": content,
+            "tags": tag_list,
+            "metadata": meta_obj,
+        }
+        if len(json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 128 * 1024:
+            raise BridgeError("knowledge request exceeds 128 KiB", error_code="invalid_project_request")
+        return body
+
+    def record_knowledge(self, *, project_id: str, **entry: Any) -> dict[str, Any]:
+        """写入 ProofMesh 项目通用知识条目（POST /api/v4/projects/{p}/knowledge）。"""
+        body = self.prepare_knowledge(project_id=project_id, **entry)
+        return self._request("POST", f"/{project_id}/knowledge", body=body)
 
     def acquire_dispatch_guard(
         self,

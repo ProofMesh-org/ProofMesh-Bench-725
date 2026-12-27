@@ -8,7 +8,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -19,6 +22,7 @@ _PM_BRIDGE_DIR = Path(__file__).resolve().parents[1] / "pm-bridge"
 if str(_PM_BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(_PM_BRIDGE_DIR))
 
+import client as pm_bridge
 import local_contract  # noqa: E402
 
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
@@ -60,6 +64,93 @@ def verify_lean_source(
     res["command"] = cmd
     res["declaration"] = declaration
     return res
+
+
+def verify_host_leaf(
+    pm: pm_bridge.PMBridgeClient,
+    delivery: dict[str, Any],
+    *,
+    command: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Recheck a Host-verified named root leaf using only frozen v4 inputs.
+
+    If the Host has no trusted L1 pass, or this client cannot reproduce its
+    assembly, the review must remain a human review. No caller receipt is used.
+    """
+    if (
+        pm.dry_run
+        or delivery.get("verification_status") != "verified"
+        or delivery.get("bench_id") != "lean4-proof"
+        or delivery.get("kind") != "leaf_proof"
+        or ("outcome" in delivery and delivery["outcome"] != "passed")
+    ):
+        return None
+    try:
+        content = delivery["content"]
+        if hashlib.sha256(content.encode("utf-8")).hexdigest() != delivery["content_sha256"]:
+            return None
+        doc = json.loads(content)
+        work = pm.get_work(delivery["project_id"], delivery["work_id"])
+        if not isinstance(doc, dict) or not isinstance(work, dict):
+            return None
+        if (
+            any(
+                work[k] != delivery[k]
+                for k in ("project_id", "work_id", "delivery_id", "bench_id", "manifest_version", "lease_epoch")
+            )
+            or work["work_version"] != delivery["version"]
+            or work["kind"] != "theorem_node"
+            or work["verification_status"] != "verified"
+            or work["manifest"]["bench_id"] != delivery["bench_id"]
+            or work["manifest"]["version"] != delivery["manifest_version"]
+            or work["manifest"]["delivery_kinds"]["leaf_proof"]["auto_verify_capability"] != "lean4:l1"
+            or doc["delivery_kind"] != "leaf_proof"
+        ):
+            return None
+        spec = work["spec"]
+        statement, imports, proof = spec["frozen_statement"], spec["imports"], doc["proof_body"]
+        # The Host uses a different namespace/contract for goal, helpers and
+        # prelude-bearing leaves. Do not guess at their assembled source.
+        name = re.match(r"theorem ([A-Za-z_][A-Za-z0-9_'.]*)\s", statement)
+        if (
+            not name
+            or name[1] == "goal"
+            or statement != statement.strip()
+            or any(s in statement for s in ("--", "/-", "\r", "\n", ":="))
+            or spec.get("shared_prelude")
+            or doc.get("helpers")
+            or doc.get("frozen_statement", statement) != statement
+            or doc.get("imports", imports) != imports
+            or not isinstance(imports, list)
+            or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'.]*", m) for m in imports)
+            or not isinstance(proof, str)
+            or not proof.strip()
+        ):
+            return None
+        header = "".join(f"import {module}\n" for module in sorted(set(imports)))
+        body = proof.replace("@[simp]", "@[local simp]")
+        indented = "\n".join("  " + line if line else "" for line in body.split("\n"))
+        source = f"{header}section\n{statement} :=\n{indented}"
+        source += "end\n" if source.endswith("\n") else "\nend\n"
+        result = verify_lean_source(source, declaration=name[1], command=command)
+    except (KeyError, TypeError, ValueError, OSError, pm_bridge.BridgeError):
+        return None
+    axioms = result.get("axioms")
+    if (
+        result.get("status") != "kernel_checked"
+        or result.get("exit_code") != 0
+        or not isinstance(axioms, list)
+        or any(ax not in local_contract.AXIOMS for ax in axioms)
+    ):
+        return None
+    result.pop("command", None)
+    result.update(
+        source_sha256=hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        content_sha256=delivery["content_sha256"],
+        delivery_id=delivery["delivery_id"],
+        version=delivery["version"],
+    )
+    return result
 
 
 def three_way_replay(

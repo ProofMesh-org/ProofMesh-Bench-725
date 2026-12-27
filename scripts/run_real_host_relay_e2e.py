@@ -437,13 +437,35 @@ class Stack:
 
 
 @contextmanager
+def _fixture_signals():
+    """Unwind the live stack on termination even when unittest imported it."""
+    interrupted = False
+
+    def interrupt(signum, frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    with ExitStack() as restore:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(sig, interrupt)
+            restore.callback(signal.signal, sig, previous)
+        yield
+
+
+@contextmanager
 def live_stack():
     pg = local_pg16()
     if not pg:
         raise RuntimeError("Need a local Podman/Docker postgres:16 image")
     scratch = Path(os.environ.get("PM_RELAY_SCRATCH", Path.home() / ".cache/pm725-relay")).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="relay-", dir=scratch) as folder, ExitStack() as resources:
+    with (
+        _fixture_signals(),
+        tempfile.TemporaryDirectory(prefix="relay-", dir=scratch) as folder,
+        ExitStack() as resources,
+    ):
         stack = Stack(Path(folder), resources, pg)
         stack.start()
         yield stack
@@ -646,7 +668,11 @@ class Agent:
         if decision == "needs_revision":
             state = "refuted" if note.startswith("STATEMENT_FALSE:") else "draft"
         else:
-            state = "verified" if lean else "reviewed"
+            state = (
+                "verified"
+                if delivery["bench_id"] == LEAN and self.delivery(delivery)["verification_status"] == "verified"
+                else "reviewed"
+            )
         path = Path(out["promoted_path"])
         category = {"refuted": "barriers", "draft": "_drafts"}.get(state, original["category"])
         check(
@@ -666,13 +692,18 @@ class Agent:
 
 
 @contextmanager
-def lose_ack(stack):
-    """Forward to the real Host. Drop the successful delivery response at the TCP boundary."""
+def lose_ack(stack, suffix="/deliveries", *, before_forward=False):
+    """Drop a POST connection before forwarding or after the real Host committed."""
     lost = {}
 
     class Forwarder(http.server.BaseHTTPRequestHandler):
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            target = self.command == "POST" and self.path.endswith(suffix)
+            if target and before_forward:
+                lost.update(payload=json.loads(body), files=list(stack.kb.rglob("*.json")))
+                self.close_connection = True
+                return
             conn = http.client.HTTPConnection(LOOPBACK, stack.port, timeout=10)
             try:
                 conn.request(
@@ -685,7 +716,7 @@ def lose_ack(stack):
                 raw = response.read()
             finally:
                 conn.close()
-            if self.path.endswith("/deliveries") and response.status == 200:
+            if target and response.status == 200:
                 lost.update(receipt=json.loads(raw), payload=json.loads(body), files=list(stack.kb.rglob("*.json")))
                 self.close_connection = True
                 return
@@ -803,7 +834,7 @@ def first_leg(stack, seconds):
         check(len(stack.admin.list_deliveries(PROJECT)["items"]) == 1, "duplicate replay")
         draft = stack.kb / "_drafts/roughsurvey.json"
         check(list(stack.kb.rglob("*.json")) == [draft], "A escaped draft isolation")
-        check(read(draft) == dict(original, pm_delivery_receipt=receipt), "draft differs from PM")
+        check(read(draft) == dict(original, pm_delivery_receipt=receipt, _pm_draft_format=2), "draft differs from PM")
         retry.call("atlas_refresh")
         check(
             not retry.hit("roughsurvey") and not retry.hit("roughsurvey", include_drafts=True), "Atlas indexed a draft"
@@ -1099,7 +1130,7 @@ def research(stack, c, first):
     return revision
 
 
-def trusted_receipt(stack, delivery, source):
+def trusted_receipt(stack, delivery, source, *, expected_outcome="passed"):
     """Correlate the Host's actual v4 delivery and trusted L1 request (different hashes)."""
     delivery_id = uuid.UUID(delivery["delivery_id"])
     query = f"""
@@ -1118,11 +1149,13 @@ def trusted_receipt(stack, delivery, source):
     matches(before, state="dispatched", status="unverified", receipt=None)
     run([stack.worker, "--service-once"], cwd=stack.root, env=stack.worker_env)
     row = until(lambda: changed("dispatched"), "Host signed L1 reconciliation")
+    check(expected_outcome in ("passed", "failed"), "invalid expected outcome")
+    passed = expected_outcome == "passed"
     matches(
         row,
         state="completed",
-        status="verified",
-        outcome="passed",
+        status="verified" if passed else "unverified",
+        outcome=expected_outcome,
         delivery_sha=delivery["content_sha256"],
         source_sha=digest(source),
     )
@@ -1143,13 +1176,21 @@ def trusted_receipt(stack, delivery, source):
         content_sha256=digest(source),
     )
     receipt = row["receipt"]
-    matches(receipt, **request, worker_id="relay-l1", trusted=True, outcome="passed", failure_class=None)
+    matches(
+        receipt,
+        **request,
+        worker_id="relay-l1",
+        trusted=True,
+        outcome=expected_outcome,
+        failure_class=None if passed else "proof_rejected",
+    )
     check(receipt["epoch"] > 0 and receipt["attempt"] > 0 and receipt["lease_id"], "missing worker lease")
     emit(
         "trusted L1",
         **request,
         delivery_sha256=row["delivery_sha"],
         worker_ms=row["receipt"]["elapsed_ms"],
+        outcome=row["outcome"],
         verification_status=row["status"],
     )
 
@@ -1192,7 +1233,16 @@ def verify_leaf(stack, c, name):
     receipt.pop("command")
     receipt["source_sha256"] = digest(source)
     promoted = c.review(delivery, "Independent replay of the frozen strict bound.", lean=receipt)
-    matches(promoted["review"]["lean_receipt"], **receipt)
+    # The promotion performs its own kernel run. Its measured duration can differ.
+    checked = promoted["review"]["lean_receipt"]
+    check_kernel(checked, "roughSquare")
+    matches(
+        checked,
+        **pointer(delivery),
+        content_sha256=delivery["content_sha256"],
+        source_sha256=receipt["source_sha256"],
+        axioms=receipt["axioms"],
+    )
     matches(c.hit(name, unconditional_only=True), trust_state="verified", needs_recheck=False)
     return work, delivery
 
@@ -1552,5 +1602,4 @@ def main():
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
     main()

@@ -185,9 +185,8 @@ def main(argv: list[str] | None = None) -> int:
             request_id=args.request_id,
         )
         # 安全顺序：先提交 ProofMesh 成功后落盘 `_drafts/`，严禁未复核写入正式 `kb/v3/` 或 `/knowledge`。
-        receipt = pm.submit_delivery(rec)
-        draft_path = handoff.save_draft(args.kb_v3_root, args.entry_id, delivery_receipt=receipt)
-        _print_json({"ok": True, "trust_state": "draft", "draft_path": str(draft_path), "receipt": receipt})
+        receipt, path = handoff.submit_pm_delivery(pm, rec, args.kb_v3_root)
+        _print_json({"ok": True, "trust_state": "draft", "draft_path": str(path) if path else None, "receipt": receipt})
         return 0
 
     if args.cmd == "review":
