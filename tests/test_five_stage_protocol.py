@@ -3,6 +3,7 @@
 import json
 import math
 import re
+import statistics
 import sys
 import tempfile
 import threading
@@ -332,8 +333,90 @@ class FiveStageProtocolTests(unittest.TestCase):
         self.assertIn("对每条声称必需的依赖逐一做删除、廉价替代与独立重做", body)
         self.assert_scoring_policy(body)
 
+    def assert_screening_ledger(self, body):
+        ledger = body.partition("## 单棒预筛记录")[2].partition("\n## ")[0]
+        for term in ("公开冻结暂停（HOLD）", "0/7", "2026-12-27/28", "`gpt-6.3-astra`",
+                     "`fast`", "`high`", "900 秒", "完整 30 分钟筛选"):
+            self.assertIn(term, ledger)
+        rows = [line.strip("|").split(" | ") for line in ledger.splitlines()
+                if line.startswith("| M4-")]
+        times = ["117.6", "265.4", "183.6", "231.2", "317.0", "273.9", "83.1"]
+        expected = [
+            [f"M4-{i:02}", "Wave 3 pilot only" if i in (5, 6) else "Wave 4 full",
+             seconds, "PASS", "`DEMOTE_TO_CALIBRATION`"]
+            for i, seconds in enumerate(times, 1)
+        ]
+        self.assertEqual([[cell.strip() for cell in row] for row in rows], expected)
+        full = [float(row[2]) for row in expected if row[1] == "Wave 4 full"]
+        self.assertIn(f"完整题面的中位数为 **{statistics.median(full):.1f} 秒**", ledger)
+        self.assertIn(f"描述性中位数为 **{statistics.median(map(float, times)):.1f} 秒**", ledger)
+        pool = body.partition("## 校准池")[2].partition("\n## ")[0]
+        self.assertIn("全部退出计分", pool)
+        self.assertEqual(re.findall(r"^### (M4-\d+) ", pool, re.M), [row[0] for row in expected])
+
+    def assert_candidate_registry(self, body):
+        registry = body.partition("## 计分题候选")[2].partition("\n## ")[0]
+        for term in ("三题均待筛选", "完整 30 分钟隔离单棒基线", "仍需至少四道合格新题",
+                     "Lean 4.36.0", "`#print axioms solution`", "`propext`", "`Classical.choice`",
+                     "`Quot.sound`", "`native_decide`", "`Lean.ofReduceBool`", "三路重放"):
+            self.assertIn(term, registry)
+        # Pin public module bytes and the runner statement without its transport newline.
+        rows = re.findall(r"^\| (R\d+) \| `(\w+)` \| `([a-f0-9]{64})` \| `([a-f0-9]{64})` \|$",
+                          registry, re.M)
+        self.assertEqual(rows, [
+            ("R1", "selberg_reflected",
+             "1c375881f70fbd81baaffdbed4860a4db44eab9693d1b1e2ca530208abcaf930",
+             "4fc2d0d1b3694675688ac580232c0e68d883d619bcd14248509e57b8d1705f51"),
+            ("R2", "vaughan_reflection",
+             "9a0514843efaa5fc1baf8ce08f9b3dd3746fbe6ba1d69665b6d2d71d6803a912",
+             "e8e8acaa7e4e1b9bdc8ce46eb6ffd7b5854d96d50554ff86fad03a539f27999f"),
+            ("R3", "moment_certificates",
+             "753ce3b8637681343e9b41c8d28e8ffdbb5a746f073a2aa84356a8574455baa6",
+             "446f46bef2f68336662e4ce42ed42b7f5a7a61369e95eecc90cb9546394b60a6"),
+        ])
+        components = {
+            "R1": "LocalCount Invert Diagonal Minimum Truncation FullSupport PrimeConsumer",
+            "R2": "Arithmetic Powers Vaughan Hyperbola GramIdentity Consumer",
+            "R3": "Windows Duality OrbitRank Recovery Bridge Extremal Uniform Boundaries Flat Joint",
+        }
+        domains = {
+            "R1": ("向下封闭", "无须对最小公倍数封闭", r"$0<|B_p|<p$", "含空块"),
+            "R2": (r"$w,f:\mathbb N\to\mathbb Z$", "$N=0$", r"db\le N", r"$\text{energy}<T^2$"),
+            "R3": (r"$J\in\mathbb N$", "质量列 $(1,1,0)$ 容差为零", "$r(n)$ 为整数", "仅在 X 上要求正余量"),
+        }
+        sections = re.findall(r"^### (R\d+) .*?\n(.*?)(?=^### |\Z)", registry, re.M | re.S)
+        self.assertEqual([key for key, _ in sections], list(components))
+        for key, section in sections:
+            for field in ("**域**", "**接力**", "**消费者**", f"`theorem solution : {key}.Target`"):
+                self.assertIn(field, section)
+            for term in domains[key]:
+                self.assertIn(term, section)
+            for component in components[key].split():
+                self.assertIn(f"`{component}`", section)
+
+    def test_pre_freeze_screening_and_replacements(self):
+        body = read(MATRIX)
+        self.assert_screening_ledger(body)
+        self.assert_candidate_registry(body)
+        for check, original, invalid in [
+            (self.assert_screening_ledger, "Wave 3 pilot only", "Wave 4 full"),
+            (self.assert_screening_ledger, "117.6", "117.7"),
+            (self.assert_screening_ledger, "DEMOTE_TO_CALIBRATION", "PASS_SCREENING"),
+            (self.assert_screening_ledger, "公开冻结暂停（HOLD）", "已冻结"),
+            (self.assert_candidate_registry, "三题均待筛选", "三题均通过"),
+            (self.assert_candidate_registry, "1c375881", "0c375881"),
+            (self.assert_candidate_registry, "`GramIdentity`", ""),
+            (self.assert_candidate_registry, "无须对最小公倍数封闭", "须对最小公倍数封闭"),
+            (self.assert_candidate_registry, "solution : R3.Target", "solution : True"),
+        ]:
+            with self.subTest(mutation=original):
+                mutated = body.replace(original, invalid, 1)
+                self.assertNotEqual(mutated, body)
+                with self.assertRaises(AssertionError):
+                    check(mutated)
+
     def test_calibration_cancellation_and_overlap_witnesses(self):
-        calibration = read(MATRIX).partition("## 校准与回归")[2].partition("## 计分题")[0]
+        calibration = read(MATRIX).partition("## 校准与回归")[2].partition("## 校准池")[0]
         self.assertIn("$w_2=-2$", calibration)
         weights = {1: 1, 2: -2}
         bucket = [weights[d] * weights[e] for d in weights for e in weights if math.lcm(d, e) == 2]
