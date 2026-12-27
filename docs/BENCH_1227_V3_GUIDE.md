@@ -32,9 +32,11 @@ python contracts/bench-1227/workbench_cli.py bind --project alpha --dry-run
 确认输出无误后去掉 `--dry-run` 正式绑定。
 
 ### 3. 编译并启动 Rust 常驻检索引擎 `pm-atlas`
+下例中的 `<toolchain-bin>` 和 `<repo-root>` 分别替换为本机工具链目录和仓库根目录。
+
 Windows 本机需使用 `gnu` 工具链 + ASCII `CARGO_TARGET_DIR`（避免 `hermes/git/usr/bin/link.exe` 冲突与非 ASCII 路径报错）：
 ```powershell
-$env:PATH = "d:\哥德巴赫\scratch\w64devkit\bin;" + $env:PATH
+$env:PATH = "<toolchain-bin>;" + $env:PATH
 $env:CARGO_TARGET_DIR = "$env:TEMP\pm725_v3_target"
 cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.toml -p pm-atlas
 ```
@@ -44,18 +46,18 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 - **仅回环 HTTP（拒绝非 `127.0.0.1` / `[::1]` 地址）**：
   `pm-atlas serve --kb-root kb/v3 --http 127.0.0.1:18790`
 
-### 4. Agent MCP 接入配置示例（7 个轻量核心工具）
+### 4. Agent MCP 接入配置示例（10 个轻量核心工具）
 ```json
 {
   "mcpServers": {
     "proofmesh-research-1227": {
       "command": "python",
-      "args": ["d:/哥德巴赫/scratch/pm725_work_fixes/contracts/bench-1227/mcp_server.py"],
+      "args": ["<repo-root>/contracts/bench-1227/mcp_server.py"],
       "env": {
         "PM_BASE_URL": "https://<proofmesh-host>",
         "PM_TOKEN": "<member-bearer-token>",
-        "PM1227_KB_V3_ROOT": "d:/哥德巴赫/scratch/pm725_work_fixes/kb/v3",
-        "PM1227_TELEMETRY_PATH": "d:/哥德巴赫/scratch/pm725_work_fixes/.pm1227_telemetry_calls.jsonl"
+        "PM1227_KB_V3_ROOT": "<repo-root>/kb/v3",
+        "PM1227_TELEMETRY_PATH": "<repo-root>/.pm1227_telemetry_calls.jsonl"
       }
     }
   }
@@ -73,6 +75,10 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 8. `pm1227_pm_submit_handoff` — 校验 6 字段交接单（强制 `draft`），**先提交 ProofMesh 成功后落盘 `kb/v3/_drafts/`**，严禁未复核写入正式知识库
 9. `pm1227_pm_review` — 非作者独立复核；传入 `entry_id` 时按复核/Lean 标准公理回执晋级为 `reviewed` / `verified` / `refuted` 入正式 `kb/v3/`
 10. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 180s）或三路重放依赖归因
+
+Lean 命令依次取显式参数、`LEAN_COMMAND`（完整命令，如 `lake env lean --stdin`）、`PM_LEAN_BIN`（可执行文件路径，可含空格）和 `PATH` 中的 `lean`。后两项自动附加 `--stdin`。未找到时返回 `unverified` 和 `lean_missing`，不启动子进程。
+
+三路重放只在删除单个声明、缺名诊断位于目标声明内、且 Lean 确认目标类型或证明项直接引用该常量时归因。未提供替代时，`verified_irreplaceable` 仅确认这次直接依赖，不能排除其他证明。提供的替代通过核验才返回 `replaceable_wrapper`。替代失败、删除诊断截断或出现无关错误均返回 `unverified`。
 
 ---
 

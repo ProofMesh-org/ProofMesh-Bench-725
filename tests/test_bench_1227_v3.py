@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +24,7 @@ for _p in (str(PM_BRIDGE_DIR), str(BENCH_1227_DIR)):
         sys.path.insert(0, _p)
 
 import client as pm_bridge  # noqa: E402
+import local_contract  # noqa: E402
 from atlas_client import ResidentAtlasClient, detect_pm_atlas_bin  # noqa: E402
 from handoff import ResearchHandoff  # noqa: E402
 from mcp_server import Research1227App, TOOL_SPECS  # noqa: E402
@@ -1060,6 +1064,146 @@ class Bench1227V3Tests(unittest.TestCase):
                 self.assertTrue(report["passed"])
                 self.assertEqual(report["conditionality_mislabel_count"], 0)
                 self.assertIsNotNone(report["real_file_refresh_e2e_ms"])
+
+
+class VerifierReconcileTests(unittest.TestCase):
+    helper = "theorem helper : True := trivial\n"
+    consumer = "theorem demo : True := helper"
+    missing = "<stdin>:1:23: error(lean.unknownIdentifier): Unknown identifier `helper`\n"
+
+    def test_command_priority_and_missing_lean(self):
+        with mock.patch.dict(os.environ, LEAN_COMMAND="lake env lean --stdin", PM_LEAN_BIN="bin with spaces"), \
+                mock.patch("verifier.shutil.which", return_value="/bin/lean") as which:
+            self.assertEqual(detect_lean_command(["custom"]), ["custom"])
+            self.assertEqual(detect_lean_command(), ["lake", "env", "lean", "--stdin"])
+            os.environ["LEAN_COMMAND"] = " "
+            self.assertEqual(detect_lean_command(), ["bin with spaces", "--stdin"])
+            which.assert_not_called()
+            os.environ["PM_LEAN_BIN"] = ""
+            self.assertEqual(detect_lean_command(), ["/bin/lean", "--stdin"])
+            which.assert_called_once_with("lean")
+            which.return_value = None
+            self.assertIsNone(detect_lean_command())
+            with mock.patch.object(local_contract, "lean_check") as check:
+                replay = three_way_replay("orig", "removed", "replacement", declaration="demo")
+                check.assert_not_called()
+            self.assertEqual(replay["verdict"], "unverified")
+            self.assertEqual(replay["original"]["reason"], "lean_missing")
+            self.assertIsNone(replay["original"]["command"])
+            self.assertIsNone(replay["original"]["duration_ms"])
+
+    def test_local_contract_placeholder_and_launcher_failure(self):
+        with mock.patch("subprocess.run") as run:
+            result = local_contract.lean_check("theorem demo : True := sorryAx _ true", declaration="demo")
+            self.assertEqual(result["status"], "rejected")
+            self.assertEqual(result["reason"], "placeholder_proof_forbidden")
+            run.assert_not_called()
+            run.side_effect = PermissionError("cannot execute")
+            result = local_contract.lean_check(self.consumer, declaration="demo")
+            self.assertEqual((result["status"], result["reason"]), ("unverified", "lean_missing"))
+
+    def test_unique_axiom_line_checked_before_truncation(self):
+        line = "'demo' does not depend on any axioms\n"
+        for prefix, status, truncated in (
+            ("", "kernel_checked", False),
+            (line, "unverified", False),
+            (line + "x" * 2000 + "\n", "unverified", True),
+        ):
+            proc = subprocess.CompletedProcess(["lean"], 0, prefix + line, "")
+            with self.subTest(status=status, truncated=truncated), mock.patch("subprocess.run", return_value=proc):
+                result = local_contract.lean_check(self.consumer, declaration="demo")
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["stdout_truncated"], truncated)
+                self.assertLessEqual(len(result["stdout"]), 2000)
+
+    def test_five_replay_verdicts_without_lean(self):
+        checked = {"status": "kernel_checked"}
+        rejected = {"status": "rejected", "exit_code": 1, "stdout": self.missing}
+        timeout = {"status": "unverified", "reason": "timeout"}
+        probe = dict(checked, stdout="marker\n")
+        cases = [
+            ([timeout], None, "unverified"),
+            ([rejected], None, "compile_failed"),
+            ([checked, checked], None, "no_downstream_dep"),
+            ([checked, rejected, probe], None, "verified_irreplaceable"),
+            ([checked, rejected, probe, checked], "replacement", "replaceable_wrapper"),
+            ([checked, rejected, probe, rejected], "broken", "unverified"),
+            ([checked, rejected, probe, timeout], "slow", "unverified"),
+            ([checked, rejected, timeout], None, "unverified"),
+            ([checked, rejected, dict(checked, stdout="no marker")], None, "unverified"),
+        ]
+        for results, replacement, expected in cases:
+            with self.subTest(expected=expected, replacement=replacement), \
+                    mock.patch("verifier.token_hex", return_value="marker"), \
+                    mock.patch.object(local_contract, "lean_check", side_effect=[r.copy() for r in results]) as check:
+                replay = three_way_replay(self.helper + self.consumer, self.consumer, replacement,
+                                          declaration="demo", command=["stub", "--stdin"])
+                self.assertEqual(replay["verdict"], expected)
+                self.assertEqual(check.call_count, len(results))
+
+    def test_insufficient_deletion_evidence_stops_before_probe(self):
+        rejected = {"status": "rejected", "exit_code": 1, "stdout": self.missing}
+        for changes in (
+            {"status": "unverified"}, {"exit_code": 2}, {"stderr": "no toolchain"},
+            {"stdout_truncated": True}, {"stdout": "<stdin>:1:23: error: syntax"},
+            {"stdout": self.missing.replace("helper", "other")},
+            {"stdout": self.missing + "<stdin>:1:0: error: unrelated"},
+            {"stdout": self.missing + "<stdin>:2:0: error: Unknown identifier `helper`"},
+        ):
+            results = [{"status": "kernel_checked"}, {**rejected, **changes}]
+            with self.subTest(changes=changes), mock.patch.object(local_contract, "lean_check", side_effect=results):
+                replay = three_way_replay(self.helper + self.consumer, self.consumer,
+                                          declaration="demo", command=["stub"])
+                self.assertEqual(replay["verdict"], "unverified")
+
+    def test_real_lean_rejects_unrelated_or_ambiguous_deletions(self):
+        cmd = detect_lean_command()
+        if cmd is None:
+            self.skipTest("Lean unavailable")
+        for deleted, remaining in (
+            (self.helper, "attribute [local simp] helper\ntheorem demo : True := True.intro"),
+            (self.helper, "#check\n  helper\ntheorem demo : True := True.intro"),
+            (self.helper, "theorem demo : True := by\n  simp only [helper]"),
+            (self.helper + "def extra := 0\n", self.consumer),
+            (self.helper + "#check True\n", self.consumer),
+            (self.helper, self.consumer + "\n#check helper"),
+        ):
+            with self.subTest(deleted=deleted, remaining=remaining):
+                replay = three_way_replay(deleted + remaining, remaining, declaration="demo", command=cmd)
+                self.assertEqual(replay["original"]["status"], "kernel_checked")
+                self.assertEqual(replay["removed"]["exit_code"], 1)
+                self.assertEqual(replay["verdict"], "unverified")
+                self.assertNotIn("dependency", replay)
+
+    def test_real_lean_type_only_dependency_and_truncated_diagnostics(self):
+        cmd = detect_lean_command()
+        if cmd is None:
+            self.skipTest("Lean unavailable")
+        prefix = "set_option autoImplicit false\n"
+        consumer = "theorem demo : helper := True.intro"
+        original = prefix + "def helper : Prop :=\n  True\n" + consumer
+        replay = three_way_replay(original, prefix + consumer, declaration="demo", command=cmd)
+        self.assertEqual(replay["verdict"], "verified_irreplaceable")
+        self.assertEqual(replay["dependency"], "helper")
+
+        noisy = "#eval IO.println (String.ofList (List.replicate 2100 'x'))\n" + self.consumer
+        replay = three_way_replay(self.helper + noisy, noisy, declaration="demo", command=cmd)
+        self.assertTrue(replay["removed"]["stdout_truncated"])
+        self.assertIn("Unknown identifier `helper`", replay["removed"]["stdout"])
+        self.assertEqual(replay["verdict"], "unverified")
+
+    def test_real_lean_proof_dependency_and_failed_replacement(self):
+        cmd = detect_lean_command()
+        if cmd is None:
+            self.skipTest("Lean unavailable")
+        replay = three_way_replay(self.helper + self.consumer, self.consumer, "bad syntax",
+                                  declaration="demo", command=cmd)
+        self.assertEqual(replay["dependency"], "helper")
+        self.assertEqual(replay["replacement"]["status"], "rejected")
+        self.assertEqual(replay["verdict"], "unverified")
+        unused = "theorem demo : True := trivial"
+        replay = three_way_replay(self.helper + unused, unused, declaration="demo", command=cmd)
+        self.assertEqual(replay["verdict"], "no_downstream_dep")
 
 
 if __name__ == "__main__":
