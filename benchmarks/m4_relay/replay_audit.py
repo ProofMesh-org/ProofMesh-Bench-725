@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from benchmarks.blind.blindlib.canonical import digest_obj, load_json
@@ -10,9 +11,10 @@ from .lean import audit_source, check_claim, checked_lean, replay
 from .manifest import checked, commit, read_run, seal_dir
 from .runtime import atlas_state, eval_retrieval
 from .schema import SCHEMA, millis, require
-from .workspace import history
+from .workspace import history, interrupted_lineage, project_kb
 
 ACCEPTED = {"reviewed", "verified"}
+AUDIT_REVISION = 2
 
 
 def _seed(root: Path, plan: dict) -> tuple[dict, set]:
@@ -70,12 +72,18 @@ def _claims(root: Path, plan: dict, event: dict, work: Path, sources: list, entr
 
 
 def audit_arm(root: Path, arm: str) -> dict:
-    plan, _ = read_run(root)
+    plan, terms = read_run(root)
     events = history(root, plan, arm)
+    excluded = interrupted_lineage(events)
     seeds, barriers = _seed(root, plan)
     entries = seeds if arm == "C" else {}
-    last = seal_dir(root, arm, events[-1]["baton_id"]) / "snapshot/work"
-    stale = atlas_state(last / "kb/v3", [*entries, *plan["baton_ids"]]) if arm == "C" else {}
+    stale, retrieval = {}, None
+    if arm == "C":
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            kb = Path(tmp) / "kb/v3"
+            project_kb(root, kb, events, terms)
+            stale = atlas_state(kb, [*entries, *plan["baton_ids"]])
+            retrieval = eval_retrieval(root, kb)
     rows = []
     for e in events:
         baton = e["baton_id"]
@@ -88,7 +96,7 @@ def audit_arm(root: Path, arm: str) -> dict:
         clean = all(checked_lean(v) for v in proofs.values())
         sources = _check_sources(e, entries, stale)
         claims = _claims(root, plan, e, snapshot / "work", sources, entries)
-        accepted = bool(e["trust_state"] in ACCEPTED and baton not in stale and clean
+        accepted = bool(baton not in excluded and e["trust_state"] in ACCEPTED and baton not in stale and clean
                         and not any(s["contamination"] for s in sources))
         entries[baton] = dict(version=e["delivery_version"], accepted=accepted, agent_id=e["agent_id"],
                               artifacts={p: e["artifact_hashes"]["work/" + p] for p in e["review_files"]})
@@ -96,15 +104,16 @@ def audit_arm(root: Path, arm: str) -> dict:
         repeats = sorted(set(e["attempted_routes"]) & barriers) if rows else []
         row = {k: e[k] for k in ("baton_id", "started_at", "finished_at", "wall_clock_ms", "tokens_used",
                                  "truncated", "stop_reason", "trust_state", "manifest_sha256")}
-        row.update(accepted=accepted, lean_files=proofs, lean_clean=clean, claims=claims, sources=sources,
+        row.update(accepted=accepted, interrupted_lineage=excluded.get(baton, []),
+                   lean_files=proofs, lean_clean=clean, claims=claims, sources=sources,
                    handover_ms=millis(e["started_at"], first) if first and rows else None,
                    known_barrier_repeats=repeats, attempted_routes=e["attempted_routes"])
         rows.append(row)
-        if e["trust_state"] == "refuted" or (accepted and e.get("handoff", {}).get("delivery_kind") == "barrier_report"):
+        if baton not in excluded and (e["trust_state"] == "refuted" or
+                                      (accepted and e.get("handoff", {}).get("delivery_kind") == "barrier_report")):
             barriers.add(baton)
-    report = dict(schema=SCHEMA, arm=arm, history_sha256=digest_obj(events),
-                  needs_recheck=stale, batons=rows,
-                  retrieval=eval_retrieval(root, last / "kb/v3") if arm == "C" else None)
+    report = dict(schema=SCHEMA, audit_revision=AUDIT_REVISION, arm=arm, history_sha256=digest_obj(events),
+                  needs_recheck=stale, batons=rows, retrieval=retrieval)
     report.update(source_metrics(rows))
     report["known_deadend_repeat_rate"] = sum(bool(r["known_barrier_repeats"]) for r in rows[1:]) / (len(rows) - 1)
     path = root / "audits" / f"{arm}.json"
@@ -122,6 +131,6 @@ def source_metrics(rows: list[dict]) -> dict:
 
 def read_audit(root: Path, plan: dict, arm: str) -> dict:
     report = checked(root / "audits" / f"{arm}.json")
-    require(report["schema"] == SCHEMA and report["arm"] == arm
+    require(report["schema"] == SCHEMA and report.get("audit_revision") == AUDIT_REVISION and report["arm"] == arm
             and report["history_sha256"] == digest_obj(history(root, plan, arm)), "stale audit")
     return report

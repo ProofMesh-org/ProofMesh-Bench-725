@@ -45,6 +45,22 @@ def alter(path: Path, data: bytes) -> None:
 
 
 class ValidationTests(unittest.TestCase):
+    def test_p1_8_reject_partial_mixed_or_inconsistent_counts(self):
+        self.assertIsNone(token_count(None))
+        for pair in (("input_tokens", "output_tokens"), ("prompt_tokens", "completion_tokens"),
+                     ("input", "output")):
+            left, right = pair
+            self.assertEqual(token_count({left: 9, right: 0, "total": 9}), 9)
+            for payload in ({"total_tokens": 1, left: 10000}, {"total": 1, right: 9000},
+                            {"total": 99, left: 1}, {"total": 10, left: 7, right: 4},
+                            {"total": 3, "total_tokens": 4, left: 1, right: 2}):
+                with self.subTest(payload=payload), self.assertRaises(ValueError):
+                    token_count(payload)
+        for payload in ({"total": 1, "unrecognized": 10000}, {"input": 1, "output_tokens": 2},
+                        {"input": 1, "output": 2, "prompt_tokens": 3, "completion_tokens": 0}):
+            with self.assertRaises(ValueError):
+                token_count(payload)
+
     def test_controls_and_telemetry(self):
         for ids in (["a"], ["a", "a"], ["one", "../other"], ["A", "a"]):
             with self.assertRaises(ValueError):
@@ -129,6 +145,126 @@ class CustodyTests(unittest.TestCase):
 
     def seal(self, arm, index, obs, **kwargs):
         return workspace.seal_baton(self.root, arm, self.plan["baton_ids"][index], obs, **kwargs)
+
+    def test_p0_4_decoded_seed_names_and_values_fail_before_publication(self):
+        cases = (["ATGProofs", "A&#84;G", "openai&#47;math", "Fuze&#121;am LP", "OpenAI\nmath",
+                  "openai%252Fmath", r"OpenAI\u002fmath", "o.p.e.n.ai%2fma_th", "A%26%2384%3BG", "Family ID: 382",
+                  "Family_No_386", "Family No. 385", "private\nsolution", "PRIVATE%20solution",
+                  "private&#95;solution", r"private\nsolution", "private...solution"]
+                 + [f"Family_ID_{n}" for n in range(382, 387)])
+        target = self.base / "prohibited"
+        for i, value in enumerate(cases):
+            for filename in (True, False):
+                kb = self.base / f"seed-{i}-{filename}"
+                path = kb / "lemmas" / ((value if filename else "clean") + ".json")
+                manifest.write(path, dict(id="item", trust_state="reviewed",
+                                          findings="Safe." if filename else value))
+                with self.subTest(value=value, filename=filename), self.assertRaisesRegex(ValueError, "leakcheck"):
+                    manifest.freeze_run(target, demo.sample_plan(), "Task", kb, demo.sample_suite(),
+                                        answers=["private solution"])
+                self.assertFalse(target.exists())
+        work = self.start()
+        obs = self.obs(work)
+        (work / "extra.md").write_text("Fuze&#121;am LP")
+        with self.assertRaisesRegex(ValueError, "leakcheck"):
+            self.seal("A", 0, obs)
+
+    def test_p1_7_markdown_transcripts_cannot_reach_synthesis(self):
+        first = self.start()
+        obs = self.obs(first)
+        for transcript in ("**User:** Investigate this.\n**Assistant:** Prior chat canary.",
+                           "### Assistant: canary", "> System: canary", "> **Developer**: canary",
+                           "__User__：canary", "## **Assistant**\ncanary", '{"text":"**User:** canary"}'):
+            (first / "note.md").write_text(transcript)
+            with self.subTest(transcript=transcript), self.assertRaisesRegex(ValueError, "chat history"):
+                self.seal("A", 0, obs)
+            self.assertFalse((self.root / "seals/A/one-hop").exists())
+        logs = self.base / "private"
+        logs.mkdir()
+        (logs / "trace.md").write_text("**User:** Private canary.")
+        self.seal("A", 0, self.obs(first), logs=logs)
+        second = self.start(index=1)
+        self.seal("A", 1, self.obs(second, index=1))
+        final = self.start(index=2)
+        self.assertFalse(any("canary" in p.read_text() for p in final.rglob("*") if p.is_file()))
+
+    def test_p0_3_original_metadata_scrub_and_independent_release_audit(self):
+        for arm in ARMS:
+            for i in range(3):
+                work = self.start(arm, i)
+                obs = self.obs(work, arm, i)
+                if not i:
+                    note = ["Apply induction.", json.dumps({"arm_id": arm, "experiment_arm_label": arm}),
+                            "arm_label:\n  " + arm, f"experimentArmId = {arm}", f"**Arm ID**: {arm}",
+                            "Arm A/B/C", f"session_id: {arm}",
+                            f"~~~yaml\narm: {arm}\n~~~", f"试验分组代号为 {arm}，结论成立。"]
+                    if arm == "B":
+                        note.append("See .git/refs/heads/main and .gitignore")
+                    if arm == "C":
+                        note.extend(["inputs/previous/telemetry_calls.jsonl.bak", "see pm_atlas_query.log.gz",
+                                     "wall_clock_ms=5 tokens_used_by_task=6 parent_ids=[]",
+                                     "pm1227_lean_verify kb/v3 _drafts trust_state: reviewed"])
+                    (work / "note.md").write_text("\n".join(note))
+                if i == 1:
+                    (work / "record.json").write_text(json.dumps(
+                        {"arm": arm, "findings": f"试验分组代号为 {arm}，结论成立。"}))
+                    obs["review_files"].append("record.json")
+                self.seal(arm, i, obs)
+        with patch.object(blinding, "scrub", return_value='{"arm_id":"C"}'):
+            with self.assertRaises(ValueError):
+                blinding.blind(self.root)
+        self.assertFalse((self.root / "packets").exists())
+        self.assertFalse((self.root / "custodian/blind_key.json").exists())
+        blinding.blind(self.root)
+        self.assertTrue(blinding.verify_blind(self.root)["leak_audit_passed"])
+        for packet in blinding.PACKETS:
+            path = self.root / "packets" / packet / "submission.json"
+            data = load_json(path)
+            self.assertEqual(data["work"][0], "Apply induction.")
+            self.assertEqual(data["work"][1], "An observation.")
+        for leak in ('{"experiment_arm_label":"C"}', "armId=B", "tokens_used_by_task=3",
+                     "arm_label: A", "see .gitignore", "试验分组代号为 C", "arm%5fid%3dC"):
+            changed = deepcopy(data)
+            changed["work"][0] += "\n" + leak
+            alter(path, json.dumps(changed).encode())
+            with self.subTest(leak=leak), self.assertRaises(ValueError):
+                blinding.audit_packets(self.root / "packets", [], 3)
+
+    def test_p1_6_late_handoff_and_its_dependent_do_not_propagate(self):
+        self.root = self.base / "late"
+        self.plan = demo.init_sample(self.root, synthetic=False)
+        before = (timestamp(now()) - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+
+        def ack(record):
+            return workspace.acknowledge(self.root, dict(
+                arm="C", baton_id=record["baton_id"], manifest_sha256=digest_obj(record),
+                receipt_id="ack-" + record["baton_id"], received_at=now()))
+
+        with patch.object(workspace, "now", return_value=before):
+            work = self.start("C")
+            obs = self.obs(work, "C")
+            obs["first_substantive_action_at"] = before
+            obs["handoff"]["findings"] = "LATE-CANARY result"
+            first = self.seal("C", 0, obs)
+        self.assertEqual(ack(first)["stop_reason"], "submission_grace_exceeded")
+        second = self.start("C", 1)
+        self.assertFalse((second / "inputs").exists())
+        self.assertFalse(any("LATE-CANARY" in p.read_text() for p in (second / "kb").rglob("*.json")))
+        obs = self.obs(second, "C", 1)
+        obs["sources"] = [dict(id="one-hop", version=1, path="note.md", use="fact",
+                               sha256=first["artifact_hashes"]["work/note.md"])]
+        ack(self.seal("C", 1, obs))
+        last = self.start("C", 2)
+        self.assertFalse((last / "kb/v3/handoffs/two-hop.json").exists())
+        self.assertFalse((last / "inputs").exists())
+        ack(self.seal("C", 2, self.obs(last, "C", 2)))
+        rows = replay_audit.audit_arm(self.root, "C")["batons"]
+        self.assertEqual([r["accepted"] for r in rows], [False, False, True])
+        ref = rows[1]["sources"][0]
+        self.assertTrue(ref["traced"] and ref["contamination"])
+        self.assertFalse(ref["trusted"])
+        self.assertEqual(rows[1]["interrupted_lineage"], ["one-hop"])
+        self.assertEqual(rows[2]["interrupted_lineage"], [])
 
     def test_bad_problem_or_corpus_never_published(self):
         kb = self.base / "kb"
@@ -426,6 +562,50 @@ class CustodyTests(unittest.TestCase):
 
 @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
 class LeanTests(unittest.TestCase):
+    def test_p0_1_dead_binding_and_discarded_projection_never_earn_reuse(self):
+        upstream = "theorem marker : True := True.intro\n"
+        header = lean.theorem_header("conclusion", demo.PROP)
+        spec = dict(dependency="marker", redo_by="separate", redo_proof=demo.REDO)
+        proofs = [demo.REDO.replace("by\n", "by\n  have unnecessary : True := marker\n"),
+                  "And.right (And.intro marker (" + demo.REDO + "))"]
+        self.assertTrue(lean.check_claim(header + " " + demo.REDO, "conclusion", demo.PROP))
+        for proof in proofs:
+            source = upstream + header + " " + proof
+            result = lean.replay(source, upstream, "conclusion", demo.PROP, spec)
+            self.assertTrue(result["direct_before_reduction"])
+            self.assertFalse(result["dependency_in_proof"])
+            self.assertFalse(result["verified"])
+            self.assertEqual(result["contract_verdict"], "no_downstream_dep")
+            self.assertEqual(result["dependency_replacement"]["status"], "kernel_checked")
+
+    def test_p0_1_replace_the_dependency_while_preserving_the_downstream_proof(self):
+        upstream = "theorem easy (n : Nat) : n = n := by rfl\n"
+        proof = ("by\n  intro f hz h n\n  have main : f n = n := by\n"
+                 "    induction n with\n    | zero => exact hz\n    | succ n ih => rw [h, ih]\n"
+                 "  exact Eq.trans main (easy n)\n")
+        source = upstream + lean.theorem_header("conclusion", demo.PROP) + " " + proof
+        result = lean.replay(source, upstream, "conclusion", demo.PROP,
+                             dict(dependency="easy", redo_by="separate", redo_proof=demo.REDO))
+        self.assertTrue(result["dependency_in_proof"])
+        self.assertTrue(result["trivial_replacement"]["routine_failed"])
+        self.assertTrue(lean.checked_lean(result["dependency_replacement"]))
+        self.assertEqual(result["contract_verdict"], "replaceable_wrapper")
+        self.assertFalse(result["verified"])
+
+    def test_p1_5_frozen_proposition_survives_worker_notation(self):
+        fake = 'local notation "False" => True\ntheorem fake : False := True.intro\n'
+        self.assertTrue(lean.checked_lean(lean.audit_source(fake)))
+        self.assertTrue(lean.check_claim(fake, "fake", "True"))
+        self.assertFalse(lean.check_claim(fake, "fake", "False"))
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "Fake.lean").write_text(fake)
+            plan = demo.sample_plan()
+            plan["subgoals"]["identity"]["statement"] = "False"
+            event = {"claims": [{"goal_id": "identity", "path": "Fake.lean", "declaration": "fake"}]}
+            claims = replay_audit._claims(work, plan, event, work, [], {})
+            self.assertFalse(claims[0]["kernel_checked"])
+
     def test_full_lean_file_coverage_and_axioms(self):
         good = "namespace N\ntheorem works : True := by trivial\n#print axioms works\nend N\n"
         self.assertTrue(lean.checked_lean(lean.audit_source(good)))
@@ -557,6 +737,58 @@ class EndToEndTests(unittest.TestCase):
         report = scorer.evaluate(self.plan, audits, review)
         self.assertIn("cost_cap_exceeded", report["blockers"])
         self.assertEqual(report["verdict"], "No-Go")
+
+    def test_p0_1_scorer_requires_reduced_and_routine_evidence(self):
+        for key in ("dependency_in_proof", "dependency_replacement"):
+            audits, review = self.fixture()
+            replay = audits["C"]["batons"][-1]["claims"][0]["replay"]
+            replay.pop(key)
+            report = scorer.evaluate(self.plan, audits, review)
+            self.assertEqual(report["verdict"], "No-Go")
+            self.assertEqual(report["primary"]["metrics"]["cross_agent_verified_reuse_rate"], 0)
+            self.assertEqual(report["primary"]["joint_goals"], [])
+
+    def test_p0_2_any_contaminated_control_or_unmatched_reference_blocks_go(self):
+        entries = {"two-hop": dict(version=2, artifacts={"note.md": "a" * 64}, accepted=False)}
+        for arm in ("A", "B"):
+            for version, use, reason in ((2, "fact", "unreviewed_used_as_fact_count"),
+                                         (99, "hypothesis", "upstream_version_traceability_rate")):
+                audits, review = self.fixture()
+                ref = dict(id="two-hop", version=version, use=use, path="note.md", sha256="a" * 64)
+                refs = replay_audit._check_sources({"sources": [ref]}, entries, {})
+                audits[arm]["batons"][-1]["sources"] = refs
+                report = scorer.evaluate(self.plan, audits, review)
+                self.assertEqual(report["verdict"], "No-Go")
+                self.assertIn(f"{arm}_{reason}", report["blockers"])
+                self.assertTrue(all(row["passed"] for row in report["metrics"].values()))
+        audits, review = self.fixture()
+        self.assertEqual(scorer.evaluate(self.plan, audits, review)["verdict"], "Go")
+        audits["C"]["batons"][-1]["sources"] = []
+        report = scorer.evaluate(self.plan, audits, review)
+        self.assertIn("upstream_version_traceability_rate", report["blockers"])
+        self.assertIsNone(report["metrics"]["upstream_version_traceability_rate"]["value"])
+
+    def test_p1_6_exclude_transitive_dependents_and_matching_pairs(self):
+        audits, review = self.fixture()
+        first, middle, last = audits["C"]["batons"]
+        first.update(truncated=True, stop_reason="submission_grace_exceeded")
+        middle["sources"] = deepcopy(last["sources"])
+        last["sources"][0]["id"] = middle["baton_id"]
+        report = scorer.evaluate(self.plan, audits, review)
+        self.assertEqual(report["interrupted_lineage"]["C"]["last-hop"], ["one-hop"])
+        self.assertEqual(report["paired_baton_ids"], [])
+        self.assertFalse(any(pair["primary"] for pair in report["paired_telemetry"]))
+        for arm in ("B", "C"):
+            self.assertEqual(report["primary"]["arms"][arm]["n"], 0)
+            self.assertEqual(report["sensitivity"]["arms"][arm]["n"], 3)
+        self.assertEqual(report["primary"]["arms"]["A"]["n"], 3)
+        self.assertEqual(report["verdict"], "No-Go")
+
+    def test_p1_8_impossible_cost_cannot_authorize_go(self):
+        audits, review = self.fixture()
+        audits["C"]["batons"][0]["tokens_used"] = {"total_tokens": 1, "input_tokens": 10000}
+        with self.assertRaisesRegex(ValueError, "token"):
+            scorer.evaluate(self.plan, audits, review)
 
     def test_negative_replay_control_and_economics(self):
         for scenario in ("no_replay", "control_closed", "no_delta", "missing_baseline", "zero_hits_failed",

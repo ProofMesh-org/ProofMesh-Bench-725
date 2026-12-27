@@ -1,30 +1,15 @@
-"""Lean 4.36 audit probes. The removed and routine variants are always generated here."""
+"""Lean 4.36 audit probes. All ablation and routine variants are generated here."""
 
 from __future__ import annotations
 
+import json
 import re
 from functools import lru_cache
+from pathlib import Path
 
 from .runtime import handoff, lean_command, verifier
 
-# Check the *entire* local environment, including definitions not used by the last theorem.
-# The original source is compiled separately so imports for inspection cannot repair it.
-_IMPORTS = "import Lean.Elab.Command\nimport Lean.Util.CollectAxioms\n"
-_INSPECT = """
-open Lean in
-run_cmd do
-  let env ← getEnv
-  let names := env.constants.foldStage2 (fun ns n _ => ns.push n) (#[] : Array Name)
-  let mut used := #[]
-  for n in names do
-    let axs ← collectAxioms n
-    unless axs.all (fun a => [``propext, ``Classical.choice, ``Quot.sound].contains a) do
-      throwError "nonstandard axioms on {n}: {axs}"
-    for a in axs do
-      unless used.contains a do used := used.push a
-  let summary := String.intercalate " " (used.toList.map toString)
-  IO.println s!"M4CHECK {names.size} {summary}"
-"""
+_PROBE = Path(__file__).with_name("ProofProbe.lean").read_text("utf-8")
 _SENTINEL = "\ntheorem m4KernelWitness : True := True.intro\n"
 _ROUTINE = """by
   first
@@ -55,21 +40,28 @@ def verify(source: str, declaration: str) -> dict:
 
 
 @lru_cache(maxsize=64)
+def _inspect(source: str, name: str = "", statement: str = "True", dependency: str = "") -> dict:
+    # Pass the submitted text as data to a trusted Lean driver. A worker cannot
+    # change how the target or any of the probe commands are parsed.
+    args = " ".join(json.dumps(s, ensure_ascii=False) for s in (source, name, statement, dependency))
+    result = verify(f"{_PROBE}\nrun_cmd m4Inspect {args}\n{_SENTINEL}", "m4KernelWitness")
+    receipt = _receipt(result)
+    if checked_lean(result):
+        markers = [line[8:] for line in result["stdout"].splitlines() if line.startswith("M4CHECK ")]
+        if len(markers) != 1:
+            return {"status": "unverified", "reason": "missing or ambiguous kernel probe"}
+        receipt.update(json.loads(markers[0]))
+    return receipt
+
+
+@lru_cache(maxsize=64)
 def audit_source(source: str) -> dict:
     if _UNSAFE.search(source):
         return {"status": "rejected", "reason": "placeholder, axiom or unsupported metaprogram"}
     raw = verify(source + _SENTINEL, "m4KernelWitness")
     if not checked_lean(raw):
         return _receipt(raw)
-    inspect = verify(_IMPORTS + source + _INSPECT + _SENTINEL, "m4KernelWitness")
-    result = _receipt(inspect)
-    if checked_lean(inspect):
-        markers = [line.split() for line in inspect["stdout"].splitlines() if line.startswith("M4CHECK ")]
-        if len(markers) != 1:
-            return {"status": "unverified", "reason": "missing or ambiguous axiom probe"}
-        _, count, *axioms = markers[0]
-        result.update(declaration_count=int(count), axioms=sorted(axioms))
-    return dict(result, original=_receipt(raw))
+    return dict(_inspect(source), original=_receipt(raw))
 
 
 def theorem_header(name: str, statement: str) -> str:
@@ -77,51 +69,66 @@ def theorem_header(name: str, statement: str) -> str:
 
 
 def check_claim(source: str, name: str, statement: str) -> bool:
-    if not checked_lean(audit_source(source)) or _UNSAFE.search(statement):
-        return False
-    # The harness adds the registered type as a fresh obligation, outside the proof.
-    return checked_lean(verify(source + f"\nexample : {statement} := @{name}\n", name))
+    return bool(name and not _UNSAFE.search(statement) and checked_lean(audit_source(source))
+                and checked_lean(_inspect(source, name, statement)))
+
+
+def _routine_failed(result: dict) -> bool:
+    # A timeout, parser error or unrelated failure never establishes non-replaceability.
+    return (result.get("exit_code") == 1 and "error: unsolved goals" in result.get("stdout", "")
+            and result["stdout"].count("error") == 1)
+
+
+def _replace_dependency(source: str, upstream: str, name: str, ranges: list) -> dict:
+    if len(ranges) != 1:
+        return {"status": "unverified", "reason": "ambiguous dependency declaration"}
+    start, end = ranges[0]
+    raw = source.encode()
+    if not (0 <= start < end <= len(upstream.encode()) and raw[start:end].startswith(b":=")):
+        return {"status": "unverified", "reason": "dependency outside the sealed prefix"}
+    # Preserve the original signature, binder context, other lemmas and entire downstream proof.
+    variant = raw[:start] + b":= " + _ROUTINE.encode() + raw[end:]
+    return verify(variant.decode(), name)
 
 
 def replay(source: str, upstream: str, name: str, statement: str, spec: dict) -> dict:
-    """Require a real direct proof-term edge, targeted ablation, routine failure and clean redo."""
+    """Require a live proof edge, targeted ablation, both routine failures and a clean redo."""
     dep = spec["dependency"]
     header = theorem_header(name, statement)
     downstream = source.removeprefix(upstream).lstrip()
     if not (upstream.strip() and source.startswith(upstream) and downstream.startswith(header)
-            and checked_lean(audit_source(upstream)) and checked_lean(audit_source(source))
-            and checked_lean(verify(upstream, dep))):
+            and not _UNSAFE.search(statement) and checked_lean(audit_source(upstream))
+            and checked_lean(audit_source(source)) and checked_lean(verify(upstream, dep))):
         return {"verified": False, "reason": "expected byte-identical upstream and frozen theorem header"}
-    edge_check = (
-        f"  let some (.thmInfo thm) := env.find? `{name} | throwError \"missing conclusion\"\n"
-        f"  unless thm.value.getUsedConstants.contains `{dep} do throwError \"no proof edge\"\n"
-        f"  unless names.contains `{dep} do throwError \"non-local dependency\"\n"
-    )
-    edge = verify(_IMPORTS + source + _INSPECT + edge_check + _SENTINEL, name)
-    # Merely renaming a theorem that already closed the registered goal is no joint advance.
-    upstream_only = verify(upstream + f"\nexample : {statement} := @{dep}\n", dep)
-    distinct = (upstream_only.get("exit_code") == 1
-                and "error: Type mismatch" in upstream_only.get("stdout", ""))
-    # Keep the goal fixed. Never accept a worker-supplied, deliberately broken ablation.
+    edge = _inspect(source, name, statement, dep)
+    if not checked_lean(edge):
+        return {"verified": False, "contract_verdict": "unverified", "reason": "target or reduction failed"}
+    live = edge["direct"] and edge["live"]
+    helper = _replace_dependency(source, upstream, name, edge["ranges"])
     result = verifier.three_way_replay(source, downstream, header + " " + _ROUTINE,
                                        declaration=name, command=lean_command())
     removed, routine = result["removed"] or {}, result["replacement"] or {}
     lost_dep = (removed.get("exit_code") == 1
                 and f"Unknown identifier `{dep}`" in removed.get("stdout", ""))
-    failed_routine = (routine.get("exit_code") == 1
-                      and "error: unsolved goals" in routine.get("stdout", "")
-                      and routine["stdout"].count("error") == 1)
     redo_src = header + " " + spec["redo_proof"] + "\n"
     redo = audit_source(redo_src)
     if checked_lean(redo):
-        redo = verify(redo_src, name)
-    passed = (result["verdict"] == "verified_irreplaceable" and checked_lean(edge) and distinct
-              and lost_dep and failed_routine and checked_lean(redo))
+        redo = _inspect(redo_src, name, statement)
+    verdict = result["verdict"]
+    if not live:
+        verdict = "no_downstream_dep"
+    elif checked_lean(helper):
+        verdict = "replaceable_wrapper"
+    elif verdict == "verified_irreplaceable" and not (
+            edge["distinct"] and lost_dep and _routine_failed(routine)
+            and _routine_failed(helper) and checked_lean(redo)):
+        verdict = "unverified"
     return {
-        "verified": passed, "dependency_in_proof": checked_lean(edge),
-        "distinct_from_upstream": distinct,
-        "contract_verdict": result["verdict"], "original": _receipt(result["original"]),
+        "verified": verdict == "verified_irreplaceable", "dependency_in_proof": live,
+        "direct_before_reduction": edge["direct"], "distinct_from_upstream": edge["distinct"],
+        "contract_verdict": verdict, "original": _receipt(result["original"]),
         "ablation": dict(_receipt(removed), lost_dependency=lost_dep),
-        "trivial_replacement": dict(_receipt(routine), routine_failed=failed_routine),
+        "trivial_replacement": dict(_receipt(routine), routine_failed=_routine_failed(routine)),
+        "dependency_replacement": dict(_receipt(helper), routine_failed=_routine_failed(helper)),
         "independent_redo": dict(_receipt(redo), redo_by=spec["redo_by"]),
     }

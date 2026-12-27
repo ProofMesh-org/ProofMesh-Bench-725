@@ -12,7 +12,7 @@ from pathlib import Path
 from benchmarks.blind.blindlib.canonical import canonical_bytes, digest_obj, load_json
 from benchmarks.blind.blindlib.seal import assert_not_in_git
 
-from .leakcheck import deny_terms, files, scan_text, scan_tree
+from .leakcheck import deny_terms, files, scan_json, scan_text, scan_tree
 from .schema import (ARMS, GRACE_MINUTES, SCHEMA, TARGETS, now, require,
                      validate_eval, validate_plan)
 
@@ -96,11 +96,15 @@ def freeze_run(root: Path, plan: dict, problem: str, kb: Path, evaluation: dict,
             # Seed only published data, never repository documentation or quarantined drafts.
             if len(rel.parts) < 2 or rel.parts[0].startswith(("_", ".")) or p.name == ".gitkeep":
                 continue
+            scan_text(rel.as_posix(), terms)
             target = frozen / "kb" / "v3" / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(p, target)
-            if p.suffix == ".json":
+            if p.suffix.casefold() == ".json":
                 doc = load_json(target)
+                # Check the parser's view as well as the byte-preserving tree
+                # scan below, including escapes and nested keys in seed data.
+                scan_json(doc, terms)
                 require(doc.get("trust_state") in ("reviewed", "verified", "refuted"),
                         "only independently published KB seed entries are allowed")
                 key = doc["id"].lower()

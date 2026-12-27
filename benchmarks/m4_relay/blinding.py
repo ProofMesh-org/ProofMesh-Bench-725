@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import unicodedata
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from benchmarks.blind.blindlib.canonical import digest_obj, load_json
 
-from .leakcheck import folded, scan_tree
+from .leakcheck import decoded_forms, folded, scan_tree
 from .manifest import checked, commit, inventory, read_run, seal_dir, stage, write
 from .schema import ARMS, fields, now, require
 from .workspace import history
@@ -17,8 +18,23 @@ from .workspace import history
 PACKETS = tuple(f"PACKET-{i:02d}" for i in range(1, 4))
 CONTENT = {"statement", "proof", "summary", "findings", "reasoning", "evidence",
            "conclusion", "result", "analysis", "assumptions", "barriers", "claim"}
+# Never delete just the key in a key/value line. The remaining value (often a
+# single letter) would disclose the mapping just as effectively as the label.
+METADATA = re.compile(
+    r"(?<![a-z0-9])(?:(?:experiment(?:al)?|trial|study|control)[\W_]*)?"
+    r"(?:arm|group|team|cohort)[\W_]*(?:id(?:entifier)?|label|code|name|assignment|type|key|number)(?![a-z])"
+    r"|(?<![a-z0-9])(?:arm|group|team|cohort|experiment[\W_]*arm)\b[\s*_'\"\x60]*[:=|]"
+    r"|(?<![a-z])arm[\W_]*[abc](?:\s*[/,]\s*[abc])+(?![a-z])"
+    r"|(?:试验|实验|研究)?(?:分组|组别|组号|实验臂)(?:标签|代号|代码|编号|名称|标识)?"
+    r"|(?:tokens?[\W_]*used(?:[\W_]*by[\W_]*task)?|(?:total|input|output)[\W_]*tokens?)"
+    r"|(?:wall[\W_]*clock[\W_]*ms|parent[\W_]*ids?|(?:started|finished|created)[\W_]*at)"
+    r"|(?:first_substantive_action_at|stop_reason|grace_minutes|budget_minutes|delivery_version)"
+    r"|(?:\.git(?:ignore|attributes|modules|keep|config)?\b|refs/heads/|git[_-](?:head|commit|config))"
+    r"|(?:^|[\W_])inputs[/\\]|(?:pm[\W_]*1227|pm[\W_]*atlas|kb[\W_]*v3|_drafts|trust[\W_]*state)",
+    re.I,
+)
 FINGERPRINT = re.compile(
-    r"(?<![a-z])(?:arm|group|team)[\W_]*[abc](?![a-z])|[abc]\s*组|[组臂]\s*[abc]"
+    r"(?<![a-z])(?:arm|group|team|cohort)[\W_]*(?:(?:is|was)[\W_]+)?[abc](?![a-z])|[abc]\s*组|[组臂]\s*[abc]"
     r"|\b[abc][-_ ](?:arm|group)\b|(?:six|6)[\W_]*field[\W_]*handoff|(?:六|6)字段交接单"
     r"|research[\W_]*1227|(?:pm[\W_]*)?1227(?:[\W_]*研究台|_[a-z0-9_]+)"
     r"|pm[\W_]*atlas|kb[\W_]*v3|_+drafts?|trust[\W_]*state|needs[\W_]*recheck"
@@ -45,6 +61,8 @@ HEADING = re.compile(
     r'^[\s#>*_"\'-]*(?:goal|findings|assumptions|evidence|barriers|next[ _]steps|'
     r'目标|发现|前提|证据|障碍|下一步|交接单|六字段)[\s_"\'*-]*(?:[:：]|$)', re.I,
 )
+FENCE = re.compile(r"^\s*(\x60{3,}|~{3,})\s*(?:ya?ml|toml|ini|metadata)\s*$", re.I)
+JSON_START = re.compile(r'\{(?=\s*")')
 
 
 def _content(value):
@@ -56,6 +74,52 @@ def _content(value):
     elif isinstance(value, dict):
         for key in sorted(value.keys() & CONTENT):
             yield from _content(value[key])
+
+
+def _embedded_content(text: str) -> str:
+    """Project JSON objects embedded in prose or fences, including multiline objects."""
+    decoder = json.JSONDecoder()
+    start = 0
+    parts = []
+    for hit in JSON_START.finditer(text):
+        if hit.start() < start:
+            continue
+        try:
+            obj, end = decoder.raw_decode(text, hit.start())
+        except json.JSONDecodeError:
+            continue  # malformed/escaped metadata still faces the line and release gates
+        parts.extend((text[start:hit.start()], "\n".join(_content(obj))))
+        start = end
+    parts.append(text[start:])
+    return "".join(parts)
+
+
+def _visible_lines(text: str):
+    """Drop metadata blocks and labelled values, including indented YAML continuations."""
+    fence = None
+    skip_indent = None
+    for index, line in enumerate(_embedded_content(text).splitlines()):
+        if fence:
+            if line.strip() == fence or (fence == "---" and line.strip() == "..."):
+                fence = None
+            continue
+        match = FENCE.match(line)
+        if match or (index == 0 and line.strip() == "---"):
+            fence = match[1] if match else "---"
+            continue
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if skip_indent is not None and (indent > skip_indent or re.fullmatch(r"[\W_]*[abc][\W_]*", folded(line))):
+            continue
+        skip_indent = None
+        if any(METADATA.search(s) or TRACE.search(s)
+               or (re.search(r"[:=|]", s) and FINGERPRINT.search(s)) for s in decoded_forms(line)):
+            if re.search(r"[:=]\s*[|>{\[]?\s*$", folded(line)):
+                skip_indent = indent
+            continue
+        yield line
+    require(fence is None, "unterminated metadata block")
 
 
 def _identities(events: dict) -> re.Pattern:
@@ -72,10 +136,10 @@ def _identities(events: dict) -> re.Pattern:
 def scrub(value: str, identities: re.Pattern | None = None) -> str:
     output = []
     # Compatibility normalization is for detection only. NFKC changes ℕ and x₀.
-    for line in unicodedata.normalize("NFC", value).splitlines():
+    for line in _visible_lines(unicodedata.normalize("NFC", value)):
         if any(unicodedata.category(c) == "Cf" for c in line):
             line = "".join(c for c in line if unicodedata.category(c) != "Cf")
-        if TRACE.search(line) or line.strip().startswith(("```", "~~~")):
+        if line.strip().startswith(("```", "~~~")):
             continue
         original = line
         line = HEADING.sub("", line)
@@ -103,6 +167,24 @@ def _project(root: Path, rows: list[dict], identities: re.Pattern) -> dict:
     return {"problem": (root / "frozen/problem.md").read_text("utf-8"), "work": work}
 
 
+def _audit_rendered(text: str, *, work: bool) -> None:
+    """Validate the serialized projection on its own, without reusing the scrubber."""
+    for value in decoded_forms(text):
+        body = " ".join(value.casefold().split())
+        compact = re.sub(r"[\W_]+", "", body)
+        markers = ("experimentarm", "armlabel", "armassignment", "gitignore", "gitattributes",
+                   "tokensusedbytask", "wallclockms", "pm1227", "pmatlas", "kbv3", "truststate")
+        require(not any(marker in compact for marker in markers)
+                and not FINGERPRINT.search(body) and not METADATA.search(body)
+                and not any(HEADING.search(line) or TRACE.search(line) for line in value.splitlines()),
+                "arm/tool fingerprint in reviewer packet")
+        # The common problem contains the registered matrix. All submitted JSON
+        # objects must have been reduced to reviewable prose before publication.
+        if work:
+            require(not JSON_START.search(value) and not any(FENCE.match(s) for s in value.splitlines()),
+                    "unprojected reviewer metadata")
+
+
 def audit_packets(directory: Path, terms: list[str], count: int,
                   identities: re.Pattern | None = None) -> dict:
     scan_tree(directory, terms)
@@ -113,12 +195,9 @@ def audit_packets(directory: Path, terms: list[str], count: int,
         submission = load_json(base / "submission.json")
         fields(submission, "problem work")
         require(isinstance(submission["work"], list) and len(submission["work"]) == count, "packet shape")
-        for s in [submission["problem"], *submission["work"]]:
+        for index, s in enumerate([submission["problem"], *submission["work"]]):
             require(isinstance(s, str), "text-only packets required")
-            body = folded(s)
-            require(not FINGERPRINT.search(body) and not TRACE.search(body)
-                    and not any(HEADING.search(line) or TRACE.search(line) for line in s.splitlines()),
-                    "arm/tool fingerprint in reviewer packet")
+            _audit_rendered(s, work=index > 0)
         require(not identities or not any(identities.search(s) for s in submission["work"]),
                 "worker identity in reviewer packet")
     return {"leak_audit_passed": True, "artifact_hashes": inventory(directory)}

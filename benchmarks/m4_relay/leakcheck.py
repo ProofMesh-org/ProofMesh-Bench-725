@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import json
 import re
 import stat
 import unicodedata
@@ -15,19 +17,25 @@ from benchmarks.blind.blindlib.seal import check_bundle_against_commitment
 from .schema import require, strings
 
 FORBIDDEN = re.compile(
-    r"(?<![a-z])a[\W_]*t[\W_]*g(?![a-z])|open[\W_]*ai[\W_]*math"
-    r"|(?:family|家族)[\W_]*38[2-6](?!\d)|f[\W_]*u[\W_]*z[\W_]*e[\W_]*y[\W_]*a[\W_]*m"
+    r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))|open[\W_]*ai[\W_]*math"
+    r"|(?:family|家族)[\W_]*(?:(?:number|no|id|编号)[\W_]*)?3[\W_]*8[\W_]*[2-6](?!\d)"
+    r"|f[\W_]*u[\W_]*z[\W_]*e[\W_]*y[\W_]*a[\W_]*m"
     r"|(?:blind[\W_]*)?(?:answer[\W_]*key|gold[\W_]*answer|standard[\W_]*answer)"
     r"|blind[\W_]*(?:test[\W_]*)?(?:answer|solution)|sealed[\W_]*bundle|标准答案|盲测答案"
     r'|["\'](?:answer|proof_body|order_seed)["\']\s*:'
 )
+COMPACT_FORBIDDEN = re.compile(r"openaimath|(?:family|家族)(?:number|no|id|编号)?38[2-6](?!\d)")
 CHAT = re.compile(
     r"""["']?role["']?\s*:\s*["'](?:assistant|user|system|developer)["']"""
     r"|(?:chat|conversation)[\W_]*(?:history|transcript)|<\|im_start\|>|<\|assistant\|>"
     r"|(?:^|/)(?:\.codex|\.claude|\.chatgpt|chats?|transcripts?)(?:[./]|$)"
-    r"|(?:^|\s)(?:assistant|user|system|developer)\s*:"
+    r"""|(?:^|[\s"'\[:])(?:assistant|user|system|developer)\]?\s*:"""
 )
-UNICODE_ESCAPE = re.compile(r"\\(?:u([\da-fA-F]{4})|x([\da-fA-F]{2}))")
+ESCAPE = re.compile(r'\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
+                    r'|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|["\\/bfnrt])')
+SEPARATORS = re.compile(r"[\W_]+")
+MARKDOWN = str.maketrans("", "", "*_~\x60#>")
+ROLE_LINE = re.compile(r"(?m)^[ \t|+-]*(?:user|assistant|developer|system)[ \t]*(?:[:|]|$)")
 
 
 def normalized(s: str) -> str:
@@ -37,9 +45,27 @@ def normalized(s: str) -> str:
     return "".join(c for c in s if unicodedata.category(c) != "Cf")
 
 
+def _unescape(m: re.Match) -> str:
+    token = m[0]
+    return chr(int(token[2:], 16)) if token.startswith("\\x") else json.loads('"' + token + '"')
+
+
+def decoded_forms(s: str):
+    """Scan the original and each decoding layer, including strings inside JSON or Markdown."""
+    s = normalized(s)
+    for _ in range(8):
+        yield s
+        decoded = normalized(ESCAPE.sub(_unescape, html.unescape(unquote(s))))
+        if decoded == s:
+            return
+        s = decoded
+    raise ValueError("leakcheck: too many encoding layers")
+
+
 def folded(s: str) -> str:
-    s = UNICODE_ESCAPE.sub(lambda m: chr(int(m[1] or m[2], 16)), unquote(s))
-    return " ".join(normalized(s).casefold().split())
+    for decoded in decoded_forms(s):
+        s = decoded
+    return " ".join(s.casefold().split())
 
 
 def deny_terms(answers: list[str], bundle: dict | None, commitment: dict | None) -> list[str]:
@@ -54,10 +80,30 @@ def deny_terms(answers: list[str], bundle: dict | None, commitment: dict | None)
 
 def scan_text(s: str, terms: list[str], *, chat: bool = True) -> None:
     # Never echo a matched answer (even when the match is in a filename).
-    body = folded(s)
-    require("\x00" not in s and not FORBIDDEN.search(body), "leakcheck: prohibited or binary material")
-    require(not chat or not CHAT.search(body), "leakcheck: chat history")
-    require(not any(t in body for t in terms), "leakcheck: custodian exclusion")
+    for decoded in decoded_forms(s):
+        body = decoded.casefold()
+        compact = SEPARATORS.sub("", body)
+        require("\x00" not in body and not FORBIDDEN.search(body) and not COMPACT_FORBIDDEN.search(compact),
+                "leakcheck: prohibited or binary material")
+        if chat:
+            plain = body.translate(MARKDOWN)
+            require(not CHAT.search(body) and not CHAT.search(plain) and not ROLE_LINE.search(plain),
+                    "leakcheck: chat history")
+        for term in terms:
+            key = SEPARATORS.sub("", term.casefold())
+            require(not (key in compact if key else term in body), "leakcheck: custodian exclusion")
+
+
+def scan_json(value, terms: list[str]) -> None:
+    if isinstance(value, str):
+        scan_text(value, terms)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            scan_text(key, terms)
+            scan_json(item, terms)
+    elif isinstance(value, list):
+        for item in value:
+            scan_json(item, terms)
 
 
 def files(root: Path, *, terms: list[str] | None = None, chat: bool = True):

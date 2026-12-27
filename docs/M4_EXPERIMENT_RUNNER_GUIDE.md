@@ -64,7 +64,7 @@ python3 -m benchmarks.m4_relay init-run --out "$RUN" \
 ```
 
 - `--answers` reads a private JSON array of nonempty, distinctive answer strings. Include protected statements, proof fragments and private identifiers. Alternatively, or in addition, use `--bundle FILE --commitment FILE` from [the blind-set protocol](BLIND_SET.md). The runner verifies the sealed bundle and derives the existing blind scanner's terms. At least one source is required. The custodian is responsible for coverage of unpublished material.
-- The gate scans paths, UTF-8 content, hidden files, escaped text, loose Git objects and deleted blobs. It rejects ATG, `openai/math`, Family 382–386, Fuzeyam, blind-answer markers and supplied exclusions. It rejects links, special files, opaque binary artifacts and recognizable chat transcripts in worker material. Store certificates and logs as full UTF-8 text. Keep build caches in the sandbox's ephemeral `/scratch`. Do not encode or compress submissions. Text matching cannot establish semantic independence.
+- The gate checks paths, UTF-8 content, hidden files, loose Git objects and deleted blobs. It scans raw and decoded JSON escapes, HTML entities and URL escapes, with Unicode, punctuation and whitespace normalization. It rejects ATG, `openai/math`, Family 382–386, Fuzeyam, blind-answer markers and supplied exclusions. Excessive encoding depth fails closed. It also rejects links, special files, opaque binary artifacts and recognizable chat transcripts including Markdown role headings. Store certificates and logs as full UTF-8 text. Keep build caches in the sandbox's ephemeral `/scratch`. Do not encode or compress submissions. Text matching cannot establish semantic independence.
 - Use published, trusted seed categories from `kb/v3`. Root documentation, hidden roots and `_drafts` are excluded. Seed JSON entries need unique `id` and `trust_state` values. Freeze common dead-end IDs under `barriers/`. The observer uses this list for B and C. Only C gets the KB.
 - Supply a real `pm-atlas eval-retrieval` suite with distinct query IDs, positive `expected_ids`, `expect_zero_hits` cases and `unconditional_only` probes. Include `expect_needs_recheck_id` cases for the real corpus. Eval labels and the private guard stay outside every mount.
 - Retain the printed run digest independently. `manifest.json` and each seal use the existing blind library's sorted canonical JSON digest. File inventories hash raw bytes including line endings. Local read-only files and digest checks detect drift. External custody authenticates the original commitments.
@@ -136,7 +136,9 @@ A trusted observer records the first substantive action in UTC, attempted route 
 
 This example is for C. **Omit `handoff`, `review.lean_path` and `review.declaration` for A and B.** Keep an observer record for all three arms. The two optional Lean fields request verified promotion. Without them an accepted C item is reviewed. Set `review` to `null` for an unreviewed result. A non-author may choose `accepted`, `needs_revision` or `refuted` with a note. A refutation becomes a barrier. A published handoff may include `refutes` IDs. Atlas propagates `needs_recheck` over dependency edges.
 
-Record `tokens_used` as a positive measured integer, a flat provider breakdown with a consistent total or input/output pair, or `null`. No estimates. On quota, model, network or session loss set `truncated=true` and give a nonempty `stop_reason`. The first action may then be null and review files may be empty. Budget expiry is enforced separately from the submission grace period.
+Record `tokens_used` as a positive measured integer, a validated flat breakdown, or `null` when unknown. A breakdown can supply `total_tokens` or `total`, one complete pair (`input_tokens` / `output_tokens`, `prompt_tokens` / `completion_tokens`, or `input` / `output`), or both. Every supplied total must agree with the component sum. Partial pairs, mixed naming schemes and extra fields fail validation. Preserve detailed provider receipts in private logs and keep estimates separate.
+
+On quota, model, network or session loss set `truncated=true` and give a nonempty `stop_reason`. The first action may then be null and review files may be empty. Budget expiry is enforced separately from the submission grace period.
 
 ```sh
 python3 -m benchmarks.m4_relay seal-baton --run "$RUN" --arm "$ARM" --baton "$BATON" \
@@ -162,6 +164,8 @@ python3 -m benchmarks.m4_relay ack-baton --run "$RUN" --receipt "$INPUT/receipt.
 ```
 
 The next start checks the seal chain, exact file set, hashes and independent acknowledgement. A late receipt records `submission_grace_exceeded` in the effective result without rewriting the sealed submission. If a gate fails, stop that arm and investigate. Preserve failed runs outside the next cohort. Never edit a seal to make a check pass.
+
+An interrupted result and all later batons that depend on it remain archived. New workers receive only eligible prior work. C reconstructs its KB and final Atlas evaluation from the frozen seed and individual timely, acknowledged publications. A matching hash can establish which interrupted result was cited, but the result cannot serve as a trusted fact.
 
 ## 5. Attribute a reuse claim
 
@@ -190,7 +194,9 @@ Use one `source` object or a `sources` array. Every edge binds an upstream ID, t
 
 Merge these fields into the observation. Use a single-line `statement` instead of `goal_id` for a reusable intermediate lemma. Register all control closures too, even without replay. Keep redo evidence private and require a different person or fresh verifier to produce it from the statement alone.
 
-The runner compiles every delivered Lean source and inspects the local environment's transitive axioms. It allows only `propext`, `Classical.choice` and `Quot.sound`. Use self-contained Lean 4.36 files with plain top-level declaration names for scored claims. Project-local imports, arbitrary metaprograms, custom axioms, placeholders and native decision shortcuts cannot earn credit. Replay requires a proof-term edge, a missing dependency after deleting the exact prefix, failure of the frozen routine tactic suite, and a kernel-checked redo without the dependency. Renaming an already sufficient lemma earns no credit. This bounded replacement challenge cannot establish mathematical irreplaceability. Independently inspect the mathematical claim and the cost of the redo.
+The runner compiles every delivered Lean source and inspects the local environment's transitive axioms. It allows only `propext`, `Classical.choice` and `Quot.sound`. Use self-contained Lean 4.36 files with plain top-level theorem names and a simple `:=` body for each dependency. Project-local imports, arbitrary metaprograms, custom axioms, placeholders and native decision shortcuts cannot earn credit.
+
+The trusted Lean probe elaborates the registered proposition before the worker code, in a separate environment. It compares the theorem type by kernel definitional equality. Replay requires a direct dependency that survives proof reduction and kernel rechecking, a missing dependency after deleting the exact prefix, and a clean independent redo. The runner also tries routine tactics on the target and on the upstream theorem's own type. Lean's parser supplies the proof span for the latter test so the downstream proof stays intact. Either success, an ambiguous proof span or an inconclusive check withholds credit. Renaming an already sufficient lemma earns no credit. This bounded challenge cannot establish mathematical irreplaceability. Independently inspect the mathematical claim and the cost of the redo.
 
 ## 6. Calibrate, blind, audit and score
 
@@ -203,7 +209,7 @@ for ARM in A B C; do
 done
 ```
 
-Verify `leak_audit_passed` and manually inspect the neutral text for identifying prose. Distribute only `packets/PACKET-01..03/submission.json` and a separate copy of `review_form.json` to each reviewer. Retain `custodian/blind_key.json` separately. Never send audits, original filenames, logs, other ratings or the run directory. The blind projection is generated once. Scoring rechecks the mapping commitment, structure, fingerprints, packet bytes and projections against the seals.
+The scrubber projects embedded JSON through the same content allowlist as JSON files and removes metadata fences, YAML front matter and recognizable key/value labels. Keep mathematical evidence outside metadata blocks. The runner reads back each rendered packet and checks it before release. Verify `leak_audit_passed` and manually inspect the neutral text for identifying prose. Distribute only `packets/PACKET-01..03/submission.json` and a separate copy of `review_form.json` to each reviewer. Retain `custodian/blind_key.json` separately. Never send audits, original filenames, logs, other ratings or the run directory. The blind projection is generated once. Scoring rechecks the mapping commitment, structure, fingerprints, packet bytes and projections against the seals.
 
 Each reviewer fills their own ID, UTC timestamps, calibration and per-packet ratings. Score on 0–10. Use integer Frontier Depth 0–9 in order of progress from understanding, route, first obstacle, overcoming it, second obstacle, overcoming it, new lemma, Lean verification, cross-worker reuse, to closed goal. List only independently checked registered IDs in `verified_goals`.
 
@@ -228,6 +234,8 @@ Read `reports/scorecard.md` and `reports/scorecard.json`. Inspect `audits/{A,B,C
 | Version traceability | 100% | Matched upstream versions and artifact hashes over all declared references including hypotheses |
 | Joint goals | ≥ 1 | First closure in C, replay-backed and independently confirmed, absent from A and B, with C depth 9 and positive depth change over B |
 
-The observer must record all real attempts and premises. A file scanner cannot infer every unstated dependency in prose. The primary comparison removes the matched B/C pair when either baton is interrupted. A is filtered independently. The sensitivity table retains all batons. Whole-package outcomes cannot be attributed to a clean subset after an interruption, so expansion is blocked. Cumulative time sums durations. Elapsed time spans earliest start to latest finish, including gaps. Missing token counts propagate to unknown totals.
+The observer must record all real attempts and premises. A file scanner cannot infer every unstated dependency in prose. The primary comparison removes the matched B/C pair when either baton is interrupted or depends directly or transitively on an interruption in its arm. A is filtered independently. See `interrupted_lineage` for the originating baton IDs. The sensitivity table retains all batons. Whole-package outcomes cannot be attributed to a clean subset after an interruption, so expansion is blocked. Cumulative time sums durations. Elapsed time spans earliest start to latest finish, including gaps. Missing token counts propagate to unknown totals.
+
+Any unreviewed fact or unmatched declared reference in **any** arm blocks expansion, including evidence in the sensitivity table. A and B may have no references. C must have at least one and trace every reference. Scoring requires audit revision 2. Use a fresh run for the revised protocol and retain earlier reports separately.
 
 **Go** requires all seven gates, strict C improvement on time, repeats and reuse, clean verification, consistent calibration, complete reviews, a clean endpoint and a known C/B token ratio within the frozen cap. These are operational pilot gates. They do not imply statistical significance. **No-Go** calls for inspecting the named blockers before expanding to D or a larger cohort.

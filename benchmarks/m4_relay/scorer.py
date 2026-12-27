@@ -13,7 +13,7 @@ from .manifest import checked, commit, inventory, read_run, stage, write
 from .replay_audit import read_audit, source_metrics
 from .reviews import resolve
 from .schema import ARMS, SCHEMA, TARGETS, millis, require, timestamp, token_count
-from .workspace import history
+from .workspace import history, interrupted_lineage
 
 
 def _economics(rows: list[dict]) -> dict:
@@ -35,7 +35,10 @@ def _arm(rows: list[dict], included: set[str]) -> dict:
         for c in r["claims"]:
             goal = c["goal_id"]
             replay = c["replay"]
-            if r["accepted"] and replay and replay["verified"] and replay["source_id"] in accepted:
+            if (r["accepted"] and c["kernel_checked"] and replay and replay["verified"]
+                    and replay.get("dependency_in_proof")
+                    and replay.get("dependency_replacement", {}).get("routine_failed")
+                    and replay["source_id"] in accepted):
                 reused.add(replay["source_id"])
                 if goal and goal not in closed:
                     joint.add(goal)
@@ -86,9 +89,9 @@ def evaluate(plan: dict, audits: dict, review: dict) -> dict:
     ids = set(plan["baton_ids"])
     excluded = [{"arm": a, "baton_id": r["baton_id"], "stop_reason": r["stop_reason"]}
                 for a in ARMS for r in audits[a]["batons"] if r["truncated"]]
-    omitted = {e["baton_id"] for e in excluded if e["arm"] in ("B", "C")}
-    included = {"A": ids - {e["baton_id"] for e in excluded if e["arm"] == "A"},
-                "B": ids - omitted, "C": ids - omitted}
+    lineage = {arm: interrupted_lineage(audits[arm]["batons"]) for arm in ARMS}
+    omitted = lineage["B"].keys() | lineage["C"].keys()
+    included = {"A": ids - lineage["A"].keys(), "B": ids - omitted, "C": ids - omitted}
     pairs = []
     for b_row, c_row in zip(audits["B"]["batons"], audits["C"]["batons"], strict=True):
         baton = b_row["baton_id"]
@@ -105,6 +108,13 @@ def evaluate(plan: dict, audits: dict, review: dict) -> dict:
         checks[key] = dict(value=value, op=op, target=target,
                            passed=value is not None and ops[op](value, target))
     blockers = [k for k, check in checks.items() if not check["passed"]]
+    # Cohort integrity is an absolute gate, including observations excluded from
+    # paired estimates. Controls with no declared sources have no trace denominator.
+    for arm, row in sensitivity["arms"].items():
+        if row["unreviewed_used_as_fact_count"]:
+            blockers.append(f"{arm}_unreviewed_used_as_fact_count")
+        if row["traced_sources"] != row["sources_total"]:
+            blockers.append(f"{arm}_upstream_version_traceability_rate")
     b, c = (primary["arms"][arm] for arm in ("B", "C"))
     for key, better in (("handover_comprehension_min", operator.lt),
                         ("known_deadend_repeat_rate", operator.lt),
@@ -131,7 +141,7 @@ def evaluate(plan: dict, audits: dict, review: dict) -> dict:
     return dict(schema=SCHEMA, run_id=plan["run_id"], synthetic=plan["synthetic"],
                 verdict="No-Go" if blockers else "Go", blockers=blockers, metrics=checks, review=review,
                 primary=primary, sensitivity=sensitivity, truncated=excluded,
-                paired_telemetry=pairs,
+                paired_telemetry=pairs, interrupted_lineage=lineage,
                 paired_baton_ids=[i for i in plan["baton_ids"] if i in included["B"]],
                 max_token_ratio=plan["max_token_ratio"])
 
@@ -178,6 +188,10 @@ def markdown(report: dict) -> str:
         lines.append("| " + " | ".join(_fmt(pair[k]) for k in keys) + " |")
     lines += ["", "### Interrupted batons", ""]
     lines.extend(f"- {e['arm']} / {e['baton_id']} — {e['stop_reason']}" for e in report["truncated"])
+    for arm, lineage in report["interrupted_lineage"].items():
+        for baton, origins in lineage.items():
+            if baton not in origins:
+                lines.append(f"- {arm} / {baton} — depends on interrupted {', '.join(origins)}")
     if not report["truncated"]:
         lines.append("None.")
     return "\n".join(lines) + "\n"

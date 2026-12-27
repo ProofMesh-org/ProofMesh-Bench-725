@@ -26,6 +26,7 @@ FRONTIER = (
 CONTROL_KEYS = ("model", "version", "tier", "effort", "budget_minutes")
 SHA = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_']*")
+TOKEN_PAIRS = (("input_tokens", "output_tokens"), ("prompt_tokens", "completion_tokens"), ("input", "output"))
 
 
 def require(condition: Any, message: str) -> None:
@@ -78,10 +79,13 @@ def token_count(value: Any) -> int | None:
     if isinstance(value, dict):
         require(all(type(x) is int and x >= 0 for x in value.values()), "invalid token breakdown")
         totals = {value[k] for k in ("total_tokens", "total") if k in value}
-        for prompt, completion in (("input_tokens", "output_tokens"), ("prompt_tokens", "completion_tokens"),
-                                   ("input", "output")):
-            if prompt in value and completion in value:
-                totals.add(value[prompt] + value[completion])
+        components = value.keys() - {"total_tokens", "total"}
+        if components:
+            # Unknown fields and partial/mixed provider pairs must never be silently
+            # discarded in favour of a smaller declared total.
+            require(any(components == set(pair) for pair in TOKEN_PAIRS),
+                    "expected one complete input/output token pair")
+            totals.add(sum(value[k] for k in components))
         require(len(totals) == 1, "missing or inconsistent token total")
         value = totals.pop()
     require(type(value) is int and value > 0, "tokens must be positive or null when unknown")

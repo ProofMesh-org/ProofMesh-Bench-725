@@ -93,9 +93,45 @@ def history(root: Path, plan: dict, arm: str, *, complete: bool = True) -> list[
     return events
 
 
-def _project(root: Path, work: Path, plan: dict, arm: str, prior: list[dict]) -> None:
-    last = seal_dir(root, arm, prior[-1]["baton_id"]) / "snapshot/work" if prior else None
-    if arm == "B" and last:
+def interrupted_lineage(rows: list[dict]) -> dict[str, list[str]]:
+    """Map excluded batons to the interrupted ancestors in this ordered relay."""
+    excluded = {}
+    for row in rows:
+        baton = row["baton_id"]
+        origins = {baton} if row["truncated"] else set()
+        for ref in row["sources"]:
+            origins.update(excluded.get(ref["id"], ()))
+        if origins:
+            excluded[baton] = sorted(origins)
+    return excluded
+
+
+def project_kb(root: Path, kb: Path, events: list[dict], terms: list[str]) -> None:
+    """Build the worker and audit view from the seed and individual acknowledged deltas."""
+    shutil.copytree(root / "frozen/kb/v3", kb, copy_function=shutil.copyfile)
+    (kb / "_drafts").mkdir()
+    excluded = interrupted_lineage(events)
+    for event in events:
+        baton = event["baton_id"]
+        if baton in excluded or event["trust_state"] == "draft":
+            continue
+        # A seal predates its upload acknowledgement. Inheriting its entire KB
+        # would silently carry late updates, including refutations, into Atlas.
+        source = seal_dir(root, "C", baton) / "snapshot/work/kb/v3"
+        updates = [p for p in source.glob(f"*/{baton}.json") if p.parent.name != "_drafts"]
+        require(len(updates) == 1 and load_json(updates[0])["id"] == baton, "missing KB update")
+        dest = kb / updates[0].relative_to(source)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        require(not dest.exists(), "KB update collision")
+        shutil.copyfile(updates[0], dest)
+    scan_tree(kb, terms)
+
+
+def _project(root: Path, work: Path, plan: dict, arm: str, prior: list[dict], terms: list[str]) -> None:
+    excluded = interrupted_lineage(prior)
+    timely = [e for e in prior if e["baton_id"] not in excluded]
+    if arm == "B" and timely:
+        last = seal_dir(root, arm, timely[-1]["baton_id"]) / "snapshot/work"
         shutil.copytree(last, work, copy_function=shutil.copyfile)
         return
     work.mkdir()
@@ -105,14 +141,12 @@ def _project(root: Path, work: Path, plan: dict, arm: str, prior: list[dict]) ->
     stale = {}
     if arm == "C":
         kb = work / "kb/v3"
-        shutil.copytree((last or root / "frozen") / "kb/v3", kb, copy_function=shutil.copyfile,
-                        ignore=shutil.ignore_patterns("_drafts"))
-        (kb / "_drafts").mkdir()
-        stale = atlas_state(kb, [e["baton_id"] for e in prior])
+        project_kb(root, kb, prior, terms)
+        stale = atlas_state(kb, [e["baton_id"] for e in timely])
     if arm == "C" or (arm == "A" and len(prior) == len(plan["baton_ids"]) - 1):
-        for event in prior:
+        for event in timely:
             if arm == "C" and (event["trust_state"] not in ("reviewed", "verified")
-                               or event["baton_id"] in stale or event["truncated"]):
+                               or event["baton_id"] in stale):
                 continue
             baton = event["baton_id"]
             for name in event["review_files"]:
@@ -139,7 +173,7 @@ def start_baton(root: Path, arm: str, baton: str, *, agent_id: str, session_id: 
         target = root / "sessions" / arm / baton
         with stage(target) as tmp:
             work = tmp / "work"
-            _project(root, work, plan, arm, prior)
+            _project(root, work, plan, arm, prior, terms)
             scan_tree(work, terms, git=arm == "B")
             session = dict(schema=SCHEMA, arm=arm, baton_id=baton, agent_id=agent_id, session_id=session_id,
                            history_messages=0, run_sha256=digest_obj(plan), delivery_version=len(prior) + 1,
