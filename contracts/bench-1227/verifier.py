@@ -22,24 +22,19 @@ if str(_PM_BRIDGE_DIR) not in sys.path:
 import local_contract  # noqa: E402
 
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
-_WINDOWS_DEFAULT_LEAN = Path(
-    r"D:\哥德巴赫\数学\哥德巴赫猜想\lean4-v4.36.0\lean-4.36.0-windows\bin\lean.exe"
-)
 
 
-def detect_lean_command(explicit_command: list[str] | None = None) -> list[str]:
-    """按优先级探测 Lean 命令：显式参数 > `LEAN_COMMAND` 环境变量 > 本机直装 Lean 4.36.0 > PATH。"""
+def detect_lean_command(explicit_command: list[str] | None = None) -> list[str] | None:
+    """按优先级探测 Lean 命令：显式参数 > `LEAN_COMMAND` 环境变量 > PATH；未找到时返回 `None`。"""
     if explicit_command:
         return list(explicit_command)
     env_cmd = os.environ.get("LEAN_COMMAND", "").strip()
     if env_cmd:
         return shlex.split(env_cmd, posix=(os.name != "nt"))
-    if _WINDOWS_DEFAULT_LEAN.is_file():
-        return [str(_WINDOWS_DEFAULT_LEAN), "--stdin"]
     which_lean = shutil.which("lean")
     if which_lean:
         return [which_lean, "--stdin"]
-    return ["lean", "--stdin"]
+    return None
 
 
 def verify_lean_source(
@@ -51,6 +46,14 @@ def verify_lean_source(
 ) -> dict[str, Any]:
     """执行单份 Lean 源码独立内核校验（拒绝 sorry/admit 及非标准公理）。"""
     cmd = detect_lean_command(command)
+    if cmd is None:
+        return {
+            "status": "unverified",
+            "reason": "lean_missing",
+            "duration_ms": 0,
+            "command": None,
+            "declaration": declaration,
+        }
     res = local_contract.lean_check(
         source,
         declaration=declaration,

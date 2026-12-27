@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -757,9 +757,7 @@ class Bench1227V3Tests(unittest.TestCase):
         self.assertEqual(missing_res["verdict"], "unverified")
 
         cmd = detect_lean_command()
-        exe = cmd[0] if cmd else ""
-        has_lean = bool(exe) and (Path(exe).is_file() or shutil.which(exe) is not None)
-        if not has_lean:
+        if cmd is None:
             self.skipTest("本机未检测到可用 Lean 可执行文件")
 
         rep_res = three_way_replay(orig, removed, replacement, declaration="demo", command=cmd, timeout=60.0)
@@ -767,6 +765,65 @@ class Bench1227V3Tests(unittest.TestCase):
 
         irr_res = three_way_replay(orig, removed, None, declaration="demo", command=cmd, timeout=60.0)
         self.assertEqual(irr_res["verdict"], "verified_irreplaceable")
+
+    def test_detect_lean_command_and_three_way_replay_stubbed(self) -> None:
+        with mock.patch.dict("os.environ", {"LEAN_COMMAND": ""}, clear=False), mock.patch(
+            "verifier.shutil.which", return_value=None
+        ):
+            self.assertIsNone(detect_lean_command())
+
+        with mock.patch.dict("os.environ", {"LEAN_COMMAND": "env-lean --stdin"}, clear=False), mock.patch(
+            "verifier.shutil.which", return_value="/usr/bin/lean"
+        ):
+            self.assertEqual(detect_lean_command(), ["env-lean", "--stdin"])
+            self.assertEqual(detect_lean_command(["explicit-lean", "--stdin"]), ["explicit-lean", "--stdin"])
+
+        with mock.patch.dict("os.environ", {"LEAN_COMMAND": ""}, clear=False), mock.patch(
+            "verifier.shutil.which", return_value="/usr/bin/lean"
+        ):
+            self.assertEqual(detect_lean_command(), ["/usr/bin/lean", "--stdin"])
+
+        # 无可用 Lean 时应直接 fail-closed，不触发 local_contract.lean_check 兜底。
+        with mock.patch("verifier.detect_lean_command", return_value=None), mock.patch(
+            "verifier.local_contract.lean_check"
+        ) as mock_check:
+            res = three_way_replay("orig", "rem", "rep", declaration="demo")
+            self.assertEqual(res["verdict"], "unverified")
+            self.assertEqual(res["original"]["reason"], "lean_missing")
+            mock_check.assert_not_called()
+
+        # 通过 stub 覆盖 three_way_replay 的全部五态判定分支（无 Lean CI 也可验证）。
+        cases = [
+            ([{"status": "unverified", "reason": "timeout"}], "rep", "unverified"),
+            ([{"status": "failed", "reason": "compile_error"}], "rep", "compile_failed"),
+            ([{"status": "kernel_checked"}, {"status": "kernel_checked"}], "rep", "no_downstream_dep"),
+            (
+                [{"status": "kernel_checked"}, {"status": "failed"}, {"status": "kernel_checked"}],
+                "rep",
+                "replaceable_wrapper",
+            ),
+            (
+                [{"status": "kernel_checked"}, {"status": "failed"}],
+                None,
+                "verified_irreplaceable",
+            ),
+            (
+                [{"status": "kernel_checked"}, {"status": "failed"}, {"status": "failed"}],
+                "rep",
+                "verified_irreplaceable",
+            ),
+        ]
+        for side_effect, replacement_src, expected in cases:
+            with self.subTest(expected=expected, replacement=replacement_src is not None):
+                with mock.patch("verifier.local_contract.lean_check", side_effect=side_effect):
+                    res = three_way_replay(
+                        "orig",
+                        "rem",
+                        replacement_src,
+                        declaration="demo",
+                        command=["stub-lean", "--stdin"],
+                    )
+                    self.assertEqual(res["verdict"], expected)
 
 
 if __name__ == "__main__":
