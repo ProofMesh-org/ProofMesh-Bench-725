@@ -166,11 +166,18 @@ class TestSchemasAndValidator(unittest.TestCase):
     def test_statement_key_is_conservative(self):
         self.assertEqual(statement_key("x ≤ 3"), statement_key("x <=  3"))
         self.assertEqual(statement_key("∀ n, P n"), statement_key("forall n, P n"))
+        self.assertEqual(statement_key("P <=> Q"), statement_key("P ↔ Q"))
+        self.assertEqual(statement_key("a − b"), statement_key("a - b"))
         self.assertEqual(statement_key("(a = b)"), statement_key("a = b"))
         self.assertNotEqual(statement_key("a = b"), statement_key("b = a"))
         self.assertNotEqual(statement_key("P x"), statement_key("P y"))
         self.assertNotEqual(statement_key("x < 3"), statement_key("x ≤ 3"))
         self.assertEqual(canonical.statement_set(["P", "Q", "P"]), canonical.statement_set(["Q", "P"]))
+
+    def test_validate_pattern_rejects_trailing_newline(self):
+        item = copy.deepcopy(_master()["items"][0])
+        item["source"]["commit"] = "a" * 40 + "\n"
+        self.assertTrue(any("commit" in e for e in validate.validate_instance(item, "item.schema.json")))
 
     def test_load_json_rejects_duplicate_keys(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -220,7 +220,15 @@ def lint_responses(pack: dict[str, Any], responses_doc: dict[str, Any]) -> dict[
                                 add(warnings, iid, f"{loc}.bridge.premises[{pi}]", "duplicate_premise", f"前提存在重复项: {p!r}")
                             norm_seen.add(np)
                             code, sug = strip_suggestion(p)
-                            if code:
+                            if code == "empty_statement":
+                                add(
+                                    errors,
+                                    iid,
+                                    f"{loc}.bridge.premises[{pi}]",
+                                    "empty_premise",
+                                    "bridge.premises 中不允许空字符串前提",
+                                )
+                            elif code:
                                 add(
                                     warnings,
                                     iid,
@@ -305,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_out:
         out_path = Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     print(
         f"[bridge-lint] items={report['pack_items']} responses={report['responses_count']} "

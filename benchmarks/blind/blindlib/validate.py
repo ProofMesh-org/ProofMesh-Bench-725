@@ -9,11 +9,12 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any
 
-from .canonical import BlindError, ISO_UTC_RE, load_json
+from .canonical import BlindError, ISO_UTC_RE, canonical_bytes, load_json
 
 SCHEMA_DIR = Path(__file__).resolve().parents[1] / "schema"
 _SUPPORTED = {
@@ -116,20 +117,30 @@ def _validate(value: Any, schema: dict[str, Any], root: dict[str, Any], base: st
             errors.append(f"{path}: string shorter than {schema['minLength']}")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errors.append(f"{path}: string longer than {schema['maxLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            errors.append(f"{path}: {value!r} does not match pattern {schema['pattern']!r}")
+        if "pattern" in schema:
+            pat = schema["pattern"]
+            # Python 的 `$` 允许匹配字符串末尾的 `\n`；强制改写为 `\Z` 防止尾换行绕过
+            if pat.endswith("$") and not pat.endswith(r"\$"):
+                pat = pat[:-1] + r"\Z"
+            if not re.search(pat, value):
+                errors.append(f"{path}: {value!r} does not match pattern {schema['pattern']!r}")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            errors.append(f"{path}: {value} < minimum {schema['minimum']}")
-        if "maximum" in schema and value > schema["maximum"]:
-            errors.append(f"{path}: {value} > maximum {schema['maximum']}")
+        if not math.isfinite(value):
+            errors.append(f"{path}: non-finite number {value!r}")
+        else:
+            if "minimum" in schema and value < schema["minimum"]:
+                errors.append(f"{path}: {value} < minimum {schema['minimum']}")
+            if "maximum" in schema and value > schema["maximum"]:
+                errors.append(f"{path}: {value} > maximum {schema['maximum']}")
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             errors.append(f"{path}: fewer than {schema['minItems']} items")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             errors.append(f"{path}: more than {schema['maxItems']} items")
-        if schema.get("uniqueItems") and len({repr(v) for v in value}) != len(value):
-            errors.append(f"{path}: items are not unique")
+        if schema.get("uniqueItems"):
+            seen_canon = {canonical_bytes(v) for v in value}
+            if len(seen_canon) != len(value):
+                errors.append(f"{path}: items are not unique")
         if "items" in schema:
             for i, item in enumerate(value):
                 _validate(item, schema["items"], root, base, f"{path}[{i}]", errors)
