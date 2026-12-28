@@ -13,6 +13,7 @@ from .manifest import checked, commit, inventory, read_run, stage, write
 from .replay_audit import read_audit, source_metrics
 from .reviews import resolve
 from .schema import ARMS, SCHEMA, TARGETS, millis, require, timestamp, token_count
+from .telemetry import atlas_query_contribution, blocked_heartbeat_alert, token_telemetry_coverage
 from .workspace import history, interrupted_lineage
 
 
@@ -45,6 +46,10 @@ def _arm(rows: list[dict], included: set[str]) -> dict:
             if goal and c["kernel_checked"]:
                 closed.add(goal)
     repeats = sum(bool(r["known_barrier_repeats"]) for r in later)
+    atlas = atlas_query_contribution(chosen)
+    token_coverage = token_telemetry_coverage(chosen)
+    blocked = [r["baton_id"] for r in chosen if (r.get("heartbeat_alert") or {}).get("alert")
+               or blocked_heartbeat_alert(r.get("heartbeat_phase")).get("alert")]
     return dict(
         n=len(chosen), handovers=len(later),
         handover_comprehension_min=mean(times) / 60_000 if times and None not in times else None,
@@ -52,7 +57,9 @@ def _arm(rows: list[dict], included: set[str]) -> dict:
         repeated_batons=repeats, eligible_deliveries=sorted(accepted), verified_reuse=sorted(reused),
         cross_agent_verified_reuse_rate=len(reused) / len(accepted) if accepted else None,
         lean_clean=all(r["lean_clean"] for r in chosen), closed=sorted(closed),
-        replay_goals=sorted(joint), **source_metrics(chosen), **_economics(chosen))
+        replay_goals=sorted(joint), atlas_query_contribution=atlas,
+        token_telemetry_coverage=token_coverage, blocked_heartbeat_alerts=blocked,
+        **source_metrics(chosen), **_economics(chosen))
 
 
 def _compare(audits: dict, included: dict, resolved: dict, *, endpoints: bool) -> dict:
@@ -79,7 +86,9 @@ def _compare(audits: dict, included: dict, resolved: dict, *, endpoints: bool) -
     )
     ratio = c["tokens_used"] / b["tokens_used"] if b["tokens_used"] and c["tokens_used"] else None
     all_rows = [r for a in ARMS for r in audits[a]["batons"] if r["baton_id"] in included[a]]
-    return dict(arms=arms, metrics=values, frontier_depth_delta_C_minus_B=delta,
+    return dict(arms=arms, metrics=values, atlas_query_contribution=arms["C"]["atlas_query_contribution"],
+                token_telemetry_coverage={a: row["token_telemetry_coverage"] for a, row in arms.items()},
+                frontier_depth_delta_C_minus_B=delta,
                 joint_goals=sorted(joint), token_ratio_C_over_B=ratio,
                 tokens_per_joint_goal=c["tokens_used"] / len(joint) if joint and c["tokens_used"] else None,
                 totals=_economics(all_rows))
@@ -201,6 +210,13 @@ def score(root: Path, cards: list[dict], third: dict | None = None) -> dict:
     plan, _ = read_run(root)
     key = verify_blind(root)
     audits = {a: read_audit(root, plan, a) for a in ARMS}
+    for arm in ARMS:
+        events = {event["baton_id"]: event for event in history(root, plan, arm)}
+        for row in audits[arm]["batons"]:
+            event = events.get(row["baton_id"], {})
+            for field in ("atlas_queries", "token_telemetry", "heartbeat_phase", "heartbeat_alert"):
+                if field in event:
+                    row[field] = event[field]
     participants = set()
     for a in ARMS:
         for event in history(root, plan, a):

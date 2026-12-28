@@ -19,6 +19,7 @@ from .manifest import (checked, commit, inventory, read_run, read_seal, seal_dir
 from .runtime import atlas_state, handoff, lean_command, sandbox
 from .schema import (ARMS, CONTROL_KEYS, GRACE_MINUTES, SCHEMA, fields, identifier,
                      millis, now, require, timestamp, token_count, validate_observation)
+from .telemetry import read_jsonl
 
 
 @contextmanager
@@ -217,7 +218,13 @@ def run_worker(root: Path, arm: str, baton: str, command: list[str]) -> int:
         try:
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(command, 0)
-            proc = subprocess.run(sandbox(work, arm) + command, timeout=remaining)
+            isolated = sandbox(work, arm)
+            marker = isolated.index("--")
+            isolated[marker:marker] = ["--setenv", "PM1227_ATLAS_AUDIT_PATH", "/work/atlas_query_audit.jsonl",
+                                       "--setenv", "PM1227_RELAY_ARM", arm,
+                                       "--setenv", "PM1227_RELAY_BATON_ID", baton,
+                                       "--setenv", "PM1227_RELAY_ROLE", "worker"]
+            proc = subprocess.run(isolated + command, timeout=remaining)
         except subprocess.TimeoutExpired as exc:
             write(interruption, {"stop_reason": "budget_exceeded"})
             raise ValueError("baton budget expired, seal the interrupted baton") from exc
@@ -287,6 +294,8 @@ def seal_baton(root: Path, arm: str, baton: str, observation: dict, *, logs: Pat
             obs.update(truncated=True, stop_reason=obs["stop_reason"] or "budget_exceeded")
         record = dict(session, **obs, wall_clock_ms=duration)
         record["finished_at"] = finish
+        audit_path = work / "atlas_query_audit.jsonl"
+        record["atlas_queries"] = read_jsonl(audit_path)
         names = inventory(work)
         for name in record["review_files"]:
             require(name in names and not name.startswith((".git/", "inputs/", "kb/"))

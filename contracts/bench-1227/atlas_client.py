@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,10 @@ class ResidentAtlasClient:
         lean_roots: list[str] | None = None,
         include_ledger: bool = True,
         threads: int = 4,
+        audit_path: str | Path | None = None,
+        relay_baton_id: str | None = None,
+        relay_arm: str | None = None,
+        relay_role: str | None = None,
     ) -> None:
         self.atlas_bin = detect_pm_atlas_bin(atlas_bin)
         if self.atlas_bin is None:
@@ -52,7 +58,13 @@ class ResidentAtlasClient:
         self.lean_roots = list(lean_roots or [])
         self.include_ledger = include_ledger
         self.threads = max(1, int(threads))
+        configured_audit = audit_path or os.environ.get("PM1227_ATLAS_AUDIT_PATH", "").strip()
+        self.audit_path = Path(configured_audit) if configured_audit else None
+        self.relay_baton_id = relay_baton_id or os.environ.get("PM1227_RELAY_BATON_ID")
+        self.relay_arm = relay_arm or os.environ.get("PM1227_RELAY_ARM")
+        self.relay_role = relay_role or os.environ.get("PM1227_RELAY_ROLE", "atlas_query")
         self._lock = threading.Lock()
+        self._audit_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
 
     def _build_cmd(self) -> list[str]:
@@ -157,7 +169,34 @@ class ResidentAtlasClient:
             params["assumption"] = assumption
         if min_trust:
             params["min_trust"] = min_trust
-        return self._rpc({"op": "query", "params": params})
+        started = time.perf_counter()
+        try:
+            result = self._rpc({"op": "query", "params": params})
+        except Exception as exc:
+            self._write_query_audit(params, None, (time.perf_counter() - started) * 1000, str(exc))
+            raise
+        self._write_query_audit(params, result, (time.perf_counter() - started) * 1000, None)
+        return result
+
+    def _write_query_audit(self, params: dict[str, Any], result: dict[str, Any] | None,
+                           duration_ms: float, error: str | None) -> None:
+        if self.audit_path is None:
+            return
+        hits = result.get("hits", []) if isinstance(result, dict) else []
+        ids = [hit.get("doc_id", hit.get("id")) for hit in hits if isinstance(hit, dict)]
+        ids = [item for item in ids if isinstance(item, str) and item]
+        event = {"event": "atlas_query", "timestamp": datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                 "baton_id": self.relay_baton_id, "arm": self.relay_arm, "role": self.relay_role,
+                 "query": params["query"], "filters": {k: v for k, v in params.items() if k != "query"},
+                 "hit_card_ids": ids, "hit_count": len(ids), "duration_ms": round(duration_ms, 3),
+                 "ok": bool(result and result.get("ok", False)) if error is None else False}
+        if error:
+            event["error"] = error[:500]
+        raw = (json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._audit_lock, self.audit_path.open("ab") as stream:
+            stream.write(raw)
+            stream.flush()
 
     def _terminate_locked(self) -> None:
         if self._proc is None:
