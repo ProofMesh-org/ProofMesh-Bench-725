@@ -35,7 +35,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
-from handoff import handoff_from_dict, promote_draft_to_kb_v3  # noqa: E402
+from handoff import handoff_from_dict, review_pm_handoff  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -168,7 +168,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_pm_review",
-        "description": "非作者独立复核 ProofMesh 交付；传入 entry_id 时自动按复核/Lean 回执将草稿晋级入正式 `kb/v3/`。",
+        "description": "非作者独立复核。只有 Host 已核验且本地按冻结工单重编通过的 Lean 叶子才能晋级 verified。",
         "inputSchema": {
             "type": "object",
             "required": [
@@ -190,7 +190,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "author_id": {"type": "string"},
                 "statement_false": {"type": "boolean"},
                 "entry_id": {"type": "string"},
-                "lean_receipt": {"type": "object"},
+                "lean_receipt": {"type": "object", "description": "仅兼容旧调用。不会采用调用方自报的核验结果。"},
                 "sync_knowledge": {"type": "boolean"},
                 "refresh_atlas": {"type": "boolean"},
             },
@@ -406,34 +406,20 @@ class Research1227App:
                 # 强制剥离 Agent 自报可信等级，一律作为 draft 提交。
                 handoff = handoff_from_dict(args["handoff"], allow_trusted_state=False)
                 category = args.get("category")
-                content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=entry_id)
-
                 # 安全提交顺序：先提交 ProofMesh 成功拿到回执，再落盘 `_drafts/`。
-                # 若服务端失败，本地 `_drafts/` 与正式 `kb/v3/` 均零文件写入。
-                record = pm.prepare_delivery(
+                # 服务端失败时不生成草稿或正式文档。
+                record = handoff.prepare_pm_delivery(
+                    pm,
+                    entry_id=entry_id,
+                    category=category,
                     project_id=str(args["project_id"]),
                     work_id=str(args["work_id"]),
                     work_version=int(args["work_version"]),
                     lease_epoch=int(args["lease_epoch"]),
                     request_id=str(args["request_id"]),
-                    kind=handoff.delivery_kind,
-                    config_sha256=cfg_sha,
-                    evidence_level=handoff.evidence_level,
-                    content_text=content_text,
-                    input_fingerprint=fp,
                 )
-                receipt = pm.submit_delivery(record)
-
-                draft_path: str | None = None
-                if self.kb_v3_root is not None:
-                    saved = handoff.save_draft(
-                        self.kb_v3_root,
-                        entry_id,
-                        category=category,
-                        delivery_receipt=receipt,
-                    )
-                    draft_path = str(saved)
-
+                receipt, saved = handoff.submit_pm_delivery(pm, record, self.kb_v3_root)
+                draft_path = str(saved) if saved is not None else None
                 out = {
                     "ok": True,
                     "entry_id": entry_id,
@@ -455,55 +441,39 @@ class Research1227App:
                 note = str(args["note"])
                 reviewer_id = str(args["reviewer_id"])
                 author_id = str(args["author_id"])
-                statement_false = bool(args.get("statement_false", False))
-                res = pm.review_delivery(
-                    project_id=str(args["project_id"]),
-                    delivery_id=str(args["delivery_id"]),
-                    version=int(args["version"]),
-                    decision=decision,
-                    note=note,
-                    reviewer_id=reviewer_id,
-                    author_id=author_id,
-                    statement_false=statement_false,
-                )
-                promoted_path: str | None = None
-                knowledge_receipt: dict[str, Any] | None = None
-                atlas_stats: dict[str, Any] | None = None
+                for flag in ("statement_false", "sync_knowledge", "refresh_atlas"):
+                    if type(args.get(flag, False)) is not bool:
+                        raise ValueError(f"{flag} must be boolean")
+                if reviewer_id == author_id:
+                    raise pm_bridge.BridgeError("self-review forbidden", error_code="self_review_forbidden")
+                review = {
+                    "project_id": str(args["project_id"]),
+                    "delivery_id": str(args["delivery_id"]),
+                    "version": int(args["version"]),
+                    "decision": decision,
+                    "note": note,
+                    "reviewer_id": reviewer_id,
+                    "author_id": author_id,
+                    "statement_false": args.get("statement_false", False)
+                    or (decision == "needs_revision" and pm_bridge.is_statement_false_note(note)),
+                }
                 entry_id = args.get("entry_id")
-                if entry_id and self.kb_v3_root is not None:
-                    promoted = promote_draft_to_kb_v3(
+                if args.get("sync_knowledge") and (not entry_id or self.kb_v3_root is None):
+                    raise ValueError("sync_knowledge requires entry_id and a configured KB")
+                if entry_id and self.kb_v3_root is not None and not pm.dry_run:
+                    # Never pass reviewer's lean_receipt through as verification evidence.
+                    out = review_pm_handoff(
+                        pm,
                         self.kb_v3_root,
                         str(entry_id),
-                        decision=decision,
-                        reviewer_id=reviewer_id,
-                        author_id=author_id,
-                        review_note=note,
-                        statement_false=statement_false,
-                        lean_receipt=args.get("lean_receipt"),
-                        review_receipt=res,
+                        **review,
+                        sync_knowledge=args.get("sync_knowledge", False),
+                        lean_command=self.lean_command,
                     )
-                    promoted_path = str(promoted)
-                    # 仅已进入正式 kb/v3/（reviewed / verified / refuted）的条目才允许同步 /knowledge。
-                    if bool(args.get("sync_knowledge", False)) and promoted.parent.name != "_drafts":
-                        promoted_doc = json.loads(promoted.read_text(encoding="utf-8"))
-                        ke = handoff_from_dict(promoted_doc, allow_trusted_state=True).to_pm_knowledge_entry(
-                            str(entry_id),
-                            category=promoted_doc.get("category"),
-                        )
-                        knowledge_receipt = pm.record_knowledge(
-                            project_id=str(args["project_id"]),
-                            **ke,
-                        )
-                    if bool(args.get("refresh_atlas", False)) and self.atlas_client is not None:
-                        atlas_stats = self.atlas_client.refresh()
-
-                out = dict(res)
-                if promoted_path is not None:
-                    out["promoted_path"] = promoted_path
-                if knowledge_receipt is not None:
-                    out["knowledge_receipt"] = knowledge_receipt
-                if atlas_stats is not None:
-                    out["atlas_stats"] = atlas_stats
+                    if args.get("refresh_atlas") and self.atlas_client is not None:
+                        out["atlas_stats"] = self.atlas_client.refresh()
+                else:
+                    out = pm.review_delivery(**review)
                 self.telemetry.record(
                     tool=name,
                     ok=True,

@@ -996,7 +996,7 @@ class Bench1227V3Tests(unittest.TestCase):
                 self.assertEqual(imp["impacted_count"], 1)
                 self.assertEqual(imp["impacted"][0]["doc_id"], "lemma-b")
 
-                # 4. Agent D 提交修复版并携带合法 Lean 标准公理回执晋级为 verified
+                # 4. Agent D 的研究交付没有受信验证。手填回执不能晋级为 verified。
                 app_p.call_tool("pm1227_pm_create_work", {
                     "project_id": "relay4",
                     "work_id": "w-d",
@@ -1032,13 +1032,17 @@ class Bench1227V3Tests(unittest.TestCase):
                     "refresh_atlas": True,
                 })
 
+                reviewed = json.loads(app_d.call_tool("pm1227_atlas_query", {
+                    "query": "delta_key_44",
+                })["content"][0]["text"])
+                self.assertEqual(reviewed["hits"][0]["trust_state"], "reviewed")
+                self.assertFalse(reviewed["hits"][0]["needs_recheck"])
                 qu = json.loads(app_d.call_tool("pm1227_atlas_query", {
                     "query": "delta_key_44",
                     "unconditional_only": True,
                 })["content"][0]["text"])
-                self.assertEqual(qu["retrieval_status"], "direct_hit")
-                self.assertEqual(qu["hits"][0]["trust_state"], "verified")
-                self.assertFalse(qu["hits"][0]["needs_recheck"])
+                self.assertEqual(qu["retrieval_status"], "zero_direct_hits")
+                self.assertEqual(qu["hits"], [])
 
                 # 5. CLI eval-retrieval 端到端验证（含真实磁盘新增文件 refresh 耗时）
                 eval_file = td_path / "eval_suite.json"
@@ -1046,7 +1050,8 @@ class Bench1227V3Tests(unittest.TestCase):
                     json.dumps({
                         "top5_target": 0.90,
                         "queries": [
-                            {"id": "q1", "query": "delta_key_44", "expected_ids": ["lemma-d-fixed"], "unconditional_only": True},
+                            {"id": "q1", "query": "delta_key_44", "expected_ids": ["lemma-d-fixed"], "min_trust": "reviewed"},
+                            {"id": "q1_gate", "query": "delta_key_44", "unconditional_only": True, "expect_zero_hits": True},
                             {"id": "q2", "query": "beta_key_22", "expected_ids": ["lemma-b"], "expect_needs_recheck_id": "lemma-b"},
                             {"id": "q3", "query": "unknown_math_xyz_99", "unconditional_only": True, "expect_zero_hits": True},
                         ],

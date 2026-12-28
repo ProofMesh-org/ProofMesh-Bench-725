@@ -171,7 +171,8 @@ class FiveStageProtocolTests(unittest.TestCase):
             ("needs_revision", True, None, "refuted", "barriers"),
             ("accepted", False, None, "reviewed", "handoffs"),
             ("accepted", False, dict(proof, axioms=["sorryAx"]), "reviewed", "handoffs"),
-            ("accepted", False, proof, "verified", "handoffs"),
+            # Offline caller JSON alone is never trusted kernel evidence.
+            ("accepted", False, proof, "reviewed", "handoffs"),
         ]
         for decision, false, receipt, state, directory in cases:
             with self.subTest(state=state), tempfile.TemporaryDirectory() as root:
@@ -250,6 +251,7 @@ class FiveStageProtocolTests(unittest.TestCase):
                     receipts.append(out["receipt"])
                     draft = json.loads(read(Path(out["draft_path"])))
                     self.assertEqual(draft.pop("pm_delivery_receipt"), out["receipt"])
+                    self.assertEqual(draft.pop("_pm_draft_format"), 2)
                     record, = (root / "outbox").glob("*.json")
                     content = json.loads(read(record))["payload"]["content"]
                     self.assertEqual(draft, json.loads(content))

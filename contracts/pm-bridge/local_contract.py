@@ -253,12 +253,15 @@ private def inspectSource (source target helper original : String) : Elab.Comman
     return Json.mkObj [("interrupted", toJson true)]
   let mut output := ""
   let mut errors := #[]
+  let mut ends := #[]
   for msg in st.commandState.messages.toList do
     let m ← msg.serialize
     output := output ++ m.toString
     if m.severity == .error then
       errors := errors.push (Json.arr #[toJson m.pos.line, toJson m.pos.column, toJson (toString m.kind), toJson m.data])
+      ends := ends.push (toJson m.endPos)
   let result := [("output", toJson output), ("errors", Json.arr errors),
+                 ("errorEnds", Json.arr ends),
                  ("failed", toJson st.commandState.messages.hasErrors)]
   let env := st.commandState.env
   let name := target.toName
@@ -326,6 +329,20 @@ def _run_lean_driver(request: dict[str, Any]) -> int:
         print(f"'{target}' {summary}")
     # Diagnostics are always data, even when they themselves resemble a receipt.
     meta = {"stdout": output, "stderr": raw.stderr}
+    # Preserve the typed error count and ranges for M4 before clipping display
+    # output. These diagnostics cannot authorize a receipt or a replay verdict.
+    ends = data.pop("errorEnds", [])
+    if data.get("failed") and not reason and not raw.stderr:
+        errors = data.get("errors", [])
+        meta["diagnostics"] = {
+            "stdout_chars": len(output), "stderr_chars": 0,
+            "single_unsolved": len(errors) == 1 and errors[0][2] == "Tactic.unsolvedGoals",
+        }
+        if len(output) <= 2000 and len(ends) == len(errors):
+            meta["error_ranges"] = [
+                {"pos": {"line": line, "column": col}, "endPos": end, "kind": kind, "data": message}
+                for (line, col, kind, message), end in zip(errors, ends)
+            ]
     if reason:
         meta["reason"] = reason
     if request["helper"]:

@@ -13,10 +13,10 @@ from pathlib import Path
 from benchmarks.blind.blindlib.canonical import canonical_bytes, digest_obj, load_json
 
 from .leakcheck import files, scan_text, scan_tree
-from .lean import audit_source, checked_lean, verify
+from .lean import audit_source, checked_lean
 from .manifest import (checked, commit, inventory, read_run, read_seal, seal_dir,
                        sha, stage, write)
-from .runtime import atlas_state, handoff, sandbox
+from .runtime import atlas_state, handoff, lean_command, sandbox
 from .schema import (ARMS, CONTROL_KEYS, GRACE_MINUTES, SCHEMA, fields, identifier,
                      millis, now, require, timestamp, token_count, validate_observation)
 
@@ -245,17 +245,17 @@ def _publish(work: Path, record: dict) -> None:
     item.compute_artifact_hashes(work)
     item.save_draft(kb, baton)
     if review and not record["truncated"]:
-        receipt = None
+        artifact = None
         if "lean_path" in review:
-            source = (work / review["lean_path"]).read_text("utf-8")
-            receipt = verify(source, review["declaration"]) if checked_lean(audit_source(source)) else None
-            require(checked_lean(receipt), "cannot promote without a clean Lean receipt")
-            receipt = {k: receipt[k] for k in ("status", "axioms", "duration_ms")}
+            raw = (work / review["lean_path"]).read_bytes()
+            require(checked_lean(audit_source(raw.decode("utf-8"))), "cannot promote without a clean Lean audit")
+            artifact = (review["lean_path"], raw, review["declaration"])
             state = record["trust_state"] = "verified"
         path = handoff.promote_draft_to_kb_v3(
             kb, baton, reviewer_id=review["reviewer_id"], author_id=item.author_id,
             decision="accepted" if decision == "accepted" else "needs_revision",
-            statement_false=decision == "refuted", review_note=review["note"], lean_receipt=receipt)
+            statement_false=decision == "refuted", review_note=review["note"],
+            lean_artifact=artifact, lean_command=lean_command() if artifact else None)
         require(load_json(path)["trust_state"] == state, "inconsistent promotion")
     record["needs_recheck"] = atlas_state(kb, [baton, *item.depends_on])
 
