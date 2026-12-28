@@ -32,9 +32,11 @@ python contracts/bench-1227/workbench_cli.py bind --project alpha --dry-run
 确认输出无误后去掉 `--dry-run` 正式绑定。
 
 ### 3. 编译并启动 Rust 常驻检索引擎 `pm-atlas`
+下例中的 `<toolchain-bin>` 和 `<repo-root>` 分别替换为本机工具链目录和仓库根目录。
+
 Windows 本机需使用 `gnu` 工具链 + ASCII `CARGO_TARGET_DIR`（避免 `hermes/git/usr/bin/link.exe` 冲突与非 ASCII 路径报错）：
 ```powershell
-$env:PATH = "d:\哥德巴赫\scratch\w64devkit\bin;" + $env:PATH
+$env:PATH = "<toolchain-bin>;" + $env:PATH
 $env:CARGO_TARGET_DIR = "$env:TEMP\pm725_v3_target"
 cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.toml -p pm-atlas
 ```
@@ -44,18 +46,18 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 - **仅回环 HTTP（拒绝非 `127.0.0.1` / `[::1]` 地址）**：
   `pm-atlas serve --kb-root kb/v3 --http 127.0.0.1:18790`
 
-### 4. Agent MCP 接入配置示例（7 个轻量核心工具）
+### 4. Agent MCP 接入配置示例（10 个轻量核心工具）
 ```json
 {
   "mcpServers": {
     "proofmesh-research-1227": {
       "command": "python",
-      "args": ["d:/哥德巴赫/scratch/pm725_work_fixes/contracts/bench-1227/mcp_server.py"],
+      "args": ["<repo-root>/contracts/bench-1227/mcp_server.py"],
       "env": {
         "PM_BASE_URL": "https://<proofmesh-host>",
         "PM_TOKEN": "<member-bearer-token>",
-        "PM1227_KB_V3_ROOT": "d:/哥德巴赫/scratch/pm725_work_fixes/kb/v3",
-        "PM1227_TELEMETRY_PATH": "d:/哥德巴赫/scratch/pm725_work_fixes/.pm1227_telemetry_calls.jsonl"
+        "PM1227_KB_V3_ROOT": "<repo-root>/kb/v3",
+        "PM1227_TELEMETRY_PATH": "<repo-root>/.pm1227_telemetry_calls.jsonl"
       }
     }
   }
@@ -73,6 +75,24 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 8. `pm1227_pm_submit_handoff` — 校验 6 字段交接单（强制 `draft`），**先提交 ProofMesh 成功后落盘 `kb/v3/_drafts/`**，严禁未复核写入正式知识库
 9. `pm1227_pm_review` — 非作者独立复核；传入 `entry_id` 时按复核/Lean 标准公理回执晋级为 `reviewed` / `verified` / `refuted` 入正式 `kb/v3/`
 10. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 180s）或三路重放依赖归因
+
+### 5. Lean 核验与三路重放
+
+按顺序选择显式参数、`LEAN_COMMAND`（完整命令，如 `lake env lean --stdin`）、`PM_LEAN_BIN`（单个可执行文件路径）和 `PATH` 中的 `lean`。后两项自动附加 `--stdin`。路径含空格时可在变量值中用双引号包住路径。找不到 Lean 时返回 `unverified / lean_missing`。引号不配对或可执行文件名为空时返回 `unverified / lean_config_error`，不回退或启动子进程。
+
+核验器将源码作为字符串交给固定的 Lean 4.36.0 驱动。驱动按源码的导入头创建独立环境，检查是否读到文件末尾，再从内核环境查找本次声明的精确名称并用 `Lean.collectAxioms` 收集公理。只有带本次随机标记的完整回执可用于核验。源码的打印内容只作诊断。`#exit` 中断、回执缺失及目标输出歧义均返回 `unverified`。驱动仍会执行 Lean 元程序，处理外部输入时需在隔离环境中运行。
+
+| 重放结果 | 判据 |
+| --- | --- |
+| `compile_failed` | 原始源码编译失败或公理不合规。 |
+| `no_downstream_dep` | 只删除一个完整声明，保留的目标类型定义相等且仍通过核验。 |
+| `replaceable_wrapper` | 已确认直接依赖，替代独立于被删声明，目标类型经 `Kernel.isDefEq` 判为定义相等，且证明通过核验。 |
+| `verified_irreplaceable` | 已确认直接依赖，未提供替代，或同型且独立的常规替代仅因证明目标未闭合而失败。该结果只描述本次重放，不能排除其他证明。 |
+| `unverified` | 证据不足、超时、删除诊断截断、无关报错、替代缺名或语法错误、类型改变、替代重用被删声明等。 |
+
+直接依赖要求原目标的类型或证明项直接引用被删常量。删除后必须有对应的缺名诊断，全部错误的行列位置都要落在消费者声明的左闭右开范围内。同一行的后续 `#check` 也在范围外。比较类型时，两个源码须使用相同的导入头，局部定义各自在原环境中展开。
+
+核验器按 Lean 语法树检查整个失败的替代证明。只有直接作用于目标的白名单策略或其组合（如 `simp`、`intros <;> omega`、M4 的 `first` / `solve` 分支）才可计入。唯一的未解目标诊断须指向外层 `by` 或这些分支末尾的 `done`，也接受直接调用 `simp` 时的无进展诊断。`skip`、`(skip)`、`have` 子目标、局部宏重定义及其他未识别的失败证明均返回 `unverified`。失败的替代本身仍为 `rejected`。
 
 ---
 

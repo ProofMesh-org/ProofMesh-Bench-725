@@ -10,8 +10,9 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
-import tempfile
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -138,35 +139,245 @@ def validate_receipt(bound: dict[str, str], receipt: dict[str, str], *, now: int
     if int(receipt["expires_at"]) <= (int(time.time()) if now is None else now):
         raise ContractError("receipt expired")
 
-def lean_check(source: str, *, declaration: str = "smoke_true", command: list[str] | None = None, timeout: float = 20.0) -> dict[str, Any]:
-    """Run fixed supplied Lean text in a fresh Lean process; timeout is unverified."""
-    if re.search(r"\b(sorry|admit)\b", source): return {"status": "rejected", "reason": "placeholder_proof_forbidden", "duration_ms": 0}
-    start = time.monotonic()
+
+# This program, not the submission, is the input to Lean. The submitted text is
+# a string literal parsed in a fresh environment with its own import header.
+_LEAN_DRIVER = r"""
+import Lean.Elab.Frontend
+import Lean.Util.CollectAxioms
+import Lean.Meta.Transform
+
+open Lean
+set_option Elab.async false
+
+private def spanOf (name : Name) : Elab.Command.CommandElabM Json := do
+  let some ranges ← findDeclarationRanges? name | return .null
+  let r := ranges.range
+  return toJson #[r.pos.line, r.pos.column, r.endPos.line, r.endPos.column]
+
+-- Only compare terms in their common imported environment. Names introduced
+-- by the two files can coincide while denoting different definitions.
+private def commonType (base env : Environment) (ty : Expr) : CoreM Expr := do
+  Core.transform ty (pre := fun e => do
+    let .const name levels := e | return .continue
+    if base.contains name then return .done e
+    let some (.defnInfo d) := env.toKernelEnv.find? name | throwError "unshared constant"
+    return .visit (d.value.instantiateLevelParams d.levelParams levels))
+
+private def sameType (base : Environment) (header : Elab.HeaderSyntax)
+    (original : String) (candidate : ConstantInfo) : Elab.Command.CommandElabM Bool := do
+  let ctx := Parser.mkInputContext original "<original>"
+  let (hdr, parser, msgs) ← Parser.parseHeader ctx
+  if Elab.headerToImports hdr != header.imports || Elab.HeaderSyntax.isModule hdr != header.isModule ||
+      msgs.hasErrors then return false
+  let st ← Elab.IO.processCommands ctx parser (Elab.Command.mkState base msgs {})
+  if st.commandState.messages.hasErrors || !st.commands.back?.any (·.isOfKind ``Parser.Command.eoi) then
+    return false
+  let env := st.commandState.env
+  let some ref := env.toKernelEnv.find? candidate.name | return false
+  if ref.levelParams.length != candidate.levelParams.length || ref.isTheorem != candidate.isTheorem then
+    return false
+  let ty := ref.instantiateTypeLevelParams (candidate.levelParams.map Level.param)
+  let a ← Elab.Command.liftCoreM <| commonType base env ty
+  let b ← Elab.Command.liftCoreM <| commonType base (← getEnv) candidate.type
+  let .ok same := Kernel.isDefEq base {} a b | return false
+  return same
+
+private def steps (seq : Syntax) : Array Syntax :=
+  if seq.isOfKind ``Parser.Tactic.tacticSeq && seq[0].isOfKind ``Parser.Tactic.tacticSeq1Indented
+  then seq[0][0].getSepArgs else #[]
+
+-- Match complete syntax nodes, never tokens found inside a nested proof.
+private partial def routineStep (base : Environment) (t : Syntax) (allowExact : Bool) : Bool := Id.run do
+  if t.isOfKind ``Parser.Tactic.«tactic_<;>_» then
+    return (t[0].isOfKind ``Parser.Tactic.intros || routineStep base t[0] allowExact) &&
+           routineStep base t[2] allowExact
+  if allowExact && t.isOfKind ``Parser.Tactic.exact then
+    let arg := t[1]
+    return arg.isIdent || (arg.isOfKind ``Parser.Term.app && arg[0].isIdent &&
+      arg[1].getArgs.all fun a => a.isIdent || a.isNatLit?.isSome)
+  let keyword := t[0].getAtomVal
+  unless ["simp", "simp_all", "omega", "decide", "trivial", "rfl", "grind", "aesop",
+          "linarith", "norm_num", "ring", "tauto"].contains keyword do return false
+  let .ok bare := Parser.runParserCategory base `tactic keyword | return false
+  return t == bare
+
+private def routineGoal (base : Environment) (proof : Syntax) : Option Syntax := do
+  let ts := steps proof[1]
+  if !ts.isEmpty && ts.all (fun t => routineStep base t true) then return proof[0]
+  -- #109 uses first with one or more solve branches and a final goal check.
+  let #[choice] := ts | none
+  guard (choice.isOfKind ``Parser.Tactic.first)
+  let branches := choice[1].getArgs
+  guard (branches.size >= 2)
+  for branch in branches.pop do
+    let #[attempt] := steps branch[1] | none
+    guard (attempt.isOfKind ``Lean.solveTactic)
+    let #[alt] := attempt[1].getArgs | none
+    let #[t] := steps alt[1] | none
+    guard (routineStep base t false)
+  let #[last] := steps (← branches.back?)[1] | none
+  guard (last.isOfKind ``Parser.Tactic.done)
+  return last
+
+private def routineSpan (base : Environment) (commands : Array Syntax) (map : FileMap)
+    (name : Name) : Json := Id.run do
+  for cmd in commands do
+    -- A local macro or tactic registration can give a trusted spelling new semantics.
+    if [``Parser.Command.open, ``Parser.Command.section, ``Parser.Command.variable,
+        ``Parser.Command.namespace, ``Parser.Command.set_option].contains cmd.getKind then continue
+    unless cmd.isOfKind ``Parser.Command.declaration && cmd[0][1].isNone do return .null
+    let d := cmd[1]
+    unless d.isOfKind ``Parser.Command.theorem && d[1][0].getId == name &&
+        d[3].isOfKind ``Parser.Command.declValSimple do continue
+    let proof := d[3][1]
+    unless proof.isOfKind ``Parser.Term.byTactic do continue
+    let some goal := routineGoal base proof | continue
+    let some start := goal.getPos? | continue
+    let some r := proof.getRange? | continue
+    let a := map.toPosition start
+    let b := map.toPosition r.stop
+    return toJson #[a.line, a.column, b.line, b.column]
+  return .null
+
+private def inspectSource (source target helper original : String) : Elab.Command.CommandElabM Json := do
+  let ctx := Parser.mkInputContext source "<stdin>"
+  let (hdr, parser, msgs) ← Parser.parseHeader ctx
+  -- One synchronous frontend per process. Imported initializers need to run
+  -- exactly as they do at Lean startup, before processing the submission.
+  unsafe enableInitializersExecution
+  let (base, msgs) ← Elab.processHeader hdr {} msgs ctx (leakEnv := true)
+  if msgs.hasErrors then throwError "invalid imports"
+  let st ← Elab.IO.processCommands ctx parser (Elab.Command.mkState base msgs {})
+  unless st.commands.back?.any (·.isOfKind ``Parser.Command.eoi) do
+    return Json.mkObj [("interrupted", toJson true)]
+  let mut output := ""
+  let mut errors := #[]
+  for msg in st.commandState.messages.toList do
+    let m ← msg.serialize
+    output := output ++ m.toString
+    if m.severity == .error then
+      errors := errors.push (Json.arr #[toJson m.pos.line, toJson m.pos.column, toJson (toString m.kind), toJson m.data])
+  let result := [("output", toJson output), ("errors", Json.arr errors),
+                 ("failed", toJson st.commandState.messages.hasErrors)]
+  let env := st.commandState.env
+  let name := target.toName
+  if base.contains name then return Json.mkObj result
+  withEnv env do
+    let some info := env.toKernelEnv.find? name | return Json.mkObj result
+    let axs ← collectAxioms name
+    let mut fields := [("target", toJson (toString info.name)), ("axioms", toJson (axs.map toString)),
+                       ("span", ← spanOf name)]
+    unless helper.isEmpty do
+      let dep := helper.toName
+      let used := info.getUsedConstantsAsSet.contains dep
+      let independent := !env.contains dep && !used && !st.commands.any (Syntax.hasIdent dep)
+      fields := [("helperSpan", ← spanOf dep), ("direct", toJson used),
+                 ("independent", toJson independent)] ++ fields
+      if !original.isEmpty && (independent || !st.commandState.messages.hasErrors) then
+        fields := [("sameType", toJson (← sameType base hdr original info)),
+                   ("routineSpan", routineSpan base st.commands ctx.fileMap name)] ++ fields
+    return Json.mkObj (fields ++ result)
+
+private def report (tag source target helper original : String) : Elab.Command.CommandElabM Unit := do
+  let (noise, data) ← IO.FS.withIsolatedStreams (inspectSource source target helper original)
+  IO.println (tag ++ (Json.mkObj [("noise", toJson noise), ("data", data)]).compress)
+"""
+
+
+def _run_lean_driver(request: dict[str, Any]) -> int:
+    """Only release authenticated kernel results on the contract's axiom channel."""
+    nonce = secrets.token_hex(32)
+    target = request["declaration"]
+    args = (nonce, request["source"], target, request["helper"], request["original"])
+    program = _LEAN_DRIVER + "run_cmd report " + " ".join(json.dumps(s, ensure_ascii=False) for s in args)
     try:
-        proc = subprocess.run(command or ["lean", "--stdin"], input=source + f"\n#print axioms {declaration}\n", text=True, capture_output=True, timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        return {"status": "unverified", "reason": "lean_missing" if isinstance(exc, FileNotFoundError) else "timeout", "duration_ms": int((time.monotonic()-start)*1000)}
-    declaration_line = next((line.strip() for line in proc.stdout.splitlines()
-                             if line.strip().startswith(f"'{declaration}' ")), None)
+        raw = subprocess.run(request["command"], input=program + "\n", capture_output=True,
+                             encoding="utf-8", timeout=request["timeout"])
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "lean_missing"
+        print(json.dumps({"reason": reason}), file=sys.stderr)
+        return 2
+
+    # Never forward the candidate's stdout as a receipt. One complete response
+    # must come from the driver after processing the end-of-input command.
+    try:
+        if raw.returncode or not raw.stdout.startswith(nonce):
+            raise ValueError("missing Lean receipt")
+        packet = json.loads(raw.stdout[len(nonce):])
+    except ValueError:
+        print(json.dumps({"reason": "lean_driver_failed", "stderr": raw.stderr[-4000:]}), file=sys.stderr)
+        return 2
+    data = packet["data"]
+    output = packet["noise"] + data.pop("output", "")
+    axioms = data.pop("axioms", None)
+    reason = None
+    if data.get("interrupted"):
+        reason = "lean_interrupted"
+    elif any(line.strip().startswith(f"'{target}' ") for line in output.splitlines()):
+        reason = "ambiguous_axiom_output"
+    elif data.get("target") != target or axioms is None:
+        # An ill-typed declaration may never reach the kernel. Its original
+        # elaborator errors still matter for a deletion replay.
+        if not data.get("failed"):
+            reason = "missing_target"
+    else:
+        summary = f"depends on axioms: [{', '.join(axioms)}]" if axioms else "does not depend on any axioms"
+        print(f"'{target}' {summary}")
+    # Diagnostics are always data, even when they themselves resemble a receipt.
+    meta = {"stdout": output, "stderr": raw.stderr}
+    if reason:
+        meta["reason"] = reason
+    if request["helper"]:
+        if len(output) > 2000:
+            data.pop("errors", None)
+        meta["replay"] = data
+    print(json.dumps(meta, ensure_ascii=True), file=sys.stderr)
+    return 1 if data.get("failed") else 0
+
+
+def lean_check(source: str, *, declaration: str = "smoke_true", command: list[str] | None = None,
+               timeout: float = 20.0, helper: str = "", original: str = "") -> dict[str, Any]:
+    """Check the exact local target. Keep untrusted Lean output off the receipt channel."""
+    if re.search(r"\b(sorry|sorryAx|admit)\b", source):
+        return {"status": "rejected", "reason": "placeholder_proof_forbidden", "duration_ms": None}
+    if not re.fullmatch(r"[\w']+(?:\.[\w']+)*", declaration):
+        return {"status": "unverified", "reason": "invalid_declaration", "duration_ms": None}
+    start = time.monotonic()
+    request = dict(source=source, declaration=declaration, command=command or ["lean", "--stdin"],
+                   timeout=timeout, helper=helper, original=original)
+    # The isolated adapter owns the raw Lean pipes and enforces the Lean timeout.
+    # Its stdout is reserved for a single normalized, trusted axiom line.
+    try:
+        proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", __file__, "--lean-driver"],
+                              input=json.dumps(request), encoding="utf-8", capture_output=True,
+                              timeout=timeout + 5)
+        meta = json.loads(proc.stderr or "{}")
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        reason = ("timeout" if isinstance(exc, subprocess.TimeoutExpired) else
+                  "lean_missing" if isinstance(exc, OSError) else "lean_driver_failed")
+        return {"status": "unverified", "reason": reason, "duration_ms": int((time.monotonic()-start)*1000)}
+    duration = int((time.monotonic() - start) * 1000)
+    if proc.returncode not in (0, 1):
+        return {"status": "unverified", "reason": meta.get("reason", "lean_driver_failed"),
+                "duration_ms": duration, "stderr": meta.get("stderr", "")}
+    line = proc.stdout.strip()
     axioms = None
-    if declaration_line:
-        no_axioms = re.fullmatch(
-            rf"'{re.escape(declaration)}' does not depend on any axioms", declaration_line
-        )
-        listed = re.fullmatch(
-            rf"'{re.escape(declaration)}' depends on axioms: \[(.*?)\]", declaration_line
-        )
-        if no_axioms:
-            axioms = []
-        elif listed:
-            body = listed.group(1).strip()
-            parsed = [] if not body else [item.strip() for item in body.split(",")]
-            if all(parsed) and len(set(parsed)) == len(parsed):
-                axioms = parsed
-    status = "rejected" if proc.returncode else ("kernel_checked" if axioms is not None else "unverified")
-    if axioms is not None and any(a not in AXIOMS for a in axioms): status = "rejected"
-    return {"status": status, "exit_code": proc.returncode, "axioms": axioms,
-            "stdout": proc.stdout[-2000:], "stderr": proc.stderr[-4000:], "duration_ms": int((time.monotonic()-start)*1000)}
+    if line == f"'{declaration}' does not depend on any axioms":
+        axioms = []
+    elif listed := re.fullmatch(rf"'{re.escape(declaration)}' depends on axioms: \[(.*?)\]", line):
+        body = listed.group(1).strip()
+        parsed = [] if not body else [item.strip() for item in body.split(",")]
+        if all(parsed) and len(set(parsed)) == len(parsed):
+            axioms = parsed
+    status = "unverified" if axioms is None else "kernel_checked"
+    if proc.returncode or (axioms is not None and any(a not in AXIOMS for a in axioms)):
+        status = "rejected"
+    output = meta.pop("stdout", "") + proc.stdout
+    return {**meta, "status": status, "exit_code": proc.returncode, "axioms": axioms,
+            "stdout_truncated": len(output) > 2000, "stdout": output[-2000:],
+            "stderr": meta.get("stderr", "")[-4000:], "duration_ms": duration}
+
 
 def stages(*, exploration: str, accepted: bool | None, kernel: dict[str, Any], axioms: list[str] | None) -> dict[str, Any]:
     if accepted is not None and type(accepted) is not bool: raise ContractError("accepted must be boolean or null")
@@ -181,3 +392,7 @@ def stages(*, exploration: str, accepted: bool | None, kernel: dict[str, Any], a
             "lean_kernel": kernel.get("status", "unverified"),
             "axiom_check": axiom_state,
             "axioms": axioms if axioms is not None else []}
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--lean-driver"]:
+    raise SystemExit(_run_lean_driver(json.load(sys.stdin)))
