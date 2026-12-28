@@ -1,0 +1,51 @@
+{
+  "id": "tool-corpus-audit",
+  "category": "tools",
+  "kind": "tool",
+  "title": "Read-only Lean receipt and dependency DAG audit",
+  "summary": "Audit published seed cards and native non-author promotions while skipping runtime drafts. Use --seed-only to reproduce the initial graph and receipt inventory.",
+  "statement": "The live audit validates promotions with the V3 handoff contract and checks independent review metadata. Both modes reject invalid edges, dependency cycles, inconsistent source hashes and stale unconditional proofs. A topological pass computes invalidation sources.",
+  "quantifier_domain": "finite-corpus",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "The default root is the parent of tools/. Use --root to inspect a copy. The recorded command uses the 55 paths in kb/v3/seed-v1.txt so new promotions cannot change the replay digest.",
+    "The full audit also checks for unbound local code. Tests separately check the Git index for drafts, replay the eight seed programs and call the repository verifier for each seed theorem."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-corpus",
+    "audit",
+    "Lean 4.36.0",
+    "DAG",
+    "refutes",
+    "needs_recheck",
+    "依赖失活",
+    "公理检查"
+  ],
+  "barriers": "Static checks validate recorded evidence. Pass --lean with Lean 4.36.0 to replay the declarations. The manifest describes the initial release, so run the default live audit as well when reviewing promotions.",
+  "artifact_paths": [
+    "kb/v3/tools/audit_corpus.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/tools/audit_corpus.py": "9df948c6ea9fa7a92017ba461bc1c3c527f2d13f15120b0fa6299eeeb7266f87"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/tools/audit_corpus.py",
+      "--seed-only"
+    ],
+    "exit_code": 0,
+    "duration_ms": 132,
+    "stdout_sha256": "1b8f87255834e0e9bb7e6f083b95e6bde11b9e56096e68cba6ba635a336806a2",
+    "stdout": "{\"categories\": {\"barriers\": 9, \"conjectures\": 5, \"counterexamples\": 5, \"experiments\": 4, \"handoffs\": 3, \"lemmas\": 8, \"problems\": 6, \"references\": 5, \"routes\": 6, \"tools\": 4}, \"documents\": 55, \"edges\": 106, \"invalidated_by\": {\"exp-short-window-dominance\": [\"bar-trivial-short-sum\", \"cex-short-window-minor-arc\", \"route-naive-short-sum\"], \"route-naive-short-sum\": [\"bar-trivial-short-sum\", \"cex-short-window-minor-arc\", \"route-naive-short-sum\"], \"tool-window-coverage\": [\"bar-trivial-short-sum\", \"cex-short-window-minor-arc\", \"route-naive-short-sum\"]}, \"receipts\": 16}\n"
+  }
+}

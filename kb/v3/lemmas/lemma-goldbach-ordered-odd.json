@@ -1,0 +1,59 @@
+{
+  "id": "lemma-goldbach-ordered-odd",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Goldbach 1+1 · ordered count and odd half-range witnesses",
+  "summary": "For even N>4, positivity of the ordered two-prime count is equivalent to a pair of odd primes p≤q summing to N. The predicate tests all possible divisors.",
+  "statement": "Define Prime(p) by p≥2 and every positive divisor equal to 1 or p. Count passing indices p in [0,N] for which both p and N−p are prime. For even N>4 the count is positive iff ∃ primes p≤q with p+q=N and p≡q≡1 mod 2.",
+  "quantifier_domain": "every-even-integer",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Goldbach.ordered_pos_iff in kb/v3/lemmas/lean/GoldbachPairs.lean",
+    "Every divisor of a positive p is ≤p, so the finite test is complete. If either summand is even then both are even primes and N=4. Exchange the two witnesses to recover the half-range convention."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "every-even-integer",
+    "Goldbach",
+    "ordered representations",
+    "odd primes",
+    "parity",
+    "哥德巴赫",
+    "奇偶性"
+  ],
+  "barriers": "The iff supplies no witness at a new N. At N=4 the single ordered pair (2,2) must be handled separately.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/GoldbachPairs.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/GoldbachPairs.lean": "9ea65775a7867f8ddad5dd84d9bedd07e7120de7f94a4a70e41b31dbd6dcebef"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Goldbach.ordered_pos_iff' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 1321,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Goldbach.ordered_pos_iff",
+    "source_path": "kb/v3/lemmas/lean/GoldbachPairs.lean",
+    "source_sha256": "9ea65775a7867f8ddad5dd84d9bedd07e7120de7f94a4a70e41b31dbd6dcebef",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

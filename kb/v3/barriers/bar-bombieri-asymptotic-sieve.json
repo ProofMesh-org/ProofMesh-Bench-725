@@ -1,0 +1,41 @@
+{
+  "id": "bar-bombieri-asymptotic-sieve",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Bombieri’s asymptotic sieve · loss at the one-prime statistic",
+  "summary": "Accurate divisor main terms can coexist with zero prime mass. Moving from weighted almost-prime estimates to an isolated prime requires information that sees the Liouville bias.",
+  "statement": "For a_n=(1+λ(n))/2, 1≤n≤X, one has A_d=X/(2d)+(λ(d)/2)∑_{m≤X/d}λ(m)+O(1). For fixed ε>0 the total absolute remainder through X^(1−ε) saves arbitrarily many logarithms. Yet a_p=0 for every prime.",
+  "quantifier_domain": "divisor-remainder-model",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "The data being transferred are divisor remainders of type (R) alone, even at fixed levels arbitrarily close to one.",
+    "A claimed conclusion would give a positive main term of order X for ∑a_nΛ(n) in this model."
+  ],
+  "evidence": [
+    "Bombieri (1976) and Friedlander–Iwaniec (1998), §1, via ref-bombieri-asymptotic-sieve. The latter explicitly distinguish (R) from (B).",
+    "For d≤X^(1−ε) the cofactor length is ≥X^ε, so summing the Liouville estimate costs at most a harmonic logarithm."
+  ],
+  "depends_on": [
+    "ref-bombieri-asymptotic-sieve",
+    "bar-selberg-parity-switch"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "divisor-remainder-model",
+    "Bombieri",
+    "asymptotic sieve",
+    "parity problem",
+    "Möbius",
+    "Type II",
+    "渐近筛",
+    "奇偶障碍"
+  ],
+  "barriers": "On this sequence only even prime powers can contribute to ∑a_nΛ(n). Their total is O(√X log²X)=o(X). Removing one logarithmic convolution from an almost-prime identity need not preserve the estimate.",
+  "next_steps": [
+    "Test a proposed bilinear input on this sequence. Specify the Möbius factor, ranges and auxiliary hypotheses before applying a prime-detecting theorem."
+  ]
+}

@@ -17,6 +17,10 @@
 
 ## 复现条件
 
+合入 `dev` 的 #113 后，当前脚本用带随机标记的 Lean 前端独立复核 Host 叶子。三路重放在原始 `roughSquare` 源码后追加消费者 `sieveWindow`，只删除完整的 `roughSquare` 声明，再核对消费者的缺名诊断和替代证明的类型等价性。`replay.json` 保存追加的源码和组合文件的哈希。下文删除局部 `have` 的记录属于合并前的历史运行。
+
+2026-12-28 UTC 的合并联测中，两份 L1 正例均为 `verified`，原始叶子源码哈希保持不变，消费者重放均为 `replaceable_wrapper`。失败叶子及伪造复核回执只能得到 `reviewed`。M4 离线演练单独按草稿工件哈希重编受托管的 Lean 文件，不能用这条路径晋级 PM 交付。
+
 Linux x86_64，Python 3.14.10（代码要求 3.11+），Podman 5.8.9。PG16 容器使用本地缓存镜像 `docker.io/library/postgres:16`，实测 `16.16 (Debian 16.16-1.pgdg13+1)`，镜像摘要 `sha256:e8a7960781a4aeb21928aa4565124f0e469bd27e0bcc4321d8b9102145312f84`。
 
 | 输入 | 版本与内容指纹 |

@@ -1,0 +1,35 @@
+{
+  "id": "cex-nonsquarefree-split",
+  "category": "counterexamples",
+  "kind": "counterexample",
+  "title": "A nonsquarefree product hides the allocation of prime powers",
+  "summary": "At n=24, the ordered pairs (2,12) and (4,6) have the same radical data (2,6) but opposite signs λ(d). A weight depending on d can tell the splits apart.",
+  "statement": "Take n=2³·3, d=2 or 4, m=n/d. In both cases rad(d)=2 and rad(m)=6. The two λ(d) are −1 and +1. Their sum with equal coefficients vanishes, while retaining one representative gives ±1.",
+  "quantifier_domain": "finite-divisors",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "counterexample",
+  "assumptions": [],
+  "evidence": [
+    "The product λ(d)λ(m)=λ(n) stays fixed. The ambiguity affects a factor separately, for example a coefficient w_N(d)λ(d) with w_N(d)=1_{d≤3}.",
+    "Imposing gcd(d,m)=1 forces each p^v exactly into one factor. Then d=∏_{p|rad(d)} p^{v_p(n)} is unique when the support is feasible. This changes the domain and discards both displayed splits.",
+    "See tool-divisor-fibres for exhaustive small fibres and a squarefree control."
+  ],
+  "depends_on": [
+    "tool-divisor-fibres"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-divisors",
+    "divisor weights",
+    "non-squarefree",
+    "radical",
+    "Liouville",
+    "整除型筛权",
+    "非无平方支撑"
+  ],
+  "target_claim": "The product n and radicals rad(d), rad(m) determine the split n=dm and hence any sign-weighted divisor contribution.",
+  "barriers": "Squarefree sieve divisors and arbitrary factor pairs are different index sets. For squarefree d its radical already determines d."
+}

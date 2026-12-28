@@ -1,0 +1,57 @@
+{
+  "id": "ref-bombieri-asymptotic-sieve",
+  "category": "references",
+  "kind": "reference",
+  "title": "Bombieri’s asymptotic sieve and the extra bilinear condition",
+  "summary": "Distinguish divisor remainders (R), the additional bilinear condition (B), and well-factorable averages over moduli. They control different tests.",
+  "statement": "In the Friedlander–Iwaniec framework even the sequence (1+λ)/2 can pass a high level of divisor tests while failing (B). Their positive theorem imposes further hypotheses. BFI’s arithmetic-progression theorem has a fixed residue and structured weights.",
+  "quantifier_domain": "sieve-literature",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Friedlander–Iwaniec (1998), §1, in particular the Selberg sequence on p. 1045. https://arxiv.org/pdf/math/9811186",
+    "Maynard, Primes in arithmetic progressions to large moduli II, Definition 1 and Theorem A restate the BFI range and quantifiers. https://arxiv.org/pdf/2006.07088"
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "sieve-literature",
+    "Bombieri",
+    "Friedlander",
+    "Iwaniec",
+    "BFI",
+    "asymptotic sieve",
+    "bilinear",
+    "渐近筛"
+  ],
+  "sources": [
+    {
+      "authors": "Enrico Bombieri",
+      "year": 1976,
+      "title": "The asymptotic sieve",
+      "venue": "Memorie dell’Accademia Nazionale dei XL, 243–269",
+      "url": "https://media.accademiaxl.it/memorie/S5-VI-II-1975-1976/Bombieri243-269.pdf",
+      "scope": "Asymptotics for weighted almost-prime statistics. The transition to a lone prime is precisely the delicate case."
+    },
+    {
+      "authors": "Enrico Bombieri, John B. Friedlander and Henryk Iwaniec",
+      "year": 1986,
+      "title": "Primes in arithmetic progressions to large moduli",
+      "venue": "Acta Mathematica 156, 203–251",
+      "url": "https://doi.org/10.1007/BF02399204",
+      "scope": "Theorem 10 with well-factorable weights at level x^(4/7−ε). Its constants may depend on the fixed residue."
+    },
+    {
+      "authors": "John Friedlander and Henryk Iwaniec",
+      "year": 1998,
+      "title": "Asymptotic sieve for primes",
+      "venue": "Annals of Mathematics (2) 148, 1041–1065",
+      "url": "https://arxiv.org/pdf/math/9811186",
+      "scope": "An additional bilinear hypothesis allows prime detection in suitable sequences. No such estimate for shifted primes is presumed."
+    }
+  ]
+}

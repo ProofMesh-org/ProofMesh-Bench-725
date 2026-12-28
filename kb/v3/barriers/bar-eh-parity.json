@@ -1,0 +1,43 @@
+{
+  "id": "bar-eh-parity",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Elliott–Halberstam at limiting level one still meets the parity wall",
+  "summary": "Even granting every fixed EH level below one, the direct lower sieve at prime isolation cannot reach s>2. This diagnoses one use of EH, without claiming logical independence.",
+  "statement": "For even N near X, sifting m=N−p requires distribution of p≡N mod d when (d,N)=1. If D=X^θ and z≥√X, then log D/log z≤2θ. Taking θ↑1 brings the lower function to zero from below the threshold.",
+  "quantifier_domain": "dimension-one-sieve",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Grant EH[θ] for every fixed θ<1. Treat primes dividing N and degenerate congruences separately. Retain only divisor remainders and the ordinary linear-sieve lower bound.",
+    "Set the complement scale at X (for instance N≤X). The notation level one here means the supremum of available exponents."
+  ],
+  "evidence": [
+    "Polymath (2014), Claim 2.2 and the following endpoint warning in ref-maynard-polymath. Compare conj-elliott-halberstam with the separate bilinear hypothesis discussed in bar-bombieri-asymptotic-sieve."
+  ],
+  "depends_on": [
+    "conj-elliott-halberstam",
+    "bar-linear-sieve-endpoint",
+    "bar-bombieri-asymptotic-sieve"
+  ],
+  "derived_from": [
+    "ref-maynard-polymath"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "dimension-one-sieve",
+    "EH",
+    "Elliott-Halberstam",
+    "level of distribution",
+    "Selberg",
+    "parity barrier",
+    "分布水平",
+    "奇偶障碍"
+  ],
+  "barriers": "Even the formal substitution D=X gives s≤2. Distribution in progressions cannot, through this calculation alone, separate matched parity models. The literal endpoint EH[1] is not an assumption of the usual conjecture.",
+  "next_steps": [
+    "Identify an additional parity-sensitive bilinear or trilinear statistic and prove uniform control after the shift by N. Reassess any method outside these sieve hypotheses separately."
+  ]
+}

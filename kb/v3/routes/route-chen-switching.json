@@ -1,0 +1,46 @@
+{
+  "id": "route-chen-switching",
+  "category": "routes",
+  "kind": "route",
+  "title": "Chen switching · proved for 1+2, blocked for 1+1",
+  "summary": "The proven target is N=p+m with Ω(m)≤2 for every sufficiently large even N. A 1+1 upgrade remains blocked because semiprime mass is admissible.",
+  "statement": "Start with a sifted set of complements m=N−p. Weighted exclusions penalize configurations with too many prime factors. In a difficult three-factor range write m=abc and bound the number with N−abc prime by switching the upper sieve to that complementary variable. The final positive count still permits m to have two factors.",
+  "quantifier_domain": "sufficiently-large-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Chen (1973) in ref-chen-switching is the authority for the theorem. The model lemma-chen-residue-split checks the distinction between the two channels, independently of that analytic proof."
+  ],
+  "depends_on": [
+    "ref-chen-switching"
+  ],
+  "derived_from": [
+    "lemma-chen-residue-split"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "sufficiently-large-even",
+    "Chen",
+    "switching",
+    "proved",
+    "1+2",
+    "1+1",
+    "blocked",
+    "陈氏定理",
+    "换筛"
+  ],
+  "status": "proved",
+  "route_status": "proved",
+  "barriers": "The stated outcome is the published 1+2 theorem. A further subtraction of every semiprime term has no established positive margin here. No explicit effective N₀ is supplied.",
+  "next_steps": [
+    "For an upgrade give an upper bound for the product-only channel strictly below the lower bound for the enlarged count, with identical multiplicities and local factors."
+  ],
+  "proved_scope": "1+2 for sufficiently large even N",
+  "target_status": {
+    "1+2": "proved",
+    "1+1": "blocked"
+  }
+}

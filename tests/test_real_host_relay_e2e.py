@@ -190,6 +190,21 @@ class HandoffWireTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             claimed.save_to_kb_v3(self.kb, "self-report")
 
+    def test_custodian_cannot_substitute_artifacts_or_bypass_host_l1(self):
+        raw = b"theorem localProof : True := True.intro\n"
+        fields = dict(self.fields, artifact_paths=["proof.lean"], artifact_hashes={"proof.lean": relay.digest(raw)})
+        handoff_from_dict(fields).save_draft(self.kb, "offline")
+        self._bound_draft(**fields)
+        with patch.object(handoff_module, "verify_lean_source") as kernel:
+            for entry, data in (("offline", raw + b" "), ("draft", raw)):
+                with self.subTest(entry=entry), self.assertRaises(ValueError):
+                    promote_draft_to_kb_v3(
+                        self.kb, entry, decision="accepted", reviewer_id="agent-c", author_id="agent-b",
+                        lean_artifact=("proof.lean", data, "localProof"),
+                    )
+                self.assertTrue((self.kb / "_drafts" / f"{entry}.json").is_file())
+            kernel.assert_not_called()
+
     def test_failed_or_unreproducible_leaf_cannot_be_verified(self):
         path, remote = self._bound_draft(
             delivery_kind="leaf_proof", findings=BAD_STATEMENT, proof_body=BAD_PROOF, conditionality="unconditional"
@@ -231,6 +246,13 @@ class HandoffWireTests(unittest.TestCase):
                 "delivery_kinds": {"leaf_proof": {"auto_verify_capability": "lean4:l1"}},
             },
         )
+        with (
+            patch.object(self.pm, "get_work", return_value=work),
+            patch.dict(os.environ, {"PATH": "", "PM_LEAN_BIN": "", "LEAN_COMMAND": ""}),
+            patch("local_contract.lean_check") as launch,
+        ):
+            self.assertIsNone(verify_host_leaf(self.pm, remote))
+            launch.assert_not_called()
         with patch.object(self.pm, "get_work", return_value=work), patch("verifier.verify_lean_source") as kernel:
             for failure in [
                 {"status": "rejected", "exit_code": 1},

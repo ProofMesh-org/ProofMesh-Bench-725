@@ -1,0 +1,35 @@
+{
+  "id": "conj-bfi-moving-residue",
+  "category": "conjectures",
+  "kind": "conjecture",
+  "title": "BFI beyond 1/2 · a stronger moving-residue hypothesis",
+  "summary": "At level X^(4/7−ε) the classical BFI theorem allows well-factorable weights and a fixed residue. The extra hypothesis here asks for absolute errors uniformly in a moving target.",
+  "statement": "For fixed 0<ε<1/14 and A>0 posit max_{X≤N≤2X, N even} ∑_{q≤X^(4/7−ε), (q,N)=1}|π(X;q,N)−π(X)/φ(q)| ≪_{A,ε} X/log^A X. This is a proposed input for shifted sieve remainders.",
+  "quantifier_domain": "uniform-in-even-target",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Assume the displayed moving-residue bound with the modulus absolute values inside the N maximum. No dependence of the implied constant on N is permitted."
+  ],
+  "evidence": [
+    "BFI (1986), Theorem 10, as stated in Maynard, Theorem A, in ref-bombieri-asymptotic-sieve. Only the proposed strengthening is conditional. No optimality claim is made for 4/7."
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "ref-bombieri-asymptotic-sieve"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "uniform-in-even-target",
+    "BFI",
+    "Bombieri-Friedlander-Iwaniec",
+    "4/7",
+    "well-factorable",
+    "moving residue",
+    "可分解权",
+    "变动剩余类"
+  ],
+  "barriers": "The BFI result instead bounds |∑λ_q(π(X;q,a)−π(X)/φ(q))| for fixed a and well-factorable λ. Such λ admit a bounded convolution split at each factorization of the level. Optimizing arbitrary signs separately for each q need not preserve that structure."
+}

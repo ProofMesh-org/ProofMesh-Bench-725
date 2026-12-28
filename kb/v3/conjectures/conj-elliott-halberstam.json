@@ -1,0 +1,34 @@
+{
+  "id": "conj-elliott-halberstam",
+  "category": "conjectures",
+  "kind": "conjecture",
+  "title": "EH[θ] · Elliott–Halberstam for primes in progressions",
+  "summary": "The full conjecture takes each fixed θ<1, with an absolute discrepancy and a worst reduced residue inside the modulus sum. The literal endpoint θ=1 is excluded.",
+  "statement": "Write Δ(f;a,q)=∑_{n≡a mod q}f(n)−φ(q)⁻¹∑_{(n,q)=1}f(n). For all fixed 0<θ<1 and A>0, conjecturally ∑_{q≤X^θ} max_{(a,q)=1}|Δ(Λ·1_{[X,2X]};a,q)| ≪_{A,θ} X/log^A X.",
+  "quantifier_domain": "average-over-moduli",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Assume the stated EH estimate when using θ beyond the available proven range. The constant is uniform in X and may depend on θ and A."
+  ],
+  "evidence": [
+    "Polymath (2014), Definition 2.1, Claim 2.2 and Theorem 2.3 in ref-maynard-polymath."
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "ref-maynard-polymath"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-moduli",
+    "EH",
+    "Elliott-Halberstam",
+    "distribution",
+    "progressions",
+    "分布水平",
+    "算术级数"
+  ],
+  "barriers": "Bombieri–Vinogradov covers fixed θ<1/2. Passing an estimate for each fixed θ to θ=1 or to an X-dependent θ requires new uniformity. A sum over moduli is distinct from a binary correlation at a fixed target."
+}

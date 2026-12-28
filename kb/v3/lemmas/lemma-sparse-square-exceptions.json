@@ -1,0 +1,60 @@
+{
+  "id": "lemma-sparse-square-exceptions",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Average success with infinitely many exceptional even indices",
+  "summary": "Among targets 2,4,…,2n, declare failure at 2k² for k≥1. Exactly ⌊√n⌋ fail. The exceptional proportion tends to zero while failures are unbounded.",
+  "statement": "The number E(n) of positive square indices through n equals ⌊√n⌋. For all naturals Q,n with Q²≤n one has Q·E(n)≤n. For every bound B there is an exceptional index greater than B.",
+  "quantifier_domain": "average-over-even",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Squares.square_exceptions in kb/v3/lemmas/lean/SparseSquares.lean",
+    "The count increases exactly when the next floor square root is attained. For an explicit later failure choose (B+1)². Taking arbitrarily large positive Q gives a density bound."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-even",
+    "Cesàro",
+    "exceptional set",
+    "pointwise",
+    "squares",
+    "平均",
+    "逐偶数",
+    "例外集"
+  ],
+  "barriers": "These are artificial failure labels on even targets. No prime distribution hypothesis or Goldbach failure is encoded.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/SparseSquares.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/SparseSquares.lean": "98c776e2ce3dc9eb59f4437830b073b9929eb732af8c009994effbd88101ff4b"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Squares.square_exceptions' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 694,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Squares.square_exceptions",
+    "source_path": "kb/v3/lemmas/lean/SparseSquares.lean",
+    "source_sha256": "98c776e2ce3dc9eb59f4437830b073b9929eb732af8c009994effbd88101ff4b",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

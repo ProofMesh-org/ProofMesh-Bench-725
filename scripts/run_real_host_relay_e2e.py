@@ -1001,27 +1001,33 @@ def formalize_d(d, work_id):
         "lost Lean source version",
     )
     lease = d.claim(work_id)
-    helper = "  have floorBound : p * p ≤ k * k := Nat.mul_le_mul h h\n"
-    proof = "by\n" + helper + "  exact Nat.not_lt_of_ge floorBound"
+    proof = "by\n  have floorBound : p * p ≤ k * k := Nat.mul_le_mul h h\n  exact Nat.not_lt_of_ge floorBound"
     original = lean_source(statement, proof)
-    removed = lean_source(statement, proof.replace(helper, ""))
-    replacement = removed.replace("floorBound", "(Nat.mul_le_mul h h)")
     declaration = statement.split()[1]
     kernel = d.call("lean_verify", source=original, declaration=declaration)
     check_kernel(kernel, declaration)
+    # Replay a consumer of the exact Host leaf. A local 'have' is not an
+    # independently removable declaration in the hardened verifier.
+    header = "theorem sieveWindow (k : Nat) (h : 5 ≤ k) : ¬ k * k < 5 * 5 := "
+    consumer = header + f"{declaration} 5 k h\n"
+    removed = "import Init\nsection\nend\n" + consumer
+    replacement = "import Init\n" + header + "Nat.not_lt_of_ge (Nat.mul_le_mul h h)\n"
     replay = d.call(
-        "lean_verify", source=original, declaration=declaration, removed_source=removed, replacement_source=replacement
+        "lean_verify", source=original + consumer, declaration="sieveWindow",
+        removed_source=removed, replacement_source=replacement
     )
-    matches(replay, verdict="replaceable_wrapper")
-    check_kernel(replay["original"], declaration)
-    check_kernel(replay["replacement"], declaration)
+    matches(replay, verdict="replaceable_wrapper", dependency=declaration)
+    check_kernel(replay["original"], "sieveWindow")
+    check_kernel(replay["replacement"], "sieveWindow")
+    matches(replay["replacement"]["replay"], sameType=True, independent=True)
     matches(replay["removed"], status="rejected")
     check(
-        replay["removed"]["exit_code"] != 0 and "floorBound" in replay["removed"]["stdout"],
+        replay["removed"]["exit_code"] != 0 and f"Unknown identifier `{declaration}`" in replay["removed"]["stdout"],
         "deletion did not break the intended dependency",
     )
     for item in (kernel, replay["original"], replay["replacement"], replay["removed"]):
         item.pop("command")  # omit local executable path from published evidence
+    replay.update(consumer=consumer, source_sha256=digest(original + consumer))
     files = {
         "original.lean": original,
         "removed.lean": removed,
@@ -1433,7 +1439,8 @@ def audit_delivery(stack, summary):
         kernel = json.loads(files[entry + "/kernel.json"])
         replay = json.loads(files[entry + "/replay.json"])
         check_kernel(kernel, "roughSquare")
-        matches(replay, verdict="replaceable_wrapper")
+        matches(replay, verdict="replaceable_wrapper", dependency=kernel["declaration"],
+                source_sha256=digest(files[entry + "/original.lean"] + replay["consumer"]))
         matches(
             local["review"]["lean_receipt"],
             source_sha256=digest(files[entry + "/original.lean"]),

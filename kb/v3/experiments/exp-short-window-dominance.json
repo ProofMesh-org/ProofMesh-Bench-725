@@ -1,0 +1,52 @@
+{
+  "id": "exp-short-window-dominance",
+  "category": "experiments",
+  "kind": "experiment",
+  "title": "Recheck the short ΛΛ window against the full additive convolution",
+  "summary": "The short-window selection comes from the refuted reduction. At N=10⁶ the window contains 16 nonzero terms, with mass 1334.946886 against a full mass of 1756567.536732.",
+  "statement": "For the five recorded N, sum Λ(k)Λ(N−k) on [⌈∛N⌉,⌊√N⌋] and on [1,N−1]. Compare the first sum with the window length times log²N. Each prime power pʲ, j≥1, contributes log p as its factor.",
+  "quantifier_domain": "finite-even-range",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "The inherited mask is the left window of tool-window-coverage. The program recomputes endpoints independently using a cube inequality.",
+    "An integer prime-power table fixes the support. Decimal logarithms use 32 digits and output six places. The elementary envelope holds for every case."
+  ],
+  "depends_on": [
+    "tool-window-coverage",
+    "lemma-short-window-bound"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-even-range",
+    "ΛΛ",
+    "short sum",
+    "minor arcs",
+    "trivial bound",
+    "短和陷阱",
+    "冯芒戈尔特"
+  ],
+  "barriers": "The selection rule needs rechecking before reuse. Full additive convolution includes major and minor arcs together. Neither the short mass nor its complement is a minor-arc coefficient.",
+  "artifact_paths": [
+    "kb/v3/experiments/short_window.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/experiments/short_window.py": "a0145f8082d23635cd4041917032e7a86e599322b281e73df10ec7f8e21364c4"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/experiments/short_window.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 918,
+    "stdout_sha256": "6136db197ab47ab604148e363275ecca1139f0afe8f73959ba043242fe218824",
+    "stdout": "[{\"N\": 64, \"cap\": \"86.481543\", \"full\": \"94.717085\", \"interval\": [4, 8], \"nonzero_terms\": 1, \"short\": \"6.562543\"}, {\"N\": 1000, \"cap\": \"1049.775826\", \"full\": \"1880.070221\", \"interval\": [10, 31], \"nonzero_terms\": 3, \"short\": \"64.270194\"}, {\"N\": 10000, \"cap\": \"6701.599212\", \"full\": \"16855.213723\", \"interval\": [22, 100], \"nonzero_terms\": 3, \"short\": \"86.877361\"}, {\"N\": 100000, \"cap\": \"35787.812246\", \"full\": \"176573.649814\", \"interval\": [47, 316], \"nonzero_terms\": 8, \"short\": \"490.568859\"}, {\"N\": 1000000, \"cap\": \"171972.367111\", \"full\": \"1756567.536732\", \"interval\": [100, 1000], \"nonzero_terms\": 16, \"short\": \"1334.946886\"}]\n"
+  }
+}

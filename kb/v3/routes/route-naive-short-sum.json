@@ -1,0 +1,39 @@
+{
+  "id": "route-naive-short-sum",
+  "category": "routes",
+  "kind": "route",
+  "title": "Refuted short-sum route · extrapolating a window to all minor arcs",
+  "summary": "False implication retained for impact analysis. An o(N) bound on one additive window cannot by itself bound the full signed minor-arc coefficient for bounded weights.",
+  "statement": "Rejected claim. For every family 0≤a_{n,N}≤1 on 1≤n<N and even N→∞, if ∑_{⌈∛N⌉≤n≤⌊√N⌋}a_{n,N}a_{N−n,N}=o(N), then |∫_{m_N}S_N(α)²e(−Nα)dα|=o(N), where S_N=∑a_{n,N}e(nα).",
+  "quantifier_domain": "sufficiently-large-even",
+  "trust_state": "refuted",
+  "verification_status": "refuted",
+  "conditionality": "refuted",
+  "assumptions": [
+    "Take P=⌊log²N⌋ and remove arcs of radius P/N around reduced a/q, q≤P, to form m_N. Only boundedness and the short estimate are allowed."
+  ],
+  "evidence": [
+    "Two independent incoming refutations are cex-short-window-minor-arc and bar-trivial-short-sum. The valid size lemma lemma-short-window-bound makes no claim about other indices."
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "lemma-short-window-bound"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "sufficiently-large-even",
+    "short sum",
+    "refuted",
+    "minor arcs",
+    "needs_recheck",
+    "短和陷阱",
+    "已证伪"
+  ],
+  "status": "refuted",
+  "route_status": "refuted",
+  "barriers": "The premise is automatic by length. The central block is unconstrained. Both the displaced Fourier kernel and the independent symmetric-bit argument give order-N minor mass on this very partition, whose removed measure is O(P³/N).",
+  "next_steps": [
+    "Quarantine the extrapolation. Inspect both descendants with impact. Preserve the finite measurements and require new hypotheses for any transfer to prime weights."
+  ]
+}

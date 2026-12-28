@@ -23,12 +23,14 @@ if _BRIDGE not in sys.path:
     sys.path.insert(0, _BRIDGE)
 
 from client import PMBridgeClient, file_lock, sync_directory
+from local_contract import AXIOMS
 
 if __package__:
-    from .verifier import verify_host_leaf
+    from .verifier import verify_host_leaf, verify_lean_source
 else:
-    from verifier import verify_host_leaf
+    from verifier import verify_host_leaf, verify_lean_source
 
+STANDARD_LEAN_AXIOMS = frozenset(AXIOMS)
 HANDOFF_SCHEMA = "proofmesh/research-handoff/v3"
 MAX_DELIVERY_CONTENT_BYTES = 65_536
 ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -607,6 +609,21 @@ def check_pm_draft(
         )
 
 
+def _is_valid_lean_verified_receipt(receipt: Any) -> bool:
+    """Structural check for the corpus auditor. Never authorize caller-supplied JSON."""
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("status") == "kernel_checked"
+        and receipt.get("exit_code") == 0
+        and isinstance(receipt.get("axioms"), list)
+        and all(isinstance(ax, str) and ax in STANDARD_LEAN_AXIOMS for ax in receipt["axioms"])
+        and isinstance(receipt.get("source_sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", receipt["source_sha256"]) is not None
+        and isinstance(receipt.get("declaration"), str)
+        and bool(receipt["declaration"].strip())
+    )
+
+
 def _review_document(
     draft: dict[str, Any],
     decision: str,
@@ -643,7 +660,7 @@ def _review_document(
     if decision == "needs_revision":
         doc.update(conditionality="refuted", kind="barrier", category="barriers")
         state = "refuted"
-    elif kernel is not None:
+    elif _is_valid_lean_verified_receipt(kernel):
         review["lean_receipt"] = kernel
         state = "verified"
     else:
@@ -684,12 +701,32 @@ def promote_draft_to_kb_v3(
     lean_receipt: dict[str, Any] | None = None,
     review_receipt: dict[str, Any] | None = None,
     expected_draft: dict[str, Any] | None = None,
+    lean_artifact: tuple[str, bytes, str] | None = None,
+    lean_command: list[str] | None = None,
 ) -> Path:
-    """Offline review cannot establish verification. Caller JSON is never kernel evidence."""
+    """Offline custodian review. Recheck the bound file, never trust reviewer JSON."""
     root = Path(kb_v3_root)
     with _entry_lock(root, entry_id):
         draft = _read(root / DRAFTS_DIRNAME / f"{entry_id}.json")
-        doc = _review_document(draft, decision, reviewer_id, author_id, review_note, statement_false, None)
+        kernel = None
+        if lean_artifact is not None:
+            # Only M4's local custody path uses this option. PM drafts must go
+            # through review_pm_handoff and the trusted Host L1 gate instead.
+            path, raw, declaration = lean_artifact
+            sha = hashlib.sha256(raw).hexdigest()
+            if (
+                "pm_delivery_receipt" in draft
+                or draft["delivery_kind"] == "leaf_proof"
+                or decision != "accepted"
+                or path not in draft["artifact_paths"]
+                or draft["artifact_hashes"].get(path) != sha
+                or not path.endswith(".lean")
+            ):
+                raise ValueError("Lean artifact is not bound to this offline draft")
+            result = verify_lean_source(raw.decode("utf-8"), declaration=declaration, command=lean_command)
+            result.pop("command", None)
+            kernel = dict(result, source_sha256=sha, source_path=path)
+        doc = _review_document(draft, decision, reviewer_id, author_id, review_note, statement_false, kernel)
         if review_receipt is not None:
             bound = draft.get("pm_delivery_receipt")
             if bound and any(review_receipt.get(k) != bound[k] for k in ("delivery_id", "version")):
