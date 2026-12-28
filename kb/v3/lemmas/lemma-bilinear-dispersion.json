@@ -1,0 +1,59 @@
+{
+  "id": "lemma-bilinear-dispersion",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Bilinear Cauchy–Schwarz with exact dispersion loss",
+  "summary": "For integer rows (xᵢ,yᵢ), the Cauchy–Schwarz deficit is the sum of squared two-row determinants. The estimate keeps track of the discarded term.",
+  "statement": "(∑xᵢ²)(∑yᵢ²)−(∑xᵢyᵢ)² = ∑_{i<j}(xᵢyⱼ−yᵢxⱼ)² ≥ 0 for an arbitrary finite list. The empty list gives zero.",
+  "quantifier_domain": "finite-model",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Dispersion.dispersion_bound in kb/v3/lemmas/lean/Dispersion.lean",
+    "Expand the new row’s contribution against the tail. Add its nonnegative squares to the loss already present in the tail. A row yᵢ may itself be a sum over a second variable."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-model",
+    "Cauchy-Schwarz",
+    "Lagrange identity",
+    "Type II",
+    "bilinear dispersion",
+    "双线性",
+    "离差"
+  ],
+  "barriers": "This proves the real integer version. It does not establish cancellation for a Type II sum or remove a diagonal main term.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/Dispersion.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/Dispersion.lean": "c6b1126f57e59bdb4323bd09888752875d33824b534dc8f308e9a06ec3e9aa71"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Dispersion.dispersion_bound' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 945,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Dispersion.dispersion_bound",
+    "source_path": "kb/v3/lemmas/lean/Dispersion.lean",
+    "source_sha256": "c6b1126f57e59bdb4323bd09888752875d33824b534dc8f308e9a06ec3e9aa71",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

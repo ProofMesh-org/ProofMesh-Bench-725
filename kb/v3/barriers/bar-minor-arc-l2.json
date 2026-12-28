@@ -1,0 +1,45 @@
+{
+  "id": "bar-minor-arc-l2",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Hardy–Littlewood minor arcs · the binary Parseval L² loss",
+  "summary": "The absolute minor-arc bound spends O(X log X) against an order-X weighted main term. A mean-square saving for Fourier coefficients can leave exceptional even targets.",
+  "statement": "Fix a common cutoff X and arcs for N∈[X/2,X]. Let S(α)=∑_{n≤X}Λ(n)e(nα) and I_N=∫_m S(α)²e(−Nα)dα. Parseval gives ∫|S|²=∑Λ(n)²∼X log X. Thus |I_N|≤∫_m|S|²≤(1+o(1))X log X.",
+  "quantifier_domain": "every-even-integer",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use normalized Lebesgue measure on ℝ/ℤ, e(t)=exp(2πit), and a measurable minor set m independent of N in the block.",
+    "To discuss the exceptional set, separately assume a uniform positive major-arc margin cX and a bound sup_m|S|≤B."
+  ],
+  "evidence": [
+    "Granville §§39.3–39.5, cited in ref-goldbach-exceptions, for the binary and ternary contrast. The fourth moment bound follows by taking two factors in the supremum.",
+    "The exact cyclic illustration lemma-parseval-four admits saturation, and tool-fourier-four exhibits opposite coefficient signs with equal selected energy."
+  ],
+  "depends_on": [
+    "ref-goldbach-exceptions",
+    "lemma-parseval-four"
+  ],
+  "derived_from": [
+    "tool-fourier-four"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "every-even-integer",
+    "Hardy-Littlewood",
+    "circle method",
+    "minor arcs",
+    "L2",
+    "L²",
+    "Parseval",
+    "小弧",
+    "圆法",
+    "逐偶数"
+  ],
+  "barriers": "Bessel gives ∑_{X/2≤N≤X}|I_N|²≤∫_m|S|⁴≪B²X log X. At most O_c(B² log X/X) coefficients can exceed cX in magnitude. A bound o(X) on their number permits some large coefficients. Bare Parseval alone gives no such saving.",
+  "next_steps": [
+    "Keep the phase e(−Nα) through an estimate uniform in N, or give a separate proof covering every possible exceptional N."
+  ]
+}

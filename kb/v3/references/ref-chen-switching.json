@@ -1,0 +1,41 @@
+{
+  "id": "ref-chen-switching",
+  "category": "references",
+  "kind": "reference",
+  "title": "Chen’s theorem for large even targets · 1973",
+  "summary": "Chen gives a prime plus an integer with at most two prime factors counted with multiplicity. The second summand may be a product.",
+  "statement": "There exists N₀ such that every even N≥N₀ admits N=p+m with p prime, m≥2 and Ω(m)≤2. This is the binary 1+2 result. No explicit cutoff or primality of m is imported.",
+  "quantifier_domain": "sufficiently-large-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Publication and page range in the St Andrews bibliography. https://mathshistory.st-andrews.ac.uk/Extras/Chen_Jingrun_publications/",
+    "The Cambridge bibliography uses the variant ‘large’ for ‘larger’. https://doi.org/10.1017/S0004972721001301",
+    "Tao, 254A Supplement 5, treatment of A₃ and Exercise 14. The worked shift is a twin-prime analogue. https://terrytao.wordpress.com/2015/01/29/254a-supplement-5-the-linear-sieve-and-chens-theorem-optional/"
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "sufficiently-large-even",
+    "Chen",
+    "switching principle",
+    "1+2",
+    "P2",
+    "陈氏定理",
+    "换筛"
+  ],
+  "sources": [
+    {
+      "authors": "Jing-run Chen",
+      "year": 1973,
+      "title": "On the representation of a larger even integer as the sum of a prime and the product of at most two primes",
+      "venue": "Scientia Sinica 16, 157–176",
+      "url": "https://doi.org/10.1360/YA1973-16-2-157",
+      "scope": "Full paper on the even-target theorem. The 1966 announcement and the later sequel are separate publications."
+    }
+  ]
+}

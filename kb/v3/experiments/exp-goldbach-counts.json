@@ -1,0 +1,53 @@
+{
+  "id": "exp-goldbach-counts",
+  "category": "experiments",
+  "kind": "experiment",
+  "title": "Ordered Goldbach R(N) and the Hardy–Littlewood singular series",
+  "summary": "For every even N from 4 to 20000 the ordered count is positive. The 9999 targets contribute 2874433 ordered pairs. Compare nine targets with a truncated asymptotic prediction.",
+  "statement": "With natural logarithms compare R(N) to 2 C₂(P) S(N) N/log²N, P=20000. Here C₂(P)=∏_{2<p≤P}(1−1/(p−1)²), S(N)=∏_{p|N,p>2}(p−1)/(p−2), both over primes. S counts each odd prime divisor once. C₂(P) rounds to 0.660164861243.",
+  "quantifier_domain": "finite-even-range",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "Sieve primes through P, count p≤N/2 with N−p prime, double and subtract 1 if N/2 is prime. R(4)=1, R(10)=3 and R(20000)=462.",
+    "Exact counts use integers. Predictions use 36-digit Decimal arithmetic. The local factors come from excluding residues 0,N mod p. See Granville §39.4 in ref-goldbach-exceptions."
+  ],
+  "depends_on": [
+    "lemma-goldbach-ordered-odd"
+  ],
+  "derived_from": [
+    "ref-goldbach-exceptions"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-even-range",
+    "Goldbach",
+    "Hardy-Littlewood",
+    "R(N)",
+    "singular series",
+    "有序表示数",
+    "奇异级数"
+  ],
+  "barriers": "The model is conjectural and the finite ratios carry no uniform error bound. Truncating C₂ overestimates the infinite product. The omitted factor lies in [1−1/(P−1),1] by bounding the sum of omitted reciprocal squares.",
+  "artifact_paths": [
+    "kb/v3/experiments/goldbach_counts.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/experiments/goldbach_counts.py": "d5f981888d6da9d91a695c4e438e532c0df45961e17f8b3783b84d937e435112"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/experiments/goldbach_counts.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 606,
+    "stdout_sha256": "0869aef3f4dfd2055ab1d79059b326c58358f698f1f119b845ef26a48a102536",
+    "stdout": "{\"C2_truncated\": \"0.660164861243\", \"cutoff\": 20000, \"even_targets\": 9999, \"missing\": 0, \"ordered_total\": 2874433, \"sample\": [{\"N\": 4, \"R\": 1, \"prediction\": \"2.748093\", \"ratio\": \"0.363889\"}, {\"N\": 10, \"R\": 3, \"prediction\": \"3.320395\", \"ratio\": \"0.903507\"}, {\"N\": 30, \"R\": 6, \"prediction\": \"9.130798\", \"ratio\": \"0.657117\"}, {\"N\": 100, \"R\": 12, \"prediction\": \"8.300988\", \"ratio\": \"1.445611\"}, {\"N\": 210, \"R\": 38, \"prediction\": \"31.032291\", \"ratio\": \"1.224531\"}, {\"N\": 1000, \"R\": 56, \"prediction\": \"36.893278\", \"ratio\": \"1.517892\"}, {\"N\": 2310, \"R\": 228, \"prediction\": \"180.783458\", \"ratio\": \"1.261177\"}, {\"N\": 10000, \"R\": 254, \"prediction\": \"207.524691\", \"ratio\": \"1.223951\"}, {\"N\": 20000, \"R\": 462, \"prediction\": \"358.983768\", \"ratio\": \"1.286966\"}]}\n"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "id": "cex-paired-prime-powers",
+  "category": "counterexamples",
+  "kind": "counterexample",
+  "title": "Restricted Type I/II moments cannot recover prime mass",
+  "summary": "The same nonzero matrix of restricted bilinear moments can come from Λ(1+λ) with zero prime mass or Λ(1−λ) with positive prime mass on a finite support.",
+  "statement": "Let A={9,49,169,361,961}, B={27,343,13,19,31}. Restrict Λ(n)(1+λ(n)) and Λ(n)(1−λ(n)) to A∪B. The plus support is A, the minus support B. Compare ∑_{n∈A∪B, d|n}w(n) for each 1≤d≤8, and ∑_{2≤m≤49, m≡r mod 3}w(dm) for 2≤d≤8 and all three residues.",
+  "quantifier_domain": "finite-model",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "counterexample",
+  "assumptions": [],
+  "evidence": [
+    "Match powers with the same prime base. For 3 and 7 the divisors through 8 are 1 and the base p. The cofactors p and p² both lie in [2,49] and are congruent mod 3. The other three pairs have only divisor 1 in range.",
+    "Each active point carries 2 log p. Thus every listed moment, and every linear combination including tests a_d b_{m mod 3}, agrees. The prime masses are 0 and 2 log(13·19·31).",
+    "Adding a single column selecting m=3 at d=3 gives 2 log 3 versus 0. The exact coefficient lists are recorded in exp-selberg-parity-moments."
+  ],
+  "depends_on": [
+    "lemma-liouville-paired-moments",
+    "exp-selberg-parity-moments"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-model",
+    "Selberg",
+    "parity involution",
+    "Type I",
+    "Type II",
+    "prime mass",
+    "奇偶反例",
+    "有限模型"
+  ],
+  "target_claim": "Equality of all the specified divisor and residue-class tests through D=8 determines the prime mass of a nonnegative weight.",
+  "barriers": "This is a finite restricted information model. Full Type II coefficients or extra localizations can distinguish these inputs."
+}

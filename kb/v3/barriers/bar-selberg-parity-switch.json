@@ -1,0 +1,43 @@
+{
+  "id": "bar-selberg-parity-switch",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Selberg parity switch · identify the exact family of blind tests",
+  "summary": "A sign-reversing pairing equates moments of Λ(1±λ) only when the tested weight is preserved. Even on the finite model a finer Type II coefficient breaks equality.",
+  "statement": "For a finite support A, the difference of the ± moments against h is 2∑_{n∈A}h(n)Λ(n)λ(n), with λ=(−1)^Ω. It vanishes if an involution preserves hΛ and flips λ. A multiplier 1+λ removes all primes.",
+  "quantifier_domain": "restricted-type-i-ii",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "In the finite Λ model pair consecutive powers of a common prime. Use only the level-8 divisors and residue-restricted bilinear coordinates of cex-paired-prime-powers.",
+    "In the classical asymptotic example start with 1±λ on ordinary integers and test divisor sums with a remainder allowance."
+  ],
+  "evidence": [
+    "The classical Selberg example is in Friedlander–Iwaniec (1998), §1 of ref-bombieri-asymptotic-sieve. Their bilinear hypothesis can reject it.",
+    "The kernel identity lemma-liouville-paired-moments applies to each log p coordinate. At d=m=3 the unrestricted indicator sees 2 log 3 versus zero in cex-paired-prime-powers."
+  ],
+  "depends_on": [
+    "lemma-liouville-paired-moments",
+    "cex-paired-prime-powers",
+    "ref-bombieri-asymptotic-sieve"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "restricted-type-i-ii",
+    "Selberg",
+    "Λ(1±λ)",
+    "Liouville",
+    "Type I",
+    "Type II",
+    "bilinear",
+    "奇偶翻转",
+    "刘维尔函数"
+  ],
+  "barriers": "Confusing the two models loses the hypothesis. For unrestricted Λ on n≤X even h=1 distinguishes the signs at main-term scale. The plus side is supported on even powers and has mass O(√X log²X), while the minus side contains twice the prime mass.",
+  "next_steps": [
+    "Write out coefficient classes, cutoffs and dependence on N. Check preservation pair by pair or bound the actual signed remainder."
+  ]
+}

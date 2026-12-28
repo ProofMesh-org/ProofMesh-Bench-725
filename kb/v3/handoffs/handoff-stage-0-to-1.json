@@ -1,0 +1,61 @@
+{
+  "schema": "proofmesh/research-handoff/v3",
+  "kind": "handoff",
+  "category": "handoffs",
+  "delivery_kind": "research_handoff",
+  "title": "Stage 0 → 1 · freeze the parity controls and split the search",
+  "goal": "Prepare independent tests of the missing prime-selection estimate for fixed even N without changing the 1+1 endpoint.",
+  "findings": "The baseline has four controls. The finite block passes. The constant lower weight fails. A selected Fourier coefficient saturates its energy bound. A single new bilinear column separates the paired powers.",
+  "assumptions": [
+    "Freeze the inputs in prob-parity-wall-dag. Treat every distribution conjecture and every unproved uniform margin as conditional."
+  ],
+  "evidence": [
+    "prob-parity-wall-dag specifies the four decisions and their exact witness formats.",
+    "route-linear-selberg and route-maynard-tao delimit the two sieve obstructions. route-circle-minor-arcs and route-bilinear-dispersion identify open estimates."
+  ],
+  "barriers": "The verified controls cover finite models. Neither a stronger modulus average nor the 1+2 theorem fills the missing prime channel.",
+  "next_steps": [
+    "Assign separate investigations of a lower-weight correction, a signed Fourier coefficient and a centered bilinear residual.",
+    "For each return one explicit observable, its quantifier domain, a computable witness and an estimate that remains missing."
+  ],
+  "conditionality": "conditional",
+  "evidence_level": "analytical",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "depends_on": [
+    "prob-parity-wall-dag",
+    "route-linear-selberg",
+    "route-maynard-tao",
+    "route-circle-minor-arcs",
+    "route-bilinear-dispersion"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "derived_from": [],
+  "tags": [
+    "every-even-integer",
+    "stage-0",
+    "stage-1",
+    "研究交接",
+    "Planner",
+    "Explorer",
+    "DAG",
+    "Goldbach"
+  ],
+  "artifact_paths": [],
+  "artifact_hashes": {},
+  "parent_ids": [],
+  "author_id": "",
+  "model_id": "",
+  "created_at": "2026-12-27T15:57:47Z",
+  "wall_clock_ms": null,
+  "tokens_used_by_task": null,
+  "id": "handoff-stage-0-to-1",
+  "extra": {
+    "from_stage": 0,
+    "to_stage": 1,
+    "quantifier_domain": "every-even-integer",
+    "statement": "Prepare independent tests of the missing prime-selection estimate for fixed even N without changing the 1+1 endpoint.",
+    "summary": "The baseline has four controls. The finite block passes. The constant lower weight fails. A selected Fourier coefficient saturates its energy bound. A single new bilinear column separates the paired powers."
+  }
+}

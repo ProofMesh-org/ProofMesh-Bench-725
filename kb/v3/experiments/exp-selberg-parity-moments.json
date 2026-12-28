@@ -1,0 +1,52 @@
+{
+  "id": "exp-selberg-parity-moments",
+  "category": "experiments",
+  "kind": "experiment",
+  "title": "Selberg parity involution · 29 exact Type I and II coordinates",
+  "summary": "Two Λ-weighted measures agree on 8 divisor and 21 restricted bilinear coordinates. Only the minus side charges primes. An individual column separates the measures.",
+  "statement": "Pair 3³↔3², 7³↔7², 13↔13², 19↔19², 31↔31². On this ten-point support test Λ(n)(1±λ(n)) by I_d=1_{d|n} for 1≤d≤8 and II_{d,r}=1_{n=dm, 2≤m≤49, m≡r mod 3} for 2≤d≤8 and r=0,1,2. Outside the support both weights vanish.",
+  "quantifier_domain": "finite-model",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "finite_numeric",
+  "assumptions": [],
+  "evidence": [
+    "Store coefficients of log p as integers and compare each prime separately. Equal formal coefficients imply equal real sums.",
+    "The common nonzero Type II coordinates are (3,0) and (7,1). The separating coordinate has coefficients (2,0) in units of log 3."
+  ],
+  "depends_on": [
+    "lemma-liouville-paired-moments"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-model",
+    "Selberg",
+    "Liouville",
+    "Type I",
+    "Type II",
+    "parity involution",
+    "有限模型",
+    "奇偶翻转"
+  ],
+  "barriers": "These rows span a restricted family. Adding the indicator of m=3 to row d=3 distinguishes n=9 from n=27. The test with actual unrestricted Λ would also see other prime powers.",
+  "artifact_paths": [
+    "kb/v3/experiments/parity_moments.py"
+  ],
+  "artifact_hashes": {
+    "kb/v3/experiments/parity_moments.py": "476b6e154976baebe55135b19e835b9ca33cb8bd9be782c8cd2bac77f47daac9"
+  },
+  "execution": {
+    "command": [
+      "python3",
+      "-I",
+      "-B",
+      "kb/v3/experiments/parity_moments.py"
+    ],
+    "exit_code": 0,
+    "duration_ms": 51,
+    "stdout_sha256": "6c3125412f92c1ea16c066d0db69e3328971169d79216939888bb0473d04425c",
+    "stdout": "{\"level\": 8, \"minus_prime_log_bases\": [13, 19, 31], \"minus_support\": [13, 19, 27, 31, 343], \"nonzero_common_log_coefficients\": [[\"I:1\", 3, 2], [\"I:1\", 7, 2], [\"I:1\", 13, 2], [\"I:1\", 19, 2], [\"I:1\", 31, 2], [\"I:3\", 3, 2], [\"I:7\", 7, 2], [\"II:3:0\", 3, 2], [\"II:7:1\", 7, 2]], \"plus_prime_log_bases\": [], \"plus_support\": [9, 49, 169, 361, 961], \"separating_log3_coefficients\": [2, 0], \"tested_coordinates\": 29}\n"
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "id": "conj-pointwise-even-reduction",
+  "category": "conjectures",
+  "kind": "conjecture",
+  "title": "Pointwise Goldbach reduction · a uniform positive Fourier margin",
+  "summary": "A uniform major-arc lower bound exceeding all signed losses by cN suffices after removing prime powers. The assumptions must hold for every large even N.",
+  "statement": "Put S_N(α)=∑_{n≤N}Λ(n)e(nα), J_N(A)=Re ∫_A S_N(α)²e(−Nα)dα. Suppose J_N(M_N)≥2cN and J_N(m_N)≥−cN on complementary arcs for some fixed c>0. Then every sufficiently large even N is a sum of two primes.",
+  "quantifier_domain": "every-even-integer",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "For a single c>0 and threshold N₀ both bounds hold for every even N≥N₀. Use the same cutoff, normalization and partition ℝ/ℤ=M_N⊔m_N for the two estimates.",
+    "For the master claim also settle every even N≥4 below the final threshold, which must account for the prime-power removal error."
+  ],
+  "evidence": [
+    "Orthogonality gives the ordered ΛΛ convolution ≥cN. There are at most √N log₂N higher prime powers ≤N. Pairs containing one contribute ≤2√N log₂N log²N=o(N), leaving positive prime-prime weight.",
+    "The finite-index obstruction in cex-sparse-even-squares explains the universal quantifier. See bar-minor-arc-l2 for the phase loss in the direct estimate."
+  ],
+  "depends_on": [
+    "bar-minor-arc-l2",
+    "bar-average-vs-pointwise"
+  ],
+  "derived_from": [
+    "ref-goldbach-exceptions"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "every-even-integer",
+    "Goldbach",
+    "conditional reduction",
+    "pointwise",
+    "major arcs",
+    "minor arcs",
+    "every-even",
+    "逐偶数",
+    "条件归约"
+  ],
+  "barriers": "These are sufficient conditions. The pointwise minor-arc hypothesis is open here. A Cesàro bound or a power saving for the number of excluded targets does not discharge it."
+}

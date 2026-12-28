@@ -1,0 +1,42 @@
+{
+  "id": "bar-linear-sieve-endpoint",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Selberg parity barrier · the linear sieve has f(2)=0",
+  "summary": "Dimension κ=1 has sifting limit β(1)=2. Even at the idealized level D=X, sifting to √X reaches only the zero boundary of the lower sieve.",
+  "statement": "For nonnegative weights a_n write A_d=∑_{n : d|n}a_n=g(d)Y+r_d, V(z)=∏_{p<z}(1−g(p)), s=log D/log z. The sharp lower main term is YV(z)f(s). Here f(s)=0 for 0<s≤2, and f(s)=2e^γ log(s−1)/s for 2≤s≤4.",
+  "quantifier_domain": "dimension-one-sieve",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use only dimension-one sieve data with multiplicative 0≤g(p)<1, ∏_{u≤p<v}(1−g(p))⁻¹≤(log v/log u)(1+O(1/log u)) for 2≤u<v, and negligible squarefree remainders through D.",
+    "For the prime-selection example the support is 2≤n≤X, the test excludes prime factors <z, and D≤X."
+  ],
+  "evidence": [
+    "Tao, Supplement 5, Theorem 2 and (10)–(13) in ref-selberg-linear-sieve. Opera de Cribro §11.3 fixes the normalization.",
+    "The witness cex-linear-sieve-zero shows sharp failure below 2. The endpoint is an exact initial value in exp-linear-sieve-enclosures."
+  ],
+  "depends_on": [
+    "ref-selberg-linear-sieve",
+    "cex-linear-sieve-zero"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "dimension-one-sieve",
+    "Selberg",
+    "linear sieve",
+    "f(2)=0",
+    "β(1)=2",
+    "sieve weights",
+    "线性筛",
+    "奇偶墙",
+    "下界消失"
+  ],
+  "barriers": "To force every survivor to be prime, choose z>√X, or treat a square at equality separately. Then s≤2. Errors smaller than YV(z) cannot turn this zero coefficient into a positive guaranteed proportion.",
+  "next_steps": [
+    "For any proposed positive margin give D,z, the remainder norm, and either a positive net post-subtraction term or the extra test that escapes the parity example."
+  ]
+}

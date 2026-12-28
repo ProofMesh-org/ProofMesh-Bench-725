@@ -1,0 +1,39 @@
+{
+  "id": "cex-short-window-minor-arc",
+  "category": "counterexamples",
+  "kind": "counterexample",
+  "title": "A missed central block can carry a full-size minor-arc coefficient",
+  "summary": "There are weights in [0,1] supported far beyond the short window with zero short sum and a minor-arc coefficient ≫N. A displaced Dirichlet kernel gives an explicit family.",
+  "statement": "Let N be even, H=⌊N/6⌋, P=⌊log²N⌋, α₀=1/(2P). Remove major arcs of radius P/N around reduced a/q with q≤P on ℝ/ℤ. Set a_{N/2+j}=(1+cos(2πjα₀))/2 for |j|≤H and zero elsewhere. The window [⌈∛N⌉,⌊√N⌋] misses this support for large N.",
+  "quantifier_domain": "sufficiently-large-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "counterexample",
+  "assumptions": [],
+  "evidence": [
+    "Write e(x)=exp(2πix), D(t)=∑_{|j|≤H}e(jt) and S(α)=∑a_n e(nα). Then e(−Nα/2)S(α)=D(α)/2+D(α−α₀)/4+D(α+α₀)/4 is real, so the signed integrand S(α)²e(−Nα) is nonnegative everywhere.",
+    "Every removed center is at circular distance ≥1/(2P) from α₀. Thus |α−α₀|≤1/(12N) is entirely minor for large N. Here D(α−α₀)≥(2H+1)/2 by the cosine bound. Both remaining kernels are O(P) by |D(t)|≤1/(2‖t‖), with ‖t‖ the distance to ℤ.",
+    "The integrand is ≫N² on a set of length 1/(6N). Its integral over all minor arcs is ≫N although the short convolution is identically zero."
+  ],
+  "depends_on": [
+    "lemma-short-window-bound"
+  ],
+  "derived_from": [
+    "ref-goldbach-exceptions"
+  ],
+  "refutes": [
+    "route-naive-short-sum"
+  ],
+  "supersedes": [],
+  "tags": [
+    "sufficiently-large-even",
+    "short sum",
+    "Dirichlet kernel",
+    "minor arcs",
+    "trivial bound",
+    "短和陷阱",
+    "小弧"
+  ],
+  "target_claim": "For arbitrary 0≤a_n≤1, smallness of the short additive convolution forces a uniform o(N) bound on the full minor-arc coefficient.",
+  "barriers": "The construction uses N-dependent coefficients, with no prime-support hypothesis. The refutation applies to a proposed implication based on length and size alone. A prime-specific theorem would need additional input."
+}

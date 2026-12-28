@@ -1,0 +1,43 @@
+{
+  "id": "bar-chen-switching",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Chen switching boundary · an allowed semiprime can carry the count",
+  "summary": "Switching bounds an unwanted factor configuration by re-sieving its complementary prime variable. Chen’s positive remainder permits a product of two primes.",
+  "statement": "For m=N−p≥2 let R_{≤2} count prime p with Ω(m)≤2. Then R_{≤2}=R₁+R₂, where R_j counts Ω(m)=j and factors are counted with multiplicity. Chen establishes positivity for the sum.",
+  "quantifier_domain": "sufficiently-large-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use the classical 1+2 target and a lower estimate for the enlarged count without a strictly smaller upper bound for R₂."
+  ],
+  "evidence": [
+    "Chen (1973) and the switching discussion of the three-factor correction in ref-chen-switching.",
+    "The finite disjoint-count identity in lemma-chen-residue-split gives a residue model where the product-only channel is the entire count. For the threshold see bar-linear-sieve-endpoint."
+  ],
+  "depends_on": [
+    "ref-chen-switching",
+    "lemma-chen-residue-split",
+    "bar-linear-sieve-endpoint",
+    "route-chen-switching"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "sufficiently-large-even",
+    "Chen",
+    "1+2",
+    "1+1",
+    "switching",
+    "semiprime",
+    "换筛",
+    "陈氏定理",
+    "奇偶墙"
+  ],
+  "barriers": "Sieve exclusions and a switched upper estimate can control configurations with too many factors while leaving Ω(m)=2 admissible. Discarding all of R₂ could discard the entire margin. Moving the direct sifting threshold to √N encounters the dimension-one endpoint.",
+  "next_steps": [
+    "Provide a strictly positive uniform lower bound for R_{≤2}−R₂ in the same normalization, or isolate primes by a new signed test."
+  ]
+}
