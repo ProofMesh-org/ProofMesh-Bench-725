@@ -53,7 +53,8 @@ def unpack(result: dict, source: str = "", dependency: str = "", bounds: tuple[i
     if result.get("exit_code") == 1:
         summary = result.setdefault("diagnostics", {})
         summary["lost_dependency"] = False
-        if not (result.get("reason") or result.get("stderr") or result.get("stdout_truncated")):
+        if (result.get("reason") in (None, "lean_compile_failed")
+                and not result.get("stderr") and not result.get("stdout_truncated")):
             try:
                 summary["lost_dependency"] = _lost(result.get("error_ranges", []), source, dependency, bounds)
             except (KeyError, TypeError, ValueError, IndexError):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
@@ -28,6 +29,8 @@ _UNSAFE = re.compile(r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|na
 _PLACEHOLDER = re.compile(r"\b(?:sorry|admit)\b")
 _RAW = re.compile(r"(?<![\w'])r(#*)\"")
 _CHAR = re.compile(r"(?<![\w'])'(?:\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|[^'\\\n])'")
+DEFAULT_AUDIT_TIMEOUT_SECS = 60.0
+MAX_AUDIT_TARGETS = 64
 
 
 def _noncode(source: str) -> Iterator[tuple[int, int, str]]:
@@ -154,18 +157,20 @@ def _receipt(result: dict) -> dict:
             if k in result}
 
 
-def verify(source: str, declaration: str) -> dict:
+def verify(source: str, declaration: str, *, timeout: float | None = None) -> dict:
     result = verifier.verify_lean_source(_verifier_source(source), declaration=declaration,
-                                         command=lean_command())
+                                         command=lean_command(),
+                                         timeout=verifier.DEFAULT_LEAN_TIMEOUT_SECS if timeout is None else timeout)
     return lean_diagnostics.unpack(result)
 
 
 @lru_cache(maxsize=64)
-def _inspect(source: str, name: str = "", statement: str = "True", dependency: str = "") -> dict:
+def _inspect(source: str, name: str = "", statement: str = "True", dependency: str = "",
+             timeout: float = DEFAULT_AUDIT_TIMEOUT_SECS) -> dict:
     # Pass the submitted text as data to a trusted Lean driver. A worker cannot
     # change how the target or any of the probe commands are parsed.
     args = " ".join(json.dumps(s, ensure_ascii=False) for s in (source, name, statement, dependency))
-    result = verify(f"{_PROBE}\nrun_cmd m4Inspect {args}\n{_SENTINEL}", "m4KernelWitness")
+    result = verify(f"{_PROBE}\nrun_cmd m4Inspect {args}\n{_SENTINEL}", "m4KernelWitness", timeout=timeout)
     receipt = _receipt(result)
     if checked_lean(result):
         markers = [line[8:] for line in result["stdout"].splitlines() if line.startswith("M4CHECK ")]
@@ -176,13 +181,42 @@ def _inspect(source: str, name: str = "", statement: str = "True", dependency: s
 
 
 @lru_cache(maxsize=64)
-def audit_source(source: str) -> dict:
+def audit_source(source: str, declarations: tuple[str, ...] = (),
+                 timeout: float = DEFAULT_AUDIT_TIMEOUT_SECS,
+                 max_targets: int = MAX_AUDIT_TARGETS) -> dict:
+    """Audit a whole file with a bounded pair of batch Lean processes."""
     if _prohibited(source):
         return {"status": "rejected", "reason": "placeholder, axiom or unsupported metaprogram"}
-    raw = verify(source + _SENTINEL, "m4KernelWitness")
+    if len(declarations) > max_targets:
+        return {"status": "unverified", "reason": "audit_target_budget_exceeded",
+                "declaration_count": len(declarations)}
+    started = time.monotonic()
+    checked = verifier._strip_user_axiom_prints(source)
+    remaining = max(0.01, timeout - (time.monotonic() - started))
+    raw = verify(checked + _SENTINEL, "m4KernelWitness", timeout=remaining)
     if not checked_lean(raw):
-        return _receipt(raw)
-    return dict(_inspect(source), original=_receipt(raw))
+        result = _receipt(raw)
+        result.setdefault("reason", "audit_budget_exceeded" if raw.get("reason") == "timeout"
+                          else "lean_audit_failed")
+        return result
+    remaining = max(0.01, timeout - (time.monotonic() - started))
+    result = _inspect(checked, timeout=remaining)
+    elapsed = time.monotonic() - started
+    if elapsed > timeout:
+        return {"status": "unverified", "reason": "audit_budget_exceeded",
+                "duration_ms": int(elapsed * 1000)}
+    if not checked_lean(result):
+        result = _receipt(result)
+        result.setdefault("reason", "lean_audit_failed")
+        return result
+    names = verifier.extract_lean_declarations(source)
+    missing = [name for name in declarations
+               if name not in names and not any(item.endswith("." + name) for item in names)]
+    if missing:
+        return {"status": "unverified", "reason": "explicit_declaration_not_found",
+                "missing_declarations": missing, "declarations": names}
+    return dict(result, declaration_names=names, declarations=list(declarations),
+                declaration_count=len(names), duration_ms=int(elapsed * 1000), original=_receipt(raw))
 
 
 def theorem_header(name: str, statement: str) -> str:
@@ -190,8 +224,13 @@ def theorem_header(name: str, statement: str) -> str:
 
 
 def check_claim(source: str, name: str, statement: str) -> bool:
-    return bool(name and not _prohibited(statement) and checked_lean(audit_source(source))
-                and checked_lean(_inspect(source, name, statement)))
+    target = name
+    names = verifier.extract_lean_declarations(source)
+    matches = [item for item in names if item.endswith("." + name)]
+    if name not in names and len(matches) == 1:
+        target = matches[0]
+    return bool(name and not _prohibited(statement) and checked_lean(audit_source(source, (target,)))
+                and checked_lean(_inspect(source, target, statement)))
 
 
 def _routine_failed(result: dict) -> bool:

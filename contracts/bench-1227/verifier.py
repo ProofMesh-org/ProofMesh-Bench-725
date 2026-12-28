@@ -16,6 +16,7 @@ import shlex
 import shutil
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,128 @@ import client as pm_bridge
 import local_contract  # noqa: E402
 
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
+_LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
+_DECLARATION = re.compile(
+    r"^\s*(?:(?:private|protected|noncomputable|unsafe)\s+)*"
+    r"(?:theorem|lemma|def|opaque|abbrev)\s+([A-Za-z_][A-Za-z0-9_'.]*)\b"
+)
+_NAMESPACE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$")
+_END = re.compile(r"^\s*end(?:\s+[A-Za-z_][A-Za-z0-9_'.]*)?\s*$")
+
+
+def _mask_lean_noncode(source: str) -> str:
+    """Mask comments and literals while retaining line and byte positions."""
+    masked = list(source)
+    i, n, depth = 0, len(source), 0
+    while i < n:
+        start = i
+        inert = True
+        if depth:
+            if source.startswith("/-", i):
+                depth += 1
+                i += 2
+            elif source.startswith("-/", i):
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        elif source.startswith("--", i):
+            i = source.find("\n", i + 2)
+            i = n if i < 0 else i
+        elif source.startswith("/-", i):
+            depth = 1
+            i += 2
+        elif source[i] == "r" and (raw := re.match(r'r(#*)"', source[i:])):
+            closer = '"' + raw[1]
+            i += raw.end()
+            end = source.find(closer, i)
+            i = n if end < 0 else end + len(closer)
+        elif source[i] == '"':
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif source[i] == "'" and (i == 0 or not source[i - 1].isalnum()):
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == "'":
+                    i += 1
+                    break
+                else:
+                    i += 1
+        else:
+            i += 1
+            inert = False
+        if inert:
+            for j in range(start, min(i, n)):
+                if source[j] not in "\r\n":
+                    masked[j] = " "
+    return "".join(masked)
+
+
+def _strip_user_axiom_prints(source: str) -> str:
+    """Remove complete code lines containing only a user axiom print."""
+    masked = _mask_lean_noncode(source)
+    result = list(source)
+    begin = 0
+    for end in range(len(source) + 1):
+        if end != len(source) and source[end] not in "\r\n":
+            continue
+        line = "".join(masked[begin:end])
+        if re.fullmatch(r"[ \t]*#print[ \t]+axioms[ \t]+" + _LEAN_NAME.pattern + r"[ \t]*", line):
+            for index in range(begin, end):
+                if source[index] not in "\r\n":
+                    result[index] = " "
+        begin = end + 1
+    return "".join(result)
+
+
+def extract_lean_declarations(source: str) -> list[str]:
+    """Extract declaration names with a namespace stack in source order."""
+    stack: list[list[str]] = []
+    names: list[str] = []
+    for line in _mask_lean_noncode(source).splitlines():
+        namespace = _NAMESPACE.match(line)
+        if namespace:
+            stack.append(namespace[1].split("."))
+            continue
+        if _END.match(line):
+            if stack:
+                stack.pop()
+            continue
+        declaration = _DECLARATION.match(line)
+        if declaration:
+            name = declaration[1]
+            prefix = [part for group in stack for part in group]
+            names.append(name if "." in name or not prefix else ".".join((*prefix, name)))
+    return names
+
+
+def _resolve_declaration(source: str, declaration: str | Sequence[str] | None,
+                         declarations: Sequence[str] | None) -> tuple[str | None, list[str]]:
+    found = extract_lean_declarations(source)
+    requested = list(declarations) if declarations is not None else (
+        [declaration] if isinstance(declaration, str) else list(declaration or ()))
+    for candidate in requested:
+        if candidate in found:
+            return candidate, found
+        matches = [name for name in found if name.endswith("." + candidate)]
+        if len(matches) == 1:
+            return matches[0], found
+    return (requested[0] if requested else (found[-1] if found else None)), found
+
+
+def _ensure_reason(result: dict[str, Any]) -> dict[str, Any]:
+    if result.get("status") != "kernel_checked" and not result.get("reason"):
+        result["reason"] = "lean_compile_failed" if result.get("exit_code") else "lean_verification_failed"
+    return result
 
 
 def _resolve_lean_command(explicit: list[str] | None) -> list[str] | None:
@@ -64,7 +187,8 @@ def detect_lean_command(explicit_command: list[str] | None = None) -> list[str] 
 def verify_lean_source(
     source: str,
     *,
-    declaration: str,
+    declaration: str | Sequence[str] | None = None,
+    declarations: Sequence[str] | None = None,
     command: list[str] | None = None,
     timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
     helper: str = "",
@@ -72,21 +196,26 @@ def verify_lean_source(
 ) -> dict[str, Any]:
     """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
     start = time.monotonic()
+    target, found = _resolve_declaration(source, declaration, declarations)
+    if not target:
+        return {"status": "unverified", "reason": "declaration_not_found", "declarations": found,
+                "declaration": None, "duration_ms": int((time.monotonic() - start) * 1000)}
     cmd = detect_lean_command(command)
     if cmd is None:
         configured = command or any(os.environ.get(k, "").strip() for k in ("LEAN_COMMAND", "PM_LEAN_BIN"))
         return {
             "status": "unverified", "reason": "lean_config_error" if configured else "lean_missing",
-            "command": None, "declaration": declaration,
+            "command": None, "declaration": target, "declarations": found,
             "duration_ms": None, "detection_ms": (time.monotonic() - start) * 1000,
         }
     res = local_contract.lean_check(
-        source, declaration=declaration, command=cmd, timeout=timeout,
+        _strip_user_axiom_prints(source), declaration=target, command=cmd, timeout=timeout,
         helper=helper, original=original,
     )
     res["command"] = cmd
-    res["declaration"] = declaration
-    return res
+    res["declaration"] = target
+    res["declarations"] = found
+    return _ensure_reason(res)
 
 
 def verify_host_leaf(
@@ -258,7 +387,8 @@ def _deletion(original: str, removed: str) -> tuple[str, list[int], int]:
 
 def _consumer_errors(result: dict[str, Any], span: list[int] | None) -> list[list[Any]]:
     """使用 Lean 的原始位置而非打印文本。行从 1 起，列从 0 起，右端点不含。"""
-    if (result["status"] != "rejected" or result.get("exit_code") != 1 or result.get("reason")
+    if (result["status"] != "rejected" or result.get("exit_code") != 1
+            or result.get("reason") not in (None, "lean_compile_failed")
             or result.get("stdout_truncated") or result.get("stderr")):
         return []
     errors = result.get("replay", {}).get("errors", [])
