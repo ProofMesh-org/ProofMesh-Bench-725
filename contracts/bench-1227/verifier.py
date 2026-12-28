@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,24 +24,38 @@ if str(_PM_BRIDGE_DIR) not in sys.path:
 import local_contract  # noqa: E402
 
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
-_WINDOWS_DEFAULT_LEAN = Path(
-    r"D:\哥德巴赫\数学\哥德巴赫猜想\lean4-v4.36.0\lean-4.36.0-windows\bin\lean.exe"
-)
 
 
-def detect_lean_command(explicit_command: list[str] | None = None) -> list[str]:
-    """按优先级探测 Lean 命令：显式参数 > `LEAN_COMMAND` 环境变量 > 本机直装 Lean 4.36.0 > PATH。"""
-    if explicit_command:
-        return list(explicit_command)
-    env_cmd = os.environ.get("LEAN_COMMAND", "").strip()
-    if env_cmd:
-        return shlex.split(env_cmd, posix=(os.name != "nt"))
-    if _WINDOWS_DEFAULT_LEAN.is_file():
-        return [str(_WINDOWS_DEFAULT_LEAN), "--stdin"]
-    which_lean = shutil.which("lean")
-    if which_lean:
-        return [which_lean, "--stdin"]
-    return ["lean", "--stdin"]
+def _resolve_lean_command(explicit: list[str] | None) -> list[str] | None:
+    if explicit:
+        argv = [os.fspath(arg) for arg in explicit]
+    elif command := os.environ.get("LEAN_COMMAND", "").strip():
+        lexer = shlex.shlex(command, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        if os.name == "nt":
+            lexer.escape = ""  # Preserve Windows path separators while removing quotes.
+        argv = list(lexer)
+    elif binary := os.environ.get("PM_LEAN_BIN", "").strip():
+        if binary[0] in ("'", '"'):
+            if len(binary) < 2 or binary[-1] != binary[0]:
+                raise ValueError("unmatched executable quote")
+            binary = binary[1:-1]
+        argv = [binary, "--stdin"]
+    else:
+        path = shutil.which("lean")
+        return [path, "--stdin"] if path else None
+    if not argv or not argv[0].strip() or any("\x00" in arg for arg in argv):
+        raise ValueError("invalid Lean command")
+    return argv
+
+
+def detect_lean_command(explicit_command: list[str] | None = None) -> list[str] | None:
+    """显式参数 > LEAN_COMMAND > PM_LEAN_BIN > PATH。配置有误时不降级。"""
+    try:
+        return _resolve_lean_command(explicit_command)
+    except ValueError:
+        return None
 
 
 def verify_lean_source(
@@ -48,14 +64,22 @@ def verify_lean_source(
     declaration: str,
     command: list[str] | None = None,
     timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
+    helper: str = "",
+    original: str = "",
 ) -> dict[str, Any]:
-    """执行单份 Lean 源码独立内核校验（拒绝 sorry/admit 及非标准公理）。"""
+    """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
+    start = time.monotonic()
     cmd = detect_lean_command(command)
+    if cmd is None:
+        configured = command or any(os.environ.get(k, "").strip() for k in ("LEAN_COMMAND", "PM_LEAN_BIN"))
+        return {
+            "status": "unverified", "reason": "lean_config_error" if configured else "lean_missing",
+            "command": None, "declaration": declaration,
+            "duration_ms": None, "detection_ms": (time.monotonic() - start) * 1000,
+        }
     res = local_contract.lean_check(
-        source,
-        declaration=declaration,
-        command=cmd,
-        timeout=timeout,
+        source, declaration=declaration, command=cmd, timeout=timeout,
+        helper=helper, original=original,
     )
     res["command"] = cmd
     res["declaration"] = declaration
@@ -71,76 +95,118 @@ def three_way_replay(
     command: list[str] | None = None,
     timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
 ) -> dict[str, Any]:
-    """执行三路重放依赖归因校验。
-
-    五态判定 `verdict`：
-    - `unverified`：缺少 Lean 或任一关键步骤超时；
-    - `compile_failed`：原始源码未能通过内核校验或公理检查；
-    - `no_downstream_dep`：删除目标引理后仍可通过编译（无真实下游依赖）；
-    - `replaceable_wrapper`：删除后报错，但常规替代源码可通过编译且未引入非标准公理；
-    - `verified_irreplaceable`：删除后报错，且未提供可编译的常规替代（或替代编译失败）。
-    """
-    cmd = detect_lean_command(command)
-    orig = verify_lean_source(original_src, declaration=declaration, command=cmd, timeout=timeout)
-    if orig["status"] == "unverified":
-        return {
-            "verdict": "unverified",
-            "declaration": declaration,
-            "original": orig,
-            "removed": None,
-            "replacement": None,
-        }
+    """仅对真实单声明删除归因，区分同型证明未闭合与无法核验的替代。"""
+    helper, span, count = _deletion(original_src, removed_src)
+    orig = verify_lean_source(original_src, declaration=declaration, command=command,
+                              timeout=timeout, helper=helper)
+    result = {"verdict": "unverified", "declaration": declaration,
+              "original": orig, "removed": None, "replacement": None}
     if orig["status"] != "kernel_checked":
-        return {
-            "verdict": "compile_failed",
-            "declaration": declaration,
-            "original": orig,
-            "removed": None,
-            "replacement": None,
-        }
+        if orig["status"] != "unverified":
+            result["verdict"] = "compile_failed"
+        return result
 
-    rem = verify_lean_source(removed_src, declaration=declaration, command=cmd, timeout=timeout)
-    if rem["status"] == "unverified":
-        return {
-            "verdict": "unverified",
-            "declaration": declaration,
-            "original": orig,
-            "removed": rem,
-            "replacement": None,
-        }
+    cmd = orig.get("command", command)
+    rem = verify_lean_source(removed_src, declaration=declaration, command=cmd,
+                             timeout=timeout, helper=helper, original=original_src)
+    result["removed"] = rem
+    evidence = orig.get("replay", {})
+    if (not helper or helper == declaration or evidence.get("helperSpan") != span
+            or not evidence.get("span") or evidence["span"][0] <= span[2]):
+        return result
+    # Removing a type-level reference may prevent Lean from creating the
+    # consumer at all. Map the original verified range into the edited file.
+    first, col, last, end = evidence["span"]
+    consumer = [first - count, col, last - count, end]
+    edited = rem.get("replay", {})
+    if edited.get("span", consumer) != consumer or edited.get("helperSpan"):
+        return result
     if rem["status"] == "kernel_checked":
-        return {
-            "verdict": "no_downstream_dep",
-            "declaration": declaration,
-            "original": orig,
-            "removed": rem,
-            "replacement": None,
-        }
+        if edited.get("sameType") and not edited.get("direct"):
+            result["verdict"] = "no_downstream_dep"
+        return result
+    if not evidence.get("direct") or not _missing_dependency(rem, helper, consumer):
+        return result
+    result["dependency"] = helper
+    if replacement_src is None:
+        result["verdict"] = "verified_irreplaceable"
+        return result
 
-    rep: dict[str, Any] | None = None
-    if replacement_src is not None:
-        rep = verify_lean_source(replacement_src, declaration=declaration, command=cmd, timeout=timeout)
-        if rep["status"] == "unverified":
-            return {
-                "verdict": "unverified",
-                "declaration": declaration,
-                "original": orig,
-                "removed": rem,
-                "replacement": rep,
-            }
-        if rep["status"] == "kernel_checked":
-            return {
-                "verdict": "replaceable_wrapper",
-                "declaration": declaration,
-                "original": orig,
-                "removed": rem,
-                "replacement": rep,
-            }
+    rep = verify_lean_source(replacement_src, declaration=declaration, command=cmd,
+                             timeout=timeout, helper=helper, original=original_src)
+    result["replacement"] = rep
+    check = rep.get("replay", {})
+    if not check.get("independent") or not check.get("sameType"):
+        return result
+    if rep["status"] == "kernel_checked":
+        result["verdict"] = "replaceable_wrapper"
+    elif _routine_failed(rep, replacement_src):
+        result["verdict"] = "verified_irreplaceable"
+    return result
 
-    return {
-        "verdict": "verified_irreplaceable",
-        "declaration": declaration,
-        "original": orig,
-        "removed": rem,
-        "replacement": rep,
-    }
+
+def _deletion(original: str, removed: str) -> tuple[str, list[int], int]:
+    """定位完整行删除块。重放前再与 Lean 报告的单个声明精确范围核对。"""
+    before = original.replace("\r\n", "\n").removesuffix("\n").split("\n")
+    after = removed.replace("\r\n", "\n").removesuffix("\n").split("\n")
+    count = len(before) - len(after)
+    start = next((i for i, (a, b) in enumerate(zip(before, after)) if a != b), len(after))
+    if count <= 0 or before[start + count:] != after[start:]:
+        return "", [], 0
+    end = start + count - 1
+    while start <= end and not before[start].strip():
+        start += 1
+    if start > end:
+        return "", [], 0
+    while not before[end].strip():
+        end -= 1
+    match = re.match(r"(\s*)(?:theorem|lemma|def)\s+([\w.']+)", before[start])
+    if not match:
+        return "", [], 0
+    return match[2], [start + 1, len(match[1]), end + 1, len(before[end].rstrip())], count
+
+
+def _consumer_errors(result: dict[str, Any], span: list[int] | None) -> list[list[Any]]:
+    """使用 Lean 的原始位置而非打印文本。行从 1 起，列从 0 起，右端点不含。"""
+    if (result["status"] != "rejected" or result.get("exit_code") != 1 or result.get("reason")
+            or result.get("stdout_truncated") or result.get("stderr")):
+        return []
+    errors = result.get("replay", {}).get("errors", [])
+    if not span or not all(span[:2] <= error[:2] < span[2:] for error in errors):
+        return []
+    return errors
+
+
+def _missing_dependency(result: dict[str, Any], helper: str, consumer: list[int]) -> bool:
+    missing = False
+    for _, _, kind, message in _consumer_errors(result, consumer):
+        if (kind == "lean.unknownIdentifier._namedError" and
+                re.match(rf"Unknown (?:identifier|constant) [`']{re.escape(helper)}[`'](?:\n|$)", message)):
+            missing = True
+        elif message.startswith("Function expected at\n") and f"Hint: The identifier `{helper}` is unknown" in message:
+            # autoImplicit 会把类型中的缺名报告为函数应用错误。
+            missing = True
+        elif (kind != "Tactic.unsolvedGoals" and
+              message != f"Invalid argument: Variable `{helper}` is not a proposition or let-declaration"):
+            return False
+    return missing
+
+
+def _routine_failed(result: dict[str, Any], source: str) -> bool:
+    errors = _consumer_errors(result, result["replay"].get("span"))
+    # Lean recovers from an unsolved goal by inserting sorryAx. Explicit
+    # placeholders were rejected before launch. No other new axiom is allowed.
+    axioms = set(result.get("axioms") or [])
+    if len(errors) != 1 or axioms.difference(local_contract.AXIOMS) != {"sorryAx"}:
+        return False
+    line, col, kind, message = errors[0]
+    routine = result["replay"].get("routineSpan")
+    if not routine or not routine[:2] <= [line, col] < routine[2:]:
+        return False
+    if kind == "Tactic.unsolvedGoals":
+        # Only the outer by or the final done in a checked first/solve block.
+        return [line, col] == routine[:2]
+    # This specific simp diagnostic has no named error tag in Lean 4.36.
+    lines = source.split("\n")
+    return (message == "`simp` made no progress" and 1 <= line <= len(lines)
+            and re.match(r"simp\b", lines[line - 1][col:]) is not None)
