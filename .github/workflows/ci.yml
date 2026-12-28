@@ -52,6 +52,21 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-atlas
           ./rust/target/release/pm-atlas bench-resident --entries 100000 --concurrency 20 --queries-per-thread 50
+      - name: Gate real V3 mathematical retrieval and file refresh
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/rust/target/release:$PATH"
+          report="$RUNNER_TEMP/retrieval_v3_report.json"
+          pm-atlas eval-retrieval --kb-root kb/v3 --eval benchmarks/retrieval_v3_eval.json | tee "$report"
+          PYTHONPATH=tests python3 - "$report" <<'PY'
+          import json
+          import sys
+          from test_retrieval_v3_eval import check_report
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              check_report(json.load(f))
+          PY
       - name: Run V3.0 core Python suites
         env:
           PM_ATLAS_BIN: ${{ github.workspace }}/rust/target/release/pm-atlas

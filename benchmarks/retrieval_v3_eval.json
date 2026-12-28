@@ -1,0 +1,216 @@
+{
+  "top5_target": 0.90,
+  "queries": [
+    {
+      "id": "sieve-01",
+      "query": "Selberg 线性筛里，即使分布水平达到 D=X，筛到 √X 时为什么仍有 f(2)=0，得不到正下界？",
+      "expected_ids": ["bar-linear-sieve-endpoint"]
+    },
+    {
+      "id": "sieve-02",
+      "query": "Which test weights must a parity involution preserve for the two Liouville twists Λ(1±λ) to have equal moments?",
+      "expected_ids": ["bar-selberg-parity-switch"]
+    },
+    {
+      "id": "sieve-03",
+      "query": "For k=2 in the Maynard–Tao sieve, why does M_2 < 2 on the standard simplex rule out forcing both shifts to be prime?",
+      "expected_ids": ["bar-maynard-tao-m2"]
+    },
+    {
+      "id": "sieve-04",
+      "query": "Bombieri 渐近筛只控制除数余项时，为什么几乎素数的估计无法单独提取素数主项？",
+      "expected_ids": ["bar-bombieri-asymptotic-sieve"]
+    },
+    {
+      "id": "sieve-05",
+      "query": "陈氏定理的换筛给出 1+2 后，怎样排除全部正贡献都来自 semiprime 的可能，才能推进到 1+1？",
+      "expected_ids": ["bar-chen-switching"]
+    },
+    {
+      "id": "sieve-06",
+      "query": "If Elliott–Halberstam holds for every fixed θ<1, can the lower sieve on N−p ever reach s>2 at prime isolation?",
+      "expected_ids": ["bar-eh-parity"]
+    },
+    {
+      "id": "sieve-07",
+      "query": "How do I check a rational lower sieve weight on composite complements before trusting its positive main term after remainders?",
+      "expected_ids": ["prob-sieve-weight-positivity-boundary"]
+    },
+    {
+      "id": "sieve-08",
+      "query": "Where do Friedlander and Iwaniec require a bilinear condition beyond the divisor remainder estimate in the asymptotic sieve?",
+      "expected_ids": ["ref-bombieri-asymptotic-sieve"]
+    },
+    {
+      "id": "sieve-09",
+      "query": "Why can't a Maynard bounded gaps argument choosing some pair of shifts prescribe a fixed even sum p+q=N?",
+      "expected_ids": ["route-maynard-tao"]
+    },
+    {
+      "id": "pointwise-01",
+      "query": "强哥德巴赫猜想的逐偶数目标如何用有序表示数 R(N)>0 表述，允许 p=q 吗？",
+      "expected_ids": ["prob-goldbach-1plus1"]
+    },
+    {
+      "id": "pointwise-02",
+      "query": "What uniform margin between major and minor arcs would imply pointwise Goldbach for every large even N after removing prime powers?",
+      "expected_ids": ["conj-pointwise-even-reduction"]
+    },
+    {
+      "id": "pointwise-03",
+      "query": "圆法逐偶数估计小弧时，直接用 Parseval 的 L^2 界为什么会多损失一个 log X？",
+      "expected_ids": ["bar-minor-arc-l2"]
+    },
+    {
+      "id": "pointwise-04",
+      "query": "In the circle method, which signed minor arc coefficient must be controlled for each even target in a dyadic block?",
+      "expected_ids": ["route-circle-minor-arcs"]
+    },
+    {
+      "id": "average-01",
+      "query": "Which 1975 paper of Montgomery and Vaughan gives a power saving for the size of the Goldbach exceptional set?",
+      "expected_ids": ["ref-goldbach-exceptions"]
+    },
+    {
+      "id": "average-02",
+      "query": "Montgomery–Vaughan 给出的例外集上界 E(X) ≪ X^(1−δ) 为什么只够说明平均意义上的结论？",
+      "expected_ids": ["bar-average-vs-pointwise"]
+    },
+    {
+      "id": "average-03",
+      "query": "Under Dirichlet GRH, how small is the exceptional set for almost all even targets, and what role do Siegel zeros play?",
+      "expected_ids": ["conj-grh-pair-correlation"]
+    },
+    {
+      "id": "strict-01",
+      "query": "不用分布猜想，Chen 的有限剩余类模型怎样把 1+2 的计数拆成素数项和仅由乘积贡献的项？",
+      "unconditional_only": true,
+      "expected_ids": ["lemma-chen-residue-split"]
+    },
+    {
+      "id": "strict-02",
+      "query": "What finite permutation identity proves cancellation of Liouville signs when paired exponents differ by one?",
+      "unconditional_only": true,
+      "expected_ids": ["lemma-liouville-paired-moments"]
+    },
+    {
+      "id": "strict-03",
+      "query": "短和估计外推到小弧已经失败，只对至多 √N 项的 von Mangoldt 卷积还能证明什么平凡界？",
+      "unconditional_only": true,
+      "expected_ids": ["lemma-short-window-bound"]
+    },
+    {
+      "id": "strict-04",
+      "query": "Without using GRH, how does Parseval bound the signed contribution of modes 1 and 3 in a four-point Fourier transform?",
+      "unconditional_only": true,
+      "expected_ids": ["lemma-parseval-four"]
+    },
+    {
+      "id": "strict-05",
+      "query": "For a Type II sum, can the Cauchy–Schwarz deficit be written exactly as a sum of squared determinants before assuming any cancellation?",
+      "unconditional_only": true,
+      "expected_ids": ["lemma-bilinear-dispersion"]
+    },
+    {
+      "id": "strict-06",
+      "query": "Are the full EH estimate for primes in progressions and the GEH extension to Dirichlet convolutions proved for every fixed θ<1?",
+      "unconditional_only": true,
+      "expect_zero_hits": true
+    },
+    {
+      "id": "strict-07",
+      "query": "BFI 在 4/7 水平的 well-factorable 估计能无条件推广到变动剩余类并逐模取绝对值吗？",
+      "unconditional_only": true,
+      "expect_zero_hits": true
+    },
+    {
+      "id": "dead-end-01",
+      "query": "对 k∈[N^{1/3}, N^{1/2}] 上的 Λ(k)Λ(N−k) 求和，为什么 o(N) 只是长度给出的平凡界，不能说明小弧有抵消？",
+      "expected_ids": ["bar-trivial-short-sum"]
+    },
+    {
+      "id": "dead-end-02",
+      "query": "Can two splits of a non-squarefree n=dm have the same radical data but opposite Liouville signs on the divisor d?",
+      "expected_ids": ["cex-nonsquarefree-split"]
+    },
+    {
+      "id": "dead-end-03",
+      "query": "有没有有限模型的奇偶反例，使受限 Type I 和 Type II 矩完全相同，但一边的 prime mass 为零？",
+      "expected_ids": ["cex-paired-prime-powers"]
+    },
+    {
+      "id": "dead-end-04",
+      "query": "How can a shifted Dirichlet kernel on the central block give a large minor-arc coefficient when the short convolution vanishes?",
+      "expected_ids": ["cex-short-window-minor-arc"]
+    },
+    {
+      "id": "dead-end-05",
+      "query": "Which refuted argument tried to deduce a bound on all minor arcs from a single short sum with bounded weights?",
+      "expected_ids": ["route-naive-short-sum"]
+    },
+    {
+      "id": "dead-end-06",
+      "query": "Can a Cesàro mean tend to one with a power saving even if every target of the form 2k² fails?",
+      "expected_ids": ["cex-sparse-even-squares"]
+    },
+    {
+      "id": "dead-end-07",
+      "query": "For 1<s<2, how does the weight 1+λ(n) give small divisor remainders but zero sifted mass above √X?",
+      "expected_ids": ["cex-linear-sieve-zero"]
+    },
+    {
+      "id": "recheck-01",
+      "query": "After the short-sum reduction failed, which coverage calculation still counts the reflected window N−I as well as I?",
+      "expected_ids": ["tool-window-coverage"],
+      "expect_needs_recheck_id": "tool-window-coverage"
+    },
+    {
+      "id": "recheck-02",
+      "query": "短和路线失效后，想重新核对 N=10⁶ 时漏掉的下标，原先的区间覆盖工具怎样计算补集？",
+      "expected_ids": ["tool-window-coverage"],
+      "expect_needs_recheck_id": "tool-window-coverage"
+    },
+    {
+      "id": "recheck-03",
+      "query": "Which numerical comparison of short-window mass with the full additive convolution inherited its cutoff from the failed reduction?",
+      "expected_ids": ["exp-short-window-dominance"],
+      "expect_needs_recheck_id": "exp-short-window-dominance"
+    },
+    {
+      "id": "recheck-04",
+      "query": "重新检查冯芒戈尔特权的短和实验时，N=10⁶ 的窗口里有多少个非零项，和全和相差多大？",
+      "expected_ids": ["exp-short-window-dominance"],
+      "expect_needs_recheck_id": "exp-short-window-dominance"
+    },
+    {
+      "id": "outside-01",
+      "query": "Does the Hodge conjecture predict algebraic representatives for rational classes of type (p,p) on smooth projective varieties?",
+      "expect_zero_hits": true
+    },
+    {
+      "id": "outside-02",
+      "query": "三维不可压缩 Navier–Stokes 方程的光滑初值能否保证解的整体正则性？",
+      "expect_zero_hits": true
+    },
+    {
+      "id": "outside-03",
+      "query": "Where does Wiles use modularity lifting for semistable elliptic curves in the proof of Fermat's Last Theorem?",
+      "expect_zero_hits": true
+    },
+    {
+      "id": "outside-04",
+      "query": "How does the BSD parity conjecture relate the Mordell–Weil rank of an elliptic curve to its root number?",
+      "expect_zero_hits": true
+    },
+    {
+      "id": "outside-05",
+      "query": "假设黎曼猜想成立，四次数域的 Dedekind zeta 函数非平凡零点的相邻间距服从什么分布？",
+      "expect_zero_hits": true
+    },
+    {
+      "id": "outside-06",
+      "query": "How does the logical error probability of a quantum surface code scale with code distance below the decoding threshold?",
+      "expect_zero_hits": true
+    }
+  ]
+}
