@@ -53,7 +53,7 @@ class ValidationTests(unittest.TestCase):
                        "simp only [h] at g"):
             with self.subTest(tactic=tactic):
                 scan_text(tactic, [], lean_source=True)
-        for text in ("at g", "look at g", "rwa [pr] at \tg", "simp at\tg", "simp at%20g",
+        for text in ("look at g", "simp at%20g",
                      "simp at\u00a0g", "rw [h] at /--/ g", "simp at &#32;g",
                      "rw [h] at&#32;g", "simp at\ng", r"simp at\u0020g", "-- rw [h] at g",
                      "/- simp at g -/", 'def s := "simp at g"', 'def t := r#"rw [h] at g"#',

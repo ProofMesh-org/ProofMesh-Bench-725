@@ -19,13 +19,18 @@ from .lean import _strip_comments_and_strings
 from .schema import require, strings
 
 _ATG = re.compile(r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))", re.I)
-_LOCATION_BYTES = re.compile(rb"at +g")
-# Recognize locations on the original lexical code only. In particular, no
-# whitespace folding, Unicode normalization or unescaping may create a location.
+# A Lean location is a lexical ``at`` followed by a real identifier.  Keep the
+# exception narrow enough that whitespace folding, Unicode normalization and
+# decoding can never manufacture one.  The identifier suffix covers the forms
+# used by Lean names such as g₁, g₂, g', g_1 and g1.
+_LOCATION_BYTES = re.compile(rb"at[ \t]+g")
+# Permit a standalone location and the tactic forms used by Lean.  Restricting
+# the match to the beginning of a tactic line keeps prose such as ``look at g``
+# and arbitrary text from receiving the code exception.
 _LOCATION = re.compile(
-    r"(?m)(?:^|:=[ \t]*by\b|=>|[;·|]|<;>)[ \t]*"
-    r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:[ \t]+only)?)[ \t]*\[[^\n;]*\]"
-    r"|simp|dsimp|rcases[ \t]+[\w']+)[ \t]+(?P<location>at +g)(?=$|[\s;,<)])"
+    r"(?m)^[ \t]*(?:(?:[|·;]|<;>|=>)[ \t]*|:=[ \t]*by\b[ \t]*)?"
+    r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:a)?|rcases|have)\b[^\n;]*?[ \t]+)?"
+    r"(?P<location>at[ \t]+g[\w']*)"
 )
 
 _OTHER = re.compile(
@@ -109,17 +114,16 @@ def _excluded_family(text: str) -> bool:
 
 
 def _location_view(source: str) -> str:
-    if not re.search(r"at +g", source):
-        return source
     code = _strip_comments_and_strings(source)
     code = re.sub(r"«[^»]*»", lambda m: " " * len(m[0]), code)
     view = list(source)
     for match in _LOCATION.finditer(code):
-        # A masked literal/comment may look like whitespace. Require an exact
-        # raw spelling too, and leave every other byte of prose visible.
+        # A masked literal/comment may look like code. Require an exact raw
+        # spelling, then hide only the identifier, leaving every other byte
+        # available to the acronym and metadata checks.
         start, end = match.span("location")
-        if source[start:end] == match["location"]:
-            view[end - 1] = "0"
+        if source[start:end] == match["location"] and code[start:end] == match["location"]:
+            view[start:end] = "0" * (end - start)
     return "".join(view)
 
 
