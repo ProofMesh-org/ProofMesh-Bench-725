@@ -1,7 +1,7 @@
 //! Exact overflow-checked `i128` rationals, Gaussian nullspace, and Farkas
 //! obstruction certificate verification (zero floating-point arithmetic).
 
-use crate::{CoreError, CoreResult, Deadline};
+use crate::{CoreError, CoreResult};
 use serde::Serialize;
 use std::fmt;
 
@@ -256,16 +256,6 @@ pub fn verify_farkas_separator(
     target: &[Rational],
     separator: &[Rational],
 ) -> CoreResult<FarkasCertificate> {
-    verify_farkas_separator_with_deadline(dict_rows, target, separator, &Deadline::none())
-}
-
-pub fn verify_farkas_separator_with_deadline(
-    dict_rows: &[Vec<Rational>],
-    target: &[Rational],
-    separator: &[Rational],
-    deadline: &Deadline,
-) -> CoreResult<FarkasCertificate> {
-    deadline.check("verify-farkas")?;
     let dim = target.len();
     if separator.len() != dim {
         return Err(CoreError::Invalid(format!(
@@ -276,14 +266,12 @@ pub fn verify_farkas_separator_with_deadline(
     let mut row_dots = Vec::with_capacity(dict_rows.len());
     let mut first_failed = None;
     for (idx, row) in dict_rows.iter().enumerate() {
-        deadline.check("verify-farkas")?;
         let d = rational_dot(separator, row)?;
         if !d.is_zero() && first_failed.is_none() {
             first_failed = Some(idx);
         }
         row_dots.push(d);
     }
-    deadline.check("verify-farkas")?;
     let target_dot = rational_dot(separator, target)?;
     let annihilator_ok = first_failed.is_none();
     let target_ok = target_dot == Rational::ONE;
@@ -346,19 +334,6 @@ mod tests {
         assert!(matches!(
             big.checked_add(Rational::ONE),
             Err(CoreError::Overflow(_))
-        ));
-    }
-
-    #[test]
-    fn farkas_verifier_honors_expired_deadline() {
-        let r = |n, d| Rational::new(n, d).unwrap();
-        let dict = vec![vec![r(1, 1), r(0, 1)]];
-        let target = vec![r(0, 1), r(1, 1)];
-        let sep = vec![r(0, 1), r(1, 1)];
-        let expired = Deadline::from_secs(0);
-        assert!(matches!(
-            verify_farkas_separator_with_deadline(&dict, &target, &sep, &expired),
-            Err(CoreError::Timeout(_))
         ));
     }
 }

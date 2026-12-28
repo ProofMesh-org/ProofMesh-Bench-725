@@ -1,0 +1,39 @@
+{
+  "id": "conj-grh-pair-correlation",
+  "category": "conjectures",
+  "kind": "conjecture",
+  "title": "GRH, Montgomery pair correlation and exceptional real zeros",
+  "summary": "Keep three hypotheses distinct. Dirichlet GRH excludes Siegel zeros and gives an exceptional-set bound. Pair statistics of ζ alone do not supply a uniform Goldbach minor-arc estimate.",
+  "statement": "GRH places every nontrivial zero of each primitive Dirichlet L-function on Re s=1/2. Under GRH one has E(X)≪_ε X^(1/2+ε). A separate Montgomery conjecture predicts the off-diagonal spacing density 1−(sin πu/(πu))² for ζ ordinates scaled by log T/(2π).",
+  "quantifier_domain": "average-over-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "GRH is a conditional input. For zero avoidance alone one can instead posit an absolute c>0 with no real zero β>1−c/log q for primitive real characters of conductor q≥3.",
+    "For the separate spacing hypothesis, assume RH and the predicted limit for normalized counts of ordered pairs of ζ ordinates in (0,T] with scaled difference in each fixed interval [a,b], 0<a<b. Normalize by the zero count through T."
+  ],
+  "evidence": [
+    "H. L. Montgomery (1973), The pair correlation of zeros of the zeta function. https://public.websites.umich.edu/~hlm/paircor1.pdf",
+    "A. Languasco and A. Perelli, A pair correlation hypothesis and the exceptional set in Goldbach’s problem, §1, especially p. 351 for the GRH estimate on dyadic intervals. Summing the dyadic estimates gives the stated cumulative bound. https://www.research.unipd.it/bitstream/11577/122141/1/%5B3%5D.pdf",
+    "For the distinction between existence and avoidance of exceptional zeros see https://terrytao.wordpress.com/2021/09/15/the-hardy-littlewood-chowla-conjecture-in-the-presence-of-a-siegel-zero/"
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "ref-goldbach-exceptions"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-even",
+    "GRH",
+    "Montgomery",
+    "pair correlation",
+    "Siegel zero",
+    "minor arcs",
+    "特殊零点",
+    "零点对相关",
+    "例外集"
+  ],
+  "barriers": "GRH excludes near-one exceptional zeros by taking c small. The zero-avoidance hypothesis alone is weaker. A calculation involving Dirichlet characters of growing conductor needs a specified uniform family estimate. Even a smaller exceptional set may be infinite."
+}

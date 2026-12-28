@@ -1,0 +1,46 @@
+{
+  "id": "route-circle-minor-arcs",
+  "category": "routes",
+  "kind": "route",
+  "title": "Hardy–Littlewood circle method · the signed minor coefficient",
+  "summary": "The pointwise route stays open. On each dyadic block control the real minor coefficient at every even target. Bare energy estimates leave a logarithmic loss.",
+  "statement": "Fix X/2≤N≤X even, P=⌊log^B X⌋ for a fixed B>0. Take major arcs of radius P/X about reduced rationals of denominator ≤P. With S_X=∑_{n≤X}Λ(n)e(nα), bound Re∫_m S_X²e(−Nα) from below against a uniform major term.",
+  "quantifier_domain": "every-even-integer",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Set a uniform positive major lower margin and prove all minor and truncation estimates on this same block. No GRH or pair-correlation hypothesis is taken as proved."
+  ],
+  "evidence": [
+    "The sufficient margin in conj-pointwise-even-reduction works with cutoff X as well, since n+(N−n)=N≤X. See bar-minor-arc-l2 for the mean-square fallback and bar-trivial-short-sum for the false shortcut."
+  ],
+  "depends_on": [
+    "conj-pointwise-even-reduction",
+    "bar-trivial-short-sum"
+  ],
+  "derived_from": [
+    "prob-minor-arc-l2-obstruction",
+    "conj-grh-pair-correlation"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "every-even-integer",
+    "Hardy-Littlewood",
+    "circle method",
+    "minor arcs",
+    "open",
+    "Goldbach",
+    "圆法",
+    "小弧",
+    "逐偶数"
+  ],
+  "status": "open",
+  "route_status": "open",
+  "barriers": "Parseval and the triangle inequality lose the signed phase. A short additive window has no automatic relation to the Fourier cutoff. The major estimate, including any exceptional character terms, must share the same normalization.",
+  "next_steps": [
+    "Choose B and a common error budget. Keep the phase in a dyadic bilinear decomposition and report the worst case in N.",
+    "For a conditional zero analysis, specify which input from conj-grh-pair-correlation is needed and retain a separate error budget."
+  ]
+}

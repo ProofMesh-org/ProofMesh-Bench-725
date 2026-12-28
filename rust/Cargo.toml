@@ -1,10 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/pm-atlas",
     "crates/pm-barrier-ledger",
     "crates/pm-math-core",
     "crates/pm-parity-lab",
-    "crates/pm-parity-daemon",
+]
+# 默认仅构建与测试 V3.0 核心底座；pm-math-core / pm-parity-lab 作为可选 Goldbach 数值插件按需构建。
+default-members = [
+    "crates/pm-atlas",
+    "crates/pm-barrier-ledger",
 ]
 
 [workspace.package]

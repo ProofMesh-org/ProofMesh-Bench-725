@@ -1,0 +1,42 @@
+{
+  "id": "bar-trivial-short-sum",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Trivial short-sum trap · length saves before cancellation",
+  "summary": "A single index k in [N^(1/3),N^(1/2)] gives an automatic o(N) estimate for two Λ factors. No estimate for the full minor arc follows from that size test alone.",
+  "statement": "For I=[⌈∛N⌉,⌊√N⌋], |u_k|≤1, one has |∑_{k∈I}u_k Λ(k)Λ(N−k)|≤√N log²N=o(N). This is a one-index additive sum. A box with two free indices requires a separate count.",
+  "quantifier_domain": "sufficiently-large-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "For the rejected implication allow arbitrary 0≤a_n≤1, S(α)=∑_{1≤n<N}a_n e(nα), and a common measurable minor set m_N of measure 1−o(1) fixed before choosing the weights."
+  ],
+  "evidence": [
+    "Pointwise the expected square is at least the variance ∑cos²(2πjα). Its integral on m_N is ≥H/2−H·|m_Nᶜ|, since each whole-circle integral is 1/2. Thus some deterministic bit assignment gives a minor coefficient ≫N for each sufficiently large even N.",
+    "For the size calculation see lemma-short-window-bound. The Fourier convention follows ref-goldbach-exceptions. This second-moment argument is independent of the explicit shifted kernel construction."
+  ],
+  "depends_on": [
+    "lemma-short-window-bound",
+    "ref-goldbach-exceptions"
+  ],
+  "derived_from": [],
+  "refutes": [
+    "route-naive-short-sum"
+  ],
+  "supersedes": [],
+  "tags": [
+    "sufficiently-large-even",
+    "short sum",
+    "minor arcs",
+    "von Mangoldt",
+    "trivial bound",
+    "短和陷阱",
+    "小弧",
+    "平凡界"
+  ],
+  "barriers": "The estimate inspects only O(√N) indices. Choose independent fair bits b_j for 1≤j≤H=⌊N/6⌋ and put a_{N/2±j}=b_j with zeros elsewhere. All short contributions vanish. The centered sum 2∑b_j cos(2πjα) is real and its square is the signed integrand S²e(−Nα).",
+  "next_steps": [
+    "Inventory discarded ranges, cross terms and their coefficient budgets before interpreting a short estimate as a saving for the full convolution."
+  ]
+}

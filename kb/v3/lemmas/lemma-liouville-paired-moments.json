@@ -1,0 +1,59 @@
+{
+  "id": "lemma-liouville-paired-moments",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Liouville sign cancellation under a paired permutation",
+  "summary": "For a finite list, a permutation preserving the tested weight and changing the factor count by one equates the two weighted parity moments. The plus weight vanishes at exponent one.",
+  "statement": "Let k(x)∈ℕ, w(x)∈ℤ and σ permute the list with multiplicities. If w∘σ=w and |k(σx)−k(x)|=1 on its support then ∑w(x)(1+(−1)^k(x))=∑w(x)(1−(−1)^k(x)). Also a(1+(−1)^1)=0 for every integer a.",
+  "quantifier_domain": "finite-model",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Switch.paired_moments in kb/v3/lemmas/lean/ParitySwitch.lean",
+    "Transport the sum by the list permutation and flip the sign using the successor identity. Apply coordinatewise to the formal log p coefficients when σ exchanges powers of the same prime."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-model",
+    "Selberg",
+    "Liouville",
+    "involution",
+    "von Mangoldt",
+    "Möbius",
+    "奇偶翻转",
+    "刘维尔函数"
+  ],
+  "barriers": "A sign-reversing involution suffices. An arbitrary cutoff or bilinear test need not preserve w. The exponent must count prime factors with multiplicity to model λ.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/ParitySwitch.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/ParitySwitch.lean": "160cec3205920ca7b5f523e887eb9a6af25e57715877f41f542e1a5a33c13976"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Switch.paired_moments' depends on axioms: [propext, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 600,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Switch.paired_moments",
+    "source_path": "kb/v3/lemmas/lean/ParitySwitch.lean",
+    "source_sha256": "160cec3205920ca7b5f523e887eb9a6af25e57715877f41f542e1a5a33c13976",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

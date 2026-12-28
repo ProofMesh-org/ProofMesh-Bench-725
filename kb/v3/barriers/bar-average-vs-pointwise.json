@@ -1,0 +1,38 @@
+{
+  "id": "bar-average-vs-pointwise",
+  "category": "barriers",
+  "kind": "barrier",
+  "title": "Montgomery–Vaughan exceptional set · average versus every even integer",
+  "summary": "A power saving E(X) ≪ X^(1−δ) bounds how often a failure can occur. It does not give E(X)=0 or a last exceptional integer.",
+  "statement": "Let R(N) count ordered pairs of primes summing to N and E(X)=#{4≤N≤X : N even, R(N)=0}. The 1975 theorem gives E(X)≪X^(1−δ) for some δ>0. The master goal requires E(X)=0 for every X≥4.",
+  "quantifier_domain": "average-over-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "The only input to the disputed inference is an upper bound on the number or density of failures, with a fixed exponent 0<δ<1."
+  ],
+  "evidence": [
+    "See ref-goldbach-exceptions for the 1975 result. The model cex-sparse-even-squares has infinitely many failures and a density saving of order X^(−1/2)."
+  ],
+  "depends_on": [
+    "ref-goldbach-exceptions",
+    "cex-sparse-even-squares"
+  ],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-even",
+    "Montgomery-Vaughan",
+    "exceptional set",
+    "pointwise",
+    "平均",
+    "逐偶数",
+    "例外集"
+  ],
+  "barriers": "A single new exception changes a count by one. A growing upper bound permits sparse new exceptions indefinitely. Even proving E(X)=O(1) would still allow a finite nonempty set.",
+  "next_steps": [
+    "On each remaining dyadic block supply an integer upper bound strictly below 1, or a pointwise argument that handles all members of the exceptional set."
+  ]
+}

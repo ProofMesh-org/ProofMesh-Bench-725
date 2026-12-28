@@ -1,0 +1,58 @@
+{
+  "id": "lemma-short-window-bound",
+  "category": "lemmas",
+  "kind": "lemma",
+  "title": "Short additive convolution · explicit scale certificate",
+  "summary": "With at most ⌊√N⌋ ordered pairs, both factors bounded by L, their product sum is ≤⌊√N⌋L². A requested factor Q is certified by QL²≤⌊√N⌋.",
+  "statement": "For every list of natural pairs (a,b) of length ≤⌊√N⌋ with a,b≤L, put T=∑ab. Then T≤⌊√N⌋L² and, for every natural Q satisfying QL²≤⌊√N⌋, QT≤N.",
+  "quantifier_domain": "finite-window",
+  "trust_state": "verified",
+  "verification_status": "verified",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Parity725.Window.window_bound in kb/v3/lemmas/lean/ShortWindow.lean",
+    "Induct over the list, bound each product, and use ⌊√N⌋²≤N. For real Λ weights one can first majorize each by the natural ceiling of log N."
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-window",
+    "short sum",
+    "trivial bound",
+    "von Mangoldt",
+    "短和",
+    "平凡界"
+  ],
+  "barriers": "The integer bound covers one restricted index set. The logarithmic comparison and the contribution from other indices are separate arguments.",
+  "evidence_level": "formal_verified",
+  "artifact_paths": [
+    "kb/v3/lemmas/lean/ShortWindow.lean"
+  ],
+  "artifact_hashes": {
+    "kb/v3/lemmas/lean/ShortWindow.lean": "3b66064118c105edc6cb7ebb81c97197f65bdde3b49274fb4ca099f65f8422a9"
+  },
+  "lean_verification": {
+    "status": "kernel_checked",
+    "exit_code": 0,
+    "axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "stdout": "'Parity725.Window.window_bound' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+    "stderr": "",
+    "duration_ms": 562,
+    "command": [
+      "lean",
+      "--stdin"
+    ],
+    "declaration": "Parity725.Window.window_bound",
+    "source_path": "kb/v3/lemmas/lean/ShortWindow.lean",
+    "source_sha256": "3b66064118c105edc6cb7ebb81c97197f65bdde3b49274fb4ca099f65f8422a9",
+    "lean_version": "4.36.0",
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
+  }
+}

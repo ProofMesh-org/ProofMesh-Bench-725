@@ -1,0 +1,141 @@
+{
+  "id": "prob-parity-wall-dag",
+  "category": "problems",
+  "kind": "problem",
+  "title": "Parity wall · frozen decision tree for four finite checks",
+  "summary": "Freeze four independent questions before route comparison. Each has a finite witness or an exhaustive finite check, including negative outcomes.",
+  "statement": "The root is prob-goldbach-1plus1. Its four test branches concern block coverage, rational sieve positivity, strict Fourier saving and parity separation. The sieve branch requires a positive integer z > isqrt(N). Each branch has an explicit domain and a rejection condition. No equivalence with the master problem is asserted.",
+  "quantifier_domain": "finite-control-suite",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Use the input sizes and coefficient classes in the child records. Preserve negative controls across proposals. Changes to a domain require a separately named comparison."
+  ],
+  "evidence": [
+    "Baseline answers in order are zero exceptions, invalid lower weight, maximum |C|/E equal to one, and separating coefficient 2 at log 3.",
+    "The four leaves have independent failure mechanisms. Return the first violating index, equality case or coefficient in each negative report.",
+    "With z=4 the full Möbius sum over divisors of 6 equals the survivor indicator at every m. The two surviving complements are 7 and 5."
+  ],
+  "depends_on": [
+    "prob-pointwise-vs-average-gap",
+    "prob-sieve-weight-positivity-boundary",
+    "prob-minor-arc-l2-obstruction",
+    "prob-bilinear-type-i-ii-parity-break"
+  ],
+  "derived_from": [
+    "prob-goldbach-1plus1"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-control-suite",
+    "DAG",
+    "Goldbach",
+    "frozen subgoals",
+    "parity wall",
+    "奇偶墙",
+    "预冻结",
+    "可判定子目标"
+  ],
+  "acceptance_test": "Record the four outputs in order. Use [4,20000] for coverage. For the sieve, require a positive integer z > isqrt(N) before forming P. Reject z=−4. At N=10 and z=4 reject the constant lower weight at D=1, then check the exact Möbius weights at D=6. Use the full four-mode box and the additional indicator d=m=3 for the remaining branches.",
+  "barriers": "The sieve input has A={8,7,5,3}. Its weight fails at m=2 and at the actual complement 8 because W=1 on removed indices. Its positive predicted mass is insufficient. Passing the controls certifies a method’s bookkeeping only.",
+  "status": "frozen",
+  "subgoals": [
+    "prob-pointwise-vs-average-gap",
+    "prob-sieve-weight-positivity-boundary",
+    "prob-minor-arc-l2-obstruction",
+    "prob-bilinear-type-i-ii-parity-break"
+  ],
+  "root_problem": "prob-goldbach-1plus1",
+  "controls": {
+    "prob-pointwise-vs-average-gap": {
+      "even_range": [
+        4,
+        20000
+      ],
+      "expected_targets": 9999,
+      "expected_failures": 0
+    },
+    "prob-sieve-weight-positivity-boundary": {
+      "N": 10,
+      "z": 4,
+      "D": 1,
+      "Y": 4,
+      "coefficients": {
+        "1": 1
+      },
+      "densities": {
+        "1": 1
+      },
+      "errors": {
+        "1": 0
+      },
+      "expected_margin": 4,
+      "violating_complement": 8,
+      "rejected_z": -4,
+      "positive_control": {
+        "N": 10,
+        "z": 4,
+        "D": 6,
+        "Y": 4,
+        "coefficients": {
+          "1": 1,
+          "2": -1,
+          "3": -1,
+          "6": 1
+        },
+        "densities": {
+          "1": 1,
+          "2": "1/4",
+          "3": "1/4",
+          "6": 0
+        },
+        "errors": {
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "6": 0
+        },
+        "expected_margin": 2,
+        "survivors": [
+          7,
+          5
+        ]
+      }
+    },
+    "prob-minor-arc-l2-obstruction": {
+      "box": [
+        0,
+        5
+      ],
+      "tuples": 1296,
+      "modes": [
+        1,
+        3
+      ],
+      "expected_max_ratio": 1,
+      "equality_witness": [
+        5,
+        3,
+        0,
+        3
+      ]
+    },
+    "prob-bilinear-type-i-ii-parity-break": {
+      "level": 8,
+      "cofactor_range": [
+        2,
+        49
+      ],
+      "modulus": 3,
+      "expected_matches": 29,
+      "separating_pair": [
+        3,
+        3
+      ],
+      "log_prime": 3,
+      "expected_difference": 2
+    }
+  }
+}

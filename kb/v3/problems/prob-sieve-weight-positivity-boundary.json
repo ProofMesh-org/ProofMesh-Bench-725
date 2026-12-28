@@ -1,0 +1,42 @@
+{
+  "id": "prob-sieve-weight-positivity-boundary",
+  "category": "problems",
+  "kind": "problem",
+  "title": "Sieve-weight positivity · verify the sign before the main term",
+  "summary": "Check a rational lower-sieve certificate against every candidate complement, including composite and nonsquarefree inputs. Require a strictly positive margin after remainders.",
+  "statement": "Fix an even integer N≥4, a positive integer z > isqrt(N) and an integer D≥1. Let A={N−p≥2 : p prime}. For d≤D dividing P=∏_{p<z}p let W(m)=∑_{d|m}c_d on the declared support. Require W(m)≤1_{(m,P)=1} for 2≤m≤N and A_d=#{m∈A:d|m}=Yg_d+r_d with |r_d|≤E_d.",
+  "quantifier_domain": "finite-sieve-instance",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "All coefficients, Y,g_d,E_d are rational, E_d≥0. Any dependence on N must be explicit. A is a finite set and all primes below z are enumerated."
+  ],
+  "evidence": [
+    "Use lemma-mobius-sieve-bounds to check the direction of elementary truncations and cex-nonsquarefree-split to test any claim of unique factor splits. See bar-linear-sieve-endpoint for the analytic threshold.",
+    "At N=10, z=4, D=6 use all divisors of P=6 with c_d=μ(d). The exact divisor counts for d=1,2,3,6 are 4,1,1,0. Inclusion-exclusion gives margin 2 and survivors 7 and 5. The cutoff −4 would give the empty product 1 and leave 8 unsifted."
+  ],
+  "depends_on": [
+    "bar-linear-sieve-endpoint",
+    "lemma-mobius-sieve-bounds",
+    "cex-nonsquarefree-split"
+  ],
+  "derived_from": [
+    "prob-goldbach-1plus1"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "finite-sieve-instance",
+    "Selberg",
+    "sieve weights",
+    "positivity",
+    "linear sieve",
+    "筛权",
+    "非负性",
+    "下界"
+  ],
+  "acceptance_test": "First require a positive integer z > isqrt(N), where isqrt(N)=⌊√N⌋. Reject any other cutoff before forming P. Check the divisor support, every pointwise inequality and every error enclosure. Require Y∑c_d g_d−∑|c_d|E_d>0. Then some m∈A survives. Every composite m≤N has a prime divisor ≤isqrt(N)<z, so this survivor is prime.",
+  "barriers": "Nonnegative Selberg squares frequently bound from above. Reversing that inequality would invalidate this test. The universal lower-sieve coefficient can vanish even when an individual finite certificate exists.",
+  "status": "frozen"
+}

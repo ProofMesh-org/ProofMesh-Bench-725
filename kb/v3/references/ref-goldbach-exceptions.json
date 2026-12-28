@@ -1,0 +1,51 @@
+{
+  "id": "ref-goldbach-exceptions",
+  "category": "references",
+  "kind": "reference",
+  "title": "Exceptional sets and exponential sums · Montgomery–Vaughan and Vaughan",
+  "summary": "The 1975 exceptional-set theorem saves a power in the number of failures. Vaughan’s 1977 decomposition separates ranges in prime exponential sums.",
+  "statement": "Let E(X) count even N in [4,X] with no two-prime representation. For some δ>0, E(X) ≪ X^(1−δ). Neither this bound nor an exact decomposition of Λ supplies a zero exceptional set.",
+  "quantifier_domain": "average-over-even",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "unconditional",
+  "assumptions": [],
+  "evidence": [
+    "Publisher record for the 1975 article. https://www.impan.pl/en/publishing-house/journals-and-series/acta-arithmetica/all/27/0/100637/the-exceptional-set-of-goldbach-s-problem",
+    "Review of the power saving and its scope. https://doi.org/10.1007/s10476-026-00191-z",
+    "The 1977 bibliographic entry is [Vau77b] in Gazette des mathématiciens 140. https://smf.emath.fr/system/files/filepdf/gaz-140.pdf",
+    "A. Granville, The Circle Method, §§39.3–39.5 on binary versus ternary estimates. https://dms.umontreal.ca/~andrew/CircleMethodNotes.pdf"
+  ],
+  "depends_on": [],
+  "derived_from": [],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-even",
+    "Montgomery",
+    "Vaughan identity",
+    "exceptional set",
+    "Goldbach",
+    "circle method",
+    "例外集",
+    "圆法"
+  ],
+  "sources": [
+    {
+      "authors": "Hugh L. Montgomery and Robert C. Vaughan",
+      "year": 1975,
+      "title": "The exceptional set of Goldbach’s problem",
+      "venue": "Acta Arithmetica 27, 353–370",
+      "url": "https://doi.org/10.4064/aa-27-1-353-370",
+      "scope": "Unconditional power saving for the size of an exceptional set."
+    },
+    {
+      "authors": "Robert C. Vaughan",
+      "year": 1977,
+      "title": "Sommes trigonométriques sur les nombres premiers",
+      "venue": "Comptes Rendus de l’Académie des Sciences de Paris, Sér. A-B 285, A981–A983",
+      "url": "https://encyclopediaofmath.org/wiki/Vaughan_identity",
+      "scope": "Vaughan’s identity reorganizes convolutions. A modern normalization appears in Polymath (2014), proof of Proposition 2.7."
+    }
+  ]
+}

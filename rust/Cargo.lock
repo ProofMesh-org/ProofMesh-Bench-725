@@ -75,6 +75,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "pm-atlas"
+version = "0.1.0"
+dependencies = [
+ "pm-barrier-ledger",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pm-barrier-ledger"
 version = "0.1.0"
 dependencies = [
@@ -86,17 +96,6 @@ dependencies = [
 name = "pm-math-core"
 version = "0.1.0"
 dependencies = [
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "pm-parity-daemon"
-version = "0.1.0"
-dependencies = [
- "pm-barrier-ledger",
- "pm-parity-lab",
  "serde",
  "serde_json",
  "sha2",

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """E6 three-step handoff driver: dry-run -> sandbox -> real (ProofMesh v4).
 
-Chains runner-v1 / pm-parity-lab report output -> 11-key probe_report excerpt
-(with optional --candidate attachment per DEC-08 Option A) -> PMBridgeClient
-durable pre-send outbox -> optional independent review.
+Chains runner-v1 output -> 11-key probe_report excerpt (optionally with a
+verified --candidate attachment) -> PMBridgeClient durable
+pre-send outbox -> optional independent review.
 """
 
 from __future__ import annotations
@@ -11,9 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
-import re
 import stat
 import sys
 import urllib.parse
@@ -22,12 +20,9 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "contracts" / "pm-bridge"))
-from client import BridgeError, LOOPBACK_HOSTS, PMBridgeClient, SHA256_RE  # noqa: E402
+from client import BridgeError, LOOPBACK_HOSTS, PMBridgeClient  # noqa: E402
 
 MAX_REPORT_BYTES = 2 * 1024 * 1024  # 2 MiB
-MAX_JSON_DEPTH = 128
-
-_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
 EXCERPT_KEYS = (
     "candidate_id",
@@ -44,10 +39,6 @@ EXCERPT_KEYS = (
 )
 
 
-def _reject_nonstandard_json_constant(const: str) -> Any:
-    raise ValueError(f"non-standard JSON constant forbidden: {const}")
-
-
 def _validate_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for k, v in pairs:
@@ -57,225 +48,51 @@ def _validate_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _is_strict_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def canonicalize_json_preserving_lexemes(
-    raw_bytes: bytes,
-    *,
-    drop_top_level_key: str | None = None,
-) -> bytes:
-    """Canonicalize UTF-8 JSON preserving exact numeric lexemes verbatim.
-
-    Matches `pm-parity-lab/src/json.rs::to_compact_sorted_string()` bit-for-bit:
-    strips whitespace, sorts object keys by Unicode scalar value, rejects
-    duplicate keys and non-finite numbers, optionally drops `drop_top_level_key`
-    at depth 0, and preserves numeric lexemes (e.g., Rust `0.00001` vs Python `1e-05`).
-    """
-    text = raw_bytes.decode("utf-8")
-    n = len(text)
-    pos = 0
-    decoder = json.JSONDecoder()
-
-    def skip_ws() -> None:
-        nonlocal pos
-        while pos < n and text[pos] in " \t\r\n":
-            pos += 1
-
-    def parse_string() -> str:
-        nonlocal pos
-        val, end = decoder.raw_decode(text, pos)
-        if not isinstance(val, str):
-            raise ValueError(f"expected JSON string at offset {pos}")
-        pos = end
-        return val
-
-    def parse_value(depth: int) -> str:
-        nonlocal pos
-        if depth > MAX_JSON_DEPTH:
-            raise ValueError(f"JSON nesting exceeds max depth {MAX_JSON_DEPTH}")
-        skip_ws()
-        if pos >= n:
-            raise ValueError("unexpected end of JSON input")
-        ch = text[pos]
-        if ch == '"':
-            return json.dumps(parse_string(), ensure_ascii=False)
-        if ch == "{":
-            pos += 1
-            skip_ws()
-            entries: dict[str, str] = {}
-            if pos < n and text[pos] == "}":
-                pos += 1
-                return "{}"
-            while True:
-                skip_ws()
-                if pos >= n or text[pos] != '"':
-                    raise ValueError(f"expected object key string at offset {pos}")
-                key = parse_string()
-                if key in entries:
-                    raise ValueError(f"duplicate JSON key forbidden: {key!r}")
-                skip_ws()
-                if pos >= n or text[pos] != ":":
-                    raise ValueError(f"expected ':' after key at offset {pos}")
-                pos += 1
-                val_str = parse_value(depth + 1)
-                if not (depth == 0 and drop_top_level_key is not None and key == drop_top_level_key):
-                    entries[key] = val_str
-                skip_ws()
-                if pos >= n:
-                    raise ValueError("unterminated JSON object")
-                if text[pos] == ",":
-                    pos += 1
-                    continue
-                if text[pos] == "}":
-                    pos += 1
-                    break
-                raise ValueError(f"expected ',' or '}}' in object at offset {pos}")
-            parts = [
-                f"{json.dumps(k, ensure_ascii=False)}:{entries[k]}"
-                for k in sorted(entries.keys())
-            ]
-            return "{" + ",".join(parts) + "}"
-        if ch == "[":
-            pos += 1
-            skip_ws()
-            if pos < n and text[pos] == "]":
-                pos += 1
-                return "[]"
-            items: list[str] = []
-            while True:
-                items.append(parse_value(depth + 1))
-                skip_ws()
-                if pos >= n:
-                    raise ValueError("unterminated JSON array")
-                if text[pos] == ",":
-                    pos += 1
-                    continue
-                if text[pos] == "]":
-                    pos += 1
-                    break
-                raise ValueError(f"expected ',' or ']' in array at offset {pos}")
-            return "[" + ",".join(items) + "]"
-        if text.startswith("true", pos):
-            pos += 4
-            return "true"
-        if text.startswith("false", pos):
-            pos += 5
-            return "false"
-        if text.startswith("null", pos):
-            pos += 4
-            return "null"
-        m = _JSON_NUMBER_RE.match(text, pos)
-        if m:
-            lexeme = m.group(0)
-            try:
-                num = float(lexeme)
-            except (OverflowError, ValueError) as exc:
-                raise ValueError(f"non-finite JSON number {lexeme!r}") from exc
-            if not math.isfinite(num):
-                raise ValueError(f"non-finite JSON number {lexeme!r}")
-            pos = m.end()
-            return lexeme
-        raise ValueError(f"invalid JSON token at offset {pos}")
-
-    canonical = parse_value(0)
-    skip_ws()
-    if pos != n:
-        raise ValueError(f"trailing characters after JSON root at offset {pos}")
-    return canonical.encode("utf-8")
-
-
-def _normalize_crlf(data: bytes) -> bytes:
-    return data.replace(b"\r\n", b"\n")
-
-
-def compute_report_sha256_from_bytes(raw_report_bytes: bytes) -> str:
-    canonical = canonicalize_json_preserving_lexemes(
-        raw_report_bytes,
-        drop_top_level_key="report_sha256",
-    )
-    return hashlib.sha256(canonical).hexdigest()
-
-
 def build_probe_report_excerpt(
     full_report: dict[str, Any],
     *,
-    raw_report_bytes: bytes | None = None,
     candidate_bytes: bytes | None = None,
 ) -> tuple[str, str]:
-    """Validate report digests/invariants and extract the pinned 11-key excerpt
-    (plus optional verified `candidate` object per DEC-08 Option A).
-    """
-    if not isinstance(full_report, dict):
-        raise ValueError("full_report must be a JSON object")
-
-    for digest_key in ("config_sha256", "report_sha256", "source_sha256"):
-        digest_val = full_report.get(digest_key)
-        if not isinstance(digest_val, str) or not SHA256_RE.match(digest_val):
-            raise ValueError(f"{digest_key} must be 64 lowercase hex chars: {digest_val!r}")
-
-    if full_report["config_sha256"] == full_report["report_sha256"]:
-        raise ValueError("config_sha256 and report_sha256 must be distinct digests")
-
-    if full_report.get("proof_status") != "numerical":
-        raise ValueError(
-            f"probe_report proof_status must be 'numerical', got {full_report.get('proof_status')!r}"
-        )
-
+    """Extract the pinned excerpt and optionally bind a replayable candidate."""
     if "samples" not in full_report and isinstance(full_report.get("rows"), list):
         samples = [row["N"] for row in full_report["rows"]]
     else:
-        samples = full_report.get("samples")
-    if not isinstance(samples, list) or not samples or not all(_is_strict_int(s) for s in samples):
-        raise ValueError("report samples must be a non-empty list of strict integers")
-
-    # Verify report_sha256 using lexeme-preserving canonicalization over raw bytes
-    # when available (preserves Rust Display floats like `0.00001` vs Python `1e-05`).
-    source_bytes = (
-        raw_report_bytes
-        if raw_report_bytes is not None
-        else json.dumps(
-            full_report,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
-    )
-    computed_report_sha = compute_report_sha256_from_bytes(source_bytes)
-    if computed_report_sha != full_report["report_sha256"]:
-        raise ValueError(
-            f"report_sha256 mismatch: computed {computed_report_sha}, report has {full_report['report_sha256']!r}"
-        )
-
-    excerpt: dict[str, Any] = {
+        samples = full_report.get("samples", [])
+    excerpt = {
         key: (samples if key == "samples" else full_report[key])
         for key in EXCERPT_KEYS
     }
-
     if candidate_bytes is not None:
-        normalized_cand = _normalize_crlf(candidate_bytes)
-        cand_sha = hashlib.sha256(normalized_cand).hexdigest()
-        if cand_sha != full_report["config_sha256"]:
-            raise ValueError(
-                f"candidate SHA-256 mismatch: computed {cand_sha}, expected config_sha256 {full_report['config_sha256']!r}"
-            )
+        cand_sha = hashlib.sha256(candidate_bytes.replace(b"\r\n", b"\n")).hexdigest()
+        if (
+            cand_sha != full_report["config_sha256"]
+            or cand_sha != full_report.get("candidate_sha256", cand_sha)
+        ):
+            raise ValueError("candidate SHA-256 mismatch with report")
+        source = candidate_bytes.decode("utf-8")
         cand_obj = json.loads(
-            normalized_cand.decode("utf-8"),
+            source,
             object_pairs_hook=_validate_no_duplicate_keys,
             parse_constant=_reject_nonstandard_json_constant,
         )
         if not isinstance(cand_obj, dict):
             raise ValueError("candidate JSON must be an object")
+        if "_pm_e6_source" in cand_obj:
+            raise ValueError("candidate key _pm_e6_source is reserved for E6 replay")
+        # Engine forwards only content["candidate"]. Keep the original UTF-8 text
+        # inside that object so sorting/re-encoding the job cannot change it.
+        cand_obj["_pm_e6_source"] = {"utf8": source, "config_sha256": cand_sha}
         excerpt["candidate"] = cand_obj
-
     text = json.dumps(excerpt, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return text, sha
 
 
-def _load_bounded_json_file(path: Path, label: str) -> tuple[bytes, dict[str, Any]]:
+def _reject_nonstandard_json_constant(const: str) -> Any:
+    raise ValueError(f"non-standard JSON constant forbidden: {const}")
+
+
+def _read_bounded(path: Path, label: str) -> bytes:
     if path.is_symlink():
         raise ValueError(f"{label} must not be a symlink: {path}")
     st = path.lstat()
@@ -287,27 +104,19 @@ def _load_bounded_json_file(path: Path, label: str) -> tuple[bytes, dict[str, An
         raw = f.read(MAX_REPORT_BYTES + 1)
     if len(raw) > MAX_REPORT_BYTES:
         raise ValueError(f"{label} size exceeds {MAX_REPORT_BYTES} bytes limit")
+    return raw
+
+
+def _load_report_bounded(report_path: Path) -> dict[str, Any]:
+    raw = _read_bounded(report_path, "report_path")
     data = json.loads(
         raw.decode("utf-8"),
         object_pairs_hook=_validate_no_duplicate_keys,
         parse_constant=_reject_nonstandard_json_constant,
     )
     if not isinstance(data, dict):
-        raise ValueError(f"{label} JSON must be an object")
-    return raw, data
-
-
-def _load_report_bounded(report_path: Path) -> tuple[bytes, dict[str, Any]]:
-    return _load_bounded_json_file(report_path, "report_path")
-
-
-def _validate_outbox_dir(outbox_dir: Path | None, *, required: bool) -> None:
-    if outbox_dir is None:
-        if required:
-            raise ValueError("stage='sandbox'/'real' requires a non-symlink --outbox-dir")
-        return
-    if outbox_dir.is_symlink():
-        raise ValueError(f"outbox_dir must not be a symlink: {outbox_dir}")
+        raise ValueError("report JSON must be an object")
+    return data
 
 
 def _validate_real_stage_url(base_url: str, *, allow_loopback_http: bool = False) -> None:
@@ -347,22 +156,16 @@ def run_handoff(
 ) -> dict[str, Any]:
     if stage not in ("dry-run", "sandbox", "real"):
         raise ValueError(f"invalid stage: {stage!r}")
-    _validate_outbox_dir(outbox_dir, required=(stage in ("sandbox", "real")))
     if stage == "real":
         if not confirm_real or not token or base_url.startswith("http://127.0.0.1:0"):
             raise ValueError("stage='real' requires --confirm-real, PM_BRIDGE_TOKEN, and real PM_BASE_URL")
         _validate_real_stage_url(base_url, allow_loopback_http=allow_loopback_http)
 
-    raw_report_bytes, full_report = _load_report_bounded(report_path)
-    candidate_bytes: bytes | None = None
+    full_report = _load_report_bounded(report_path)
+    candidate_bytes = None
     if candidate_path is not None:
-        candidate_bytes, _ = _load_bounded_json_file(candidate_path, "candidate_path")
-
-    excerpt_text, excerpt_sha = build_probe_report_excerpt(
-        full_report,
-        raw_report_bytes=raw_report_bytes,
-        candidate_bytes=candidate_bytes,
-    )
+        candidate_bytes = _read_bounded(candidate_path, "candidate_path")
+    excerpt_text, excerpt_sha = build_probe_report_excerpt(full_report, candidate_bytes=candidate_bytes)
     cfg_sha = full_report["config_sha256"]
 
     client = PMBridgeClient(
@@ -403,10 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", choices=("dry-run", "sandbox", "real"), default="dry-run")
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument(
-        "--candidate",
-        type=Path,
-        default=None,
-        help="Optional candidate JSON verified against report config_sha256 (DEC-08 Option A)",
+        "--candidate", type=Path, default=None,
+        help="Attach the original candidate JSON verified against report config_sha256",
     )
     parser.add_argument("--project-id", default="demo")
     parser.add_argument("--work-id", default="work-parity-725-smoke")
@@ -424,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         result = run_handoff(
             stage=args.stage,
             report_path=args.report,
+            candidate_path=args.candidate,
             project_id=args.project_id,
             work_id=args.work_id,
             request_id=args.request_id,
@@ -432,7 +234,6 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url,
             token=token,
             outbox_dir=args.outbox_dir,
-            candidate_path=args.candidate,
             confirm_real=args.confirm_real,
             allow_loopback_http=args.allow_loopback_http,
         )

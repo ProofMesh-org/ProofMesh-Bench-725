@@ -1,0 +1,35 @@
+{
+  "id": "conj-generalized-elliott-halberstam",
+  "category": "conjectures",
+  "kind": "conjecture",
+  "title": "GEH[θ] · generalized Elliott–Halberstam for convolutions",
+  "summary": "GEH replaces the prime weight by controlled Dirichlet convolutions. The support, coefficient bounds and Siegel–Walfisz condition on one factor are essential parts of the conjecture.",
+  "statement": "Let MN≍X, X^ε≪M,N≪X^(1−ε), α,β supported on [M,2M],[N,2N]. For 0<θ<1 and A>0 conjecture ∑_{q≤X^θ} max_{(a,q)=1}|Δ(α*β;a,q)| ≪ X/log^A X. Here * sums over products and Δ subtracts the coprime average.",
+  "quantifier_domain": "average-over-moduli",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "conditionality": "conditional",
+  "assumptions": [
+    "Assume GEH[θ] for fixed θ,ε and fixed bounds |α(n)|,|β(n)|≪τ(n)^C log^C X, τ the divisor function.",
+    "For every B>0 require |Δ(β·1_{(·,r)=1};a,q)|≪_B τ(qr)^O(1) N/log^B X for every q,r≥1 and reduced a mod q. The conclusion is uniform under these fixed bounds."
+  ],
+  "evidence": [
+    "Polymath (2014), Claim 2.6, equations (6)–(8), Proposition 2.7 and Theorem 2.8 in ref-maynard-polymath. The dyadic factors are named in the opposite order here."
+  ],
+  "depends_on": [],
+  "derived_from": [
+    "ref-maynard-polymath"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "tags": [
+    "average-over-moduli",
+    "GEH",
+    "generalized Elliott-Halberstam",
+    "Dirichlet convolution",
+    "Siegel-Walfisz",
+    "广义分布猜想",
+    "卷积"
+  ],
+  "barriers": "The generalized claim implies the corresponding EH estimate through convolution decompositions. Here Δ(f;a,q)=∑_{n≡a mod q}f(n)−φ(q)⁻¹∑_{(n,q)=1}f(n). Its conclusion controls congruence discrepancies, without a direct estimate of a fixed additive coefficient."
+}

@@ -1,0 +1,67 @@
+{
+  "schema": "proofmesh/research-handoff/v3",
+  "kind": "handoff",
+  "category": "handoffs",
+  "delivery_kind": "research_handoff",
+  "title": "Stage 2 → 3 · formalize the surviving finite statements",
+  "goal": "Replay the paired-sign identity and the sparse-exception witness. Preserve the counterexamples as constraints on later claims.",
+  "findings": "The sign identity survives with a weight-preserving pairing. Density zero allows unbounded exceptions. The short-window extrapolation fails independently by a shifted kernel and by averaging symmetric bits.",
+  "assumptions": [
+    "Keep the list permutation, weight invariance and adjacent exponents in the formal statement. The two negative examples concern bounded models."
+  ],
+  "evidence": [
+    "lemma-liouville-paired-moments and lemma-sparse-square-exceptions name the kernel declarations and their file hashes.",
+    "cex-short-window-minor-arc and bar-trivial-short-sum refute route-naive-short-sum. The separate bar-chen-switching protects the 1+2 boundary.",
+    "tool-corpus-audit verifies receipt bindings and computes the dependency closure."
+  ],
+  "barriers": "Formalizing a finite identity does not prove estimates at growing levels. The invalidated mask and its measurement remain unsuitable as a global bound.",
+  "next_steps": [
+    "Run the corpus audit with --lean and compare the named axiom reports with the receipts. Check the statements against the mathematical domains.",
+    "Request impact for route-naive-short-sum and verify exactly the mask and its experiment require rechecking. Keep both outside the strict unconditional result set."
+  ],
+  "conditionality": "counterexample",
+  "evidence_level": "analytical",
+  "trust_state": "reviewed",
+  "verification_status": "reviewed",
+  "depends_on": [
+    "lemma-liouville-paired-moments",
+    "lemma-sparse-square-exceptions",
+    "cex-short-window-minor-arc",
+    "bar-trivial-short-sum",
+    "bar-chen-switching",
+    "tool-corpus-audit"
+  ],
+  "refutes": [],
+  "supersedes": [],
+  "derived_from": [
+    "handoff-stage-1-to-2"
+  ],
+  "tags": [
+    "finite-model",
+    "stage-2",
+    "stage-3",
+    "研究交接",
+    "Refuter",
+    "Formalizer",
+    "Lean",
+    "impact"
+  ],
+  "artifact_paths": [],
+  "artifact_hashes": {},
+  "parent_ids": [
+    "handoff-stage-1-to-2"
+  ],
+  "author_id": "",
+  "model_id": "",
+  "created_at": "2026-12-27T15:57:47Z",
+  "wall_clock_ms": null,
+  "tokens_used_by_task": null,
+  "id": "handoff-stage-2-to-3",
+  "extra": {
+    "from_stage": 2,
+    "to_stage": 3,
+    "quantifier_domain": "finite-model",
+    "statement": "Replay the paired-sign identity and the sparse-exception witness. Preserve the counterexamples as constraints on later claims.",
+    "summary": "The sign identity survives with a weight-preserving pairing. Density zero allows unbounded exceptions. The short-window extrapolation fails independently by a shifted kernel and by averaging symmetric bits."
+  }
+}
