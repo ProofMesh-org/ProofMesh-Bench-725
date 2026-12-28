@@ -62,18 +62,36 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 }
 ```
 
-暴露工具清单：
-1. `pm1227_atlas_query` — 常驻倒排检索（返回四态 + 严格条件标签 + 1 跳邻居障碍）
-2. `pm1227_atlas_refresh` — 增量刷新 `kb/v3/` 与 Lean 语料
-3. `pm1227_pm_list_work` — 读取 ProofMesh 工单
-4. `pm1227_pm_claim` — 认领租约
-5. `pm1227_pm_submit_handoff` — 校验 6 字段交接单 → 本地 outbox + `kb/v3/` → 提交 PM 交付 → 可选同步 `/knowledge`
-6. `pm1227_pm_review` — 非作者独立复核（支持 `statement_false=true` 自动补齐 `STATEMENT_FALSE:` 前缀）
-7. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 180s）或三路重放依赖归因
+暴露工具清单（10 个轻量核心工具，零重型引擎依赖）：
+1. `pm1227_atlas_query` — 常驻倒排检索（返回四态可信度、`needs_recheck` 失活标记与 1 跳邻居障碍，默认屏蔽草稿）
+2. `pm1227_atlas_refresh` — 增量刷新 `kb/v3/` 与 Lean 语料（跳过 `_drafts/`，无变更短路，返回真实端到端耗时）
+3. `pm1227_pm_list_work` — 读取 ProofMesh 工单列表
+4. `pm1227_pm_get_work` — 读取工单完整详情（含 `spec` / `source` / `sources[]` / `events`）
+5. `pm1227_pm_get_delivery` — 读取上游交付原文与复核状态（支持零聊天记录接棒）
+6. `pm1227_pm_create_work` — 创建或派生工单（支持单来源或最多 64 项 `sources[]` 多合一，可跨研究台/证明台）
+7. `pm1227_pm_claim` — 认领租约
+8. `pm1227_pm_submit_handoff` — 校验 6 字段交接单（强制 `draft`），**先提交 ProofMesh 成功后落盘 `kb/v3/_drafts/`**，严禁未复核写入正式知识库
+9. `pm1227_pm_review` — 非作者独立复核；传入 `entry_id` 时按复核/Lean 标准公理回执晋级为 `reviewed` / `verified` / `refuted` 入正式 `kb/v3/`
+10. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 180s）或三路重放依赖归因
 
 ---
 
-## 三、极简 6 字段研究交接单
+## 三、四态可信度隔离与依赖失活传播
+
+| 状态 (`trust_state`) | 产生来源 | 默认可否检索 | 可否满足 `unconditional_only` |
+| --- | --- | :---: | :---: |
+| `draft` | Agent 经 ProofMesh 提交后暂存 `_drafts/` | ❌ | ❌ |
+| `reviewed` | 非作者人工复核接受（无 Lean 内核回执） | ✅ | ❌ |
+| `verified` | 非作者接受 + Lean `kernel_checked`（仅标准公理） | ✅ | ✅（且未失活、无前提） |
+| `refuted` | 经 `STATEMENT_FALSE:` 退回或被确认反驳 | ✅（作避坑资料） | ❌ |
+
+- **依赖失活传播**：上游节点变为 `refuted` 或被已复核/已核验文档的 `refutes` 边指向时，`pm-atlas` 后台自动沿 `depends_on` / `derived_from` 反向传递标记下游 `needs_recheck=true` 并附 `invalidated_by`（也可通过 `impact` RPC / `POST /impact` 精确排查受影响子树）。
+- **检索准确度评测**：构建完真实标注集后执行：
+  `pm-atlas eval-retrieval --kb-root kb/v3 --eval <eval_suite.json>`
+
+---
+
+## 四、极简 6 字段研究交接单
 
 | 字段 | 说明 | 硬约束 |
 |---|---|---|

@@ -3,8 +3,10 @@
 from .handoff import (
     CONDITIONALITY_VALUES,
     DELIVERY_KINDS,
+    TRUST_STATES,
     ResearchHandoff,
     handoff_from_dict,
+    promote_draft_to_kb_v3,
 )
 from .verifier import (
     DEFAULT_LEAN_TIMEOUT_SECS,
@@ -17,9 +19,11 @@ __all__ = [
     "CONDITIONALITY_VALUES",
     "DEFAULT_LEAN_TIMEOUT_SECS",
     "DELIVERY_KINDS",
+    "TRUST_STATES",
     "ResearchHandoff",
     "detect_lean_command",
     "handoff_from_dict",
+    "promote_draft_to_kb_v3",
     "three_way_replay",
     "verify_lean_source",
 ]

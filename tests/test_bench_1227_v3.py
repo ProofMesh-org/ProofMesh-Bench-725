@@ -522,7 +522,7 @@ class Bench1227V3Tests(unittest.TestCase):
                     kb_v3_root=kb_v3,
                     telemetry_path=tel_path,
                 )
-                self.assertEqual(len(TOOL_SPECS), 7)
+                self.assertEqual(len(TOOL_SPECS), 10)
 
                 claim_res = json.loads(app.call_tool("pm1227_pm_claim", {
                     "project_id": "goldbach-v3",
@@ -532,7 +532,7 @@ class Bench1227V3Tests(unittest.TestCase):
                 })["content"][0]["text"])
                 self.assertEqual(claim_res["lease_epoch"], 1)
 
-                # 提交研究交接单（条件结果）并同步 /knowledge + 刷新 pm-atlas
+                # 提交研究交接单（故意伪造 verification_status="verified" 验证强制剥离）
                 sub_res = json.loads(app.call_tool("pm1227_pm_submit_handoff", {
                     "project_id": "goldbach-v3",
                     "work_id": "w-explore-1",
@@ -542,23 +542,33 @@ class Bench1227V3Tests(unittest.TestCase):
                     "entry_id": "handoff-div-weight-1",
                     "handoff": {
                         "goal": "降低整除型筛权一致性上界幂次损失",
-                        "findings": "在条件 H_unique_xyz 下得到对数损失界",
-                        "assumptions": ["H_unique_xyz: 模数一致性上界"],
+                        "findings": "在条件 zqx_draft_tok_9182 下得到对数损失界",
+                        "assumptions": ["zqx_draft_tok_9182: 模数一致性上界"],
                         "evidence": ["py:check_div_weight.py"],
                         "barriers": "平均意义尚未转为逐偶数下界",
                         "next_steps": ["由对抗证伪棒检查非无平方支撑拆分"],
                         "delivery_kind": "research_handoff",
                         "conditionality": "conditional",
                         "evidence_level": "analytical",
+                        "verification_status": "verified",
+                        "trust_state": "verified",
                         "tags": ["parity", "sieve"],
                     },
-                    "sync_knowledge": True,
-                    "refresh_atlas": True,
                 })["content"][0]["text"])
                 self.assertTrue(sub_res["ok"])
+                self.assertEqual(sub_res["trust_state"], "draft")
+                self.assertIn("_drafts", sub_res["draft_path"])
                 del1_id = sub_res["receipt"]["delivery_id"]
 
-                # 独立复核（禁自审校验 + 接受）
+                # 未复核草稿绝不可被 pm-atlas 检索到（即使 include_drafts=True）。
+                app.call_tool("pm1227_atlas_refresh", {})
+                q_draft = json.loads(app.call_tool("pm1227_atlas_query", {
+                    "query": "zqx_draft_tok_9182",
+                    "include_drafts": True,
+                })["content"][0]["text"])
+                self.assertEqual(q_draft["retrieval_status"], "zero_direct_hits")
+
+                # 独立复核（禁自审校验 + 非作者接受并晋级入正式 kb/v3/ 与 /knowledge）
                 self_rev = app.call_tool("pm1227_pm_review", {
                     "project_id": "goldbach-v3",
                     "delivery_id": del1_id,
@@ -570,16 +580,28 @@ class Bench1227V3Tests(unittest.TestCase):
                 })
                 self.assertTrue(self_rev["isError"])
 
-                rev1 = planner.review_delivery(
-                    project_id="goldbach-v3",
-                    delivery_id=del1_id,
-                    version=1,
-                    decision="accepted",
-                    note="accepted for adversarial refutation",
-                    reviewer_id="planner",
-                    author_id="explorer",
+                planner_app = Research1227App(
+                    pm_client=planner,
+                    atlas_client=atlas,
+                    kb_v3_root=kb_v3,
+                    telemetry_path=tel_path,
                 )
+                rev1 = json.loads(planner_app.call_tool("pm1227_pm_review", {
+                    "project_id": "goldbach-v3",
+                    "delivery_id": del1_id,
+                    "version": 1,
+                    "decision": "accepted",
+                    "note": "accepted for adversarial refutation",
+                    "reviewer_id": "planner",
+                    "author_id": "explorer",
+                    "entry_id": "handoff-div-weight-1",
+                    "sync_knowledge": True,
+                    "refresh_atlas": True,
+                })["content"][0]["text"])
                 self.assertEqual(rev1["review_status"], "accepted")
+                self.assertNotIn("_drafts", rev1["promoted_path"])
+                self.assertTrue(Path(rev1["promoted_path"]).is_file())
+                self.assertFalse(Path(sub_res["draft_path"]).exists())
 
                 # 3. 跨台引用：证明台 lean4-proof 引用研究台已接受交付
                 planner.create_work(
@@ -640,8 +662,20 @@ class Bench1227V3Tests(unittest.TestCase):
                     refutes=["handoff-div-weight-1"],
                     tags=["parity", "counterexample"],
                 )
-                b_path = barrier.save_to_kb_v3(kb_v3, "barrier-p2-q77")
+                # 先落盘草稿，再经非作者独立复核晋级为正式 barrier 避坑条目
+                b_draft = barrier.save_draft(kb_v3, "barrier-p2-q77")
+                self.assertTrue(b_draft.is_file())
+                from handoff import promote_draft_to_kb_v3
+                b_path = promote_draft_to_kb_v3(
+                    kb_v3,
+                    "barrier-p2-q77",
+                    decision="accepted",
+                    reviewer_id="planner",
+                    author_id="refuter",
+                    review_note="verified counterexample",
+                )
                 self.assertTrue(b_path.is_file())
+                self.assertFalse(b_draft.exists())
                 b_text, b_sha, b_fp = barrier.to_pm_delivery_content(entry_id="barrier-p2-q77")
                 brec = refuter.prepare_delivery(
                     project_id="goldbach-v3",
@@ -714,7 +748,7 @@ class Bench1227V3Tests(unittest.TestCase):
                 self.assertEqual(q_bar["hits"][0]["doc_id"], "barrier-p2-q77")
 
                 q_uncond = json.loads(app.call_tool("pm1227_atlas_query", {
-                    "query": "H_unique_xyz",
+                    "query": "zqx_draft_tok_9182",
                     "unconditional_only": True,
                 })["content"][0]["text"])
                 self.assertEqual(q_uncond["retrieval_status"], "zero_direct_hits")
@@ -767,6 +801,265 @@ class Bench1227V3Tests(unittest.TestCase):
 
         irr_res = three_way_replay(orig, removed, None, declaration="demo", command=cmd, timeout=60.0)
         self.assertEqual(irr_res["verdict"], "verified_irreplaceable")
+
+    def test_four_agent_relay_invalidation_and_eval_retrieval_cli(self) -> None:
+        """验证：服务端失败零落盘 + 4-Agent 无聊天记录接力 + 反例失活传播 + Lean 回执晋级 + eval-retrieval。"""
+        import subprocess
+
+        atlas_bin = detect_pm_atlas_bin()
+        self.assertIsNotNone(atlas_bin, "请先编译 pm-atlas")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            kb_v3 = td_path / "kb_v3"
+            outbox = td_path / "outbox"
+            tel_path = td_path / "tel.jsonl"
+
+            planner = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-planner", outbox_dir=outbox)
+            agent_a = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-agent-a", outbox_dir=outbox)
+            agent_b = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-agent-b", outbox_dir=outbox)
+            agent_c = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-agent-c", outbox_dir=outbox)
+            agent_d = pm_bridge.PMBridgeClient(base_url=self.base_url, token="tok-agent-d", outbox_dir=outbox)
+
+            planner.create_project(
+                project_id="relay4",
+                title="4-Agent Relay Test",
+                members=["planner", "agent-a", "agent-b", "agent-c", "agent-d"],
+            )
+            m1227 = json.loads((BENCH_1227_DIR / "bench.json").read_text(encoding="utf-8"))
+            planner.bind_bench(
+                project_id="relay4",
+                bench_id="research-1227",
+                expected_revision=0,
+                enabled=True,
+                manifest=m1227,
+            )
+
+            with ResidentAtlasClient(atlas_bin=atlas_bin, kb_roots=[kb_v3], include_ledger=False) as atlas:
+                app_p = Research1227App(pm_client=planner, atlas_client=atlas, kb_v3_root=kb_v3, telemetry_path=tel_path)
+                app_a = Research1227App(pm_client=agent_a, atlas_client=atlas, kb_v3_root=kb_v3, telemetry_path=tel_path)
+                app_b = Research1227App(pm_client=agent_b, atlas_client=atlas, kb_v3_root=kb_v3, telemetry_path=tel_path)
+                app_c = Research1227App(pm_client=agent_c, atlas_client=atlas, kb_v3_root=kb_v3, telemetry_path=tel_path)
+                app_d = Research1227App(pm_client=agent_d, atlas_client=atlas, kb_v3_root=kb_v3, telemetry_path=tel_path)
+
+                # 0. 服务端拒绝/不存在工单时，本地 _drafts/ 与正式 kb/v3/ 必须零落盘。
+                bad_sub = app_a.call_tool("pm1227_pm_submit_handoff", {
+                    "project_id": "relay4",
+                    "work_id": "nonexistent-work",
+                    "work_version": 1,
+                    "lease_epoch": 1,
+                    "request_id": "req-fail-0",
+                    "entry_id": "poison-fail-entry",
+                    "handoff": {
+                        "goal": "fail test",
+                        "findings": "must not persist",
+                        "assumptions": [],
+                        "evidence": ["none"],
+                        "barriers": "test",
+                        "next_steps": ["none"],
+                        "conditionality": "unconditional",
+                        "verification_status": "verified",
+                    },
+                })
+                self.assertTrue(bad_sub["isError"])
+                self.assertFalse((kb_v3 / "_drafts" / "poison-fail-entry.json").exists())
+                self.assertFalse((kb_v3 / "handoffs" / "poison-fail-entry.json").exists())
+
+                # 1. Agent A 探索 -> 草稿 -> 复核晋级 reviewed
+                app_p.call_tool("pm1227_pm_create_work", {
+                    "project_id": "relay4",
+                    "work_id": "w-a",
+                    "bench_id": "research-1227",
+                    "manifest_version": "3.0.0",
+                    "kind": "research_explore",
+                    "title": "Route A initial lemma",
+                    "spec": {"stage": 1},
+                })
+                ca = json.loads(app_a.call_tool("pm1227_pm_claim", {
+                    "project_id": "relay4", "work_id": "w-a", "work_version": 1, "expected_epoch": 0,
+                })["content"][0]["text"])
+                sa = json.loads(app_a.call_tool("pm1227_pm_submit_handoff", {
+                    "project_id": "relay4", "work_id": "w-a", "work_version": 1, "lease_epoch": ca["lease_epoch"],
+                    "request_id": "req-a", "entry_id": "lemma-a",
+                    "handoff": {
+                        "goal": "Propose lemma A alpha_key_11",
+                        "findings": "Claimed bound without p^2 guard",
+                        "assumptions": [],
+                        "evidence": ["py:a.py"],
+                        "barriers": "needs refutation check",
+                        "next_steps": ["derive B or refute"],
+                        "delivery_kind": "formal_certificate",
+                        "conditionality": "unconditional",
+                    },
+                })["content"][0]["text"])
+                del_a = sa["receipt"]["delivery_id"]
+                app_p.call_tool("pm1227_pm_review", {
+                    "project_id": "relay4", "delivery_id": del_a, "version": 1,
+                    "decision": "accepted", "note": "reviewed for downstream",
+                    "reviewer_id": "planner", "author_id": "agent-a",
+                    "entry_id": "lemma-a", "refresh_atlas": True,
+                })
+
+                # 2. Agent B 零聊天记录仅凭 MCP 读取上游工单与交付原文，并派生/交付下游 B (depends_on lemma-a)
+                app_p.call_tool("pm1227_pm_create_work", {
+                    "project_id": "relay4",
+                    "work_id": "w-b",
+                    "bench_id": "research-1227",
+                    "manifest_version": "3.0.0",
+                    "kind": "research_explore",
+                    "title": "Downstream B from A",
+                    "spec": {"stage": 2},
+                    "source": {"delivery_id": del_a, "version": 1},
+                })
+                wb = json.loads(app_b.call_tool("pm1227_pm_get_work", {
+                    "project_id": "relay4", "work_id": "w-b",
+                })["content"][0]["text"])
+                da = json.loads(app_b.call_tool("pm1227_pm_get_delivery", {
+                    "project_id": "relay4", "delivery_id": wb["source"]["delivery_id"],
+                })["content"][0]["text"])
+                self.assertIn("alpha_key_11", da["content"])
+
+                cb = json.loads(app_b.call_tool("pm1227_pm_claim", {
+                    "project_id": "relay4", "work_id": "w-b", "work_version": 1, "expected_epoch": 0,
+                })["content"][0]["text"])
+                sb = json.loads(app_b.call_tool("pm1227_pm_submit_handoff", {
+                    "project_id": "relay4", "work_id": "w-b", "work_version": 1, "lease_epoch": cb["lease_epoch"],
+                    "request_id": "req-b", "entry_id": "lemma-b",
+                    "handoff": {
+                        "goal": "Extend A into lemma B beta_key_22",
+                        "findings": "Depends directly on lemma-a",
+                        "assumptions": [],
+                        "evidence": ["py:b.py"],
+                        "barriers": "inherits A assumptions",
+                        "next_steps": ["verify"],
+                        "delivery_kind": "formal_certificate",
+                        "conditionality": "unconditional",
+                        "depends_on": ["lemma-a"],
+                    },
+                })["content"][0]["text"])
+                del_b = sb["receipt"]["delivery_id"]
+                app_p.call_tool("pm1227_pm_review", {
+                    "project_id": "relay4", "delivery_id": del_b, "version": 1,
+                    "decision": "accepted", "note": "reviewed",
+                    "reviewer_id": "planner", "author_id": "agent-b",
+                    "entry_id": "lemma-b", "refresh_atlas": True,
+                })
+
+                # 3. Agent C (Refuter) 反驳 lemma-a -> 自动传递标记 lemma-b 为 needs_recheck=True
+                app_p.call_tool("pm1227_pm_create_work", {
+                    "project_id": "relay4",
+                    "work_id": "w-c",
+                    "bench_id": "research-1227",
+                    "manifest_version": "3.0.0",
+                    "kind": "adversarial_refute",
+                    "title": "Refute A",
+                    "spec": {"target": "lemma-a"},
+                    "source": {"delivery_id": del_a, "version": 1},
+                })
+                cc = json.loads(app_c.call_tool("pm1227_pm_claim", {
+                    "project_id": "relay4", "work_id": "w-c", "work_version": 1, "expected_epoch": 0,
+                })["content"][0]["text"])
+                sc = json.loads(app_c.call_tool("pm1227_pm_submit_handoff", {
+                    "project_id": "relay4", "work_id": "w-c", "work_version": 1, "lease_epoch": cc["lease_epoch"],
+                    "request_id": "req-c", "entry_id": "barrier-refute-a",
+                    "handoff": {
+                        "goal": "Find counterexample to lemma-a",
+                        "findings": "Found p^2 counterexample refuting lemma-a",
+                        "assumptions": [],
+                        "evidence": ["py:cex.py"],
+                        "barriers": "lemma-a false without squarefree guard",
+                        "next_steps": ["add squarefree condition"],
+                        "delivery_kind": "barrier_report",
+                        "conditionality": "counterexample",
+                        "refutes": ["lemma-a"],
+                    },
+                })["content"][0]["text"])
+                app_p.call_tool("pm1227_pm_review", {
+                    "project_id": "relay4", "delivery_id": sc["receipt"]["delivery_id"], "version": 1,
+                    "decision": "accepted", "note": "counterexample confirmed",
+                    "reviewer_id": "planner", "author_id": "agent-c",
+                    "entry_id": "barrier-refute-a", "refresh_atlas": True,
+                })
+
+                qb = json.loads(app_b.call_tool("pm1227_atlas_query", {
+                    "query": "beta_key_22",
+                })["content"][0]["text"])
+                self.assertEqual(qb["retrieval_status"], "direct_hit")
+                self.assertTrue(qb["hits"][0]["needs_recheck"])
+                self.assertIn("barrier-refute-a", qb["hits"][0]["invalidated_by"])
+                imp = atlas.impact("lemma-a")
+                self.assertEqual(imp["impacted_count"], 1)
+                self.assertEqual(imp["impacted"][0]["doc_id"], "lemma-b")
+
+                # 4. Agent D 提交修复版并携带合法 Lean 标准公理回执晋级为 verified
+                app_p.call_tool("pm1227_pm_create_work", {
+                    "project_id": "relay4",
+                    "work_id": "w-d",
+                    "bench_id": "research-1227",
+                    "manifest_version": "3.0.0",
+                    "kind": "formalize_harden",
+                    "title": "Fixed lemma D",
+                    "spec": {"stage": 4},
+                })
+                cd = json.loads(app_d.call_tool("pm1227_pm_claim", {
+                    "project_id": "relay4", "work_id": "w-d", "work_version": 1, "expected_epoch": 0,
+                })["content"][0]["text"])
+                sd = json.loads(app_d.call_tool("pm1227_pm_submit_handoff", {
+                    "project_id": "relay4", "work_id": "w-d", "work_version": 1, "lease_epoch": cd["lease_epoch"],
+                    "request_id": "req-d", "entry_id": "lemma-d-fixed",
+                    "handoff": {
+                        "goal": "Fixed unconditional lemma D delta_key_44",
+                        "findings": "Verified with standard axioms only",
+                        "assumptions": [],
+                        "evidence": ["lean:lemma_d"],
+                        "barriers": "closed",
+                        "next_steps": ["merge into backbone"],
+                        "delivery_kind": "formal_certificate",
+                        "conditionality": "unconditional",
+                    },
+                })["content"][0]["text"])
+                app_p.call_tool("pm1227_pm_review", {
+                    "project_id": "relay4", "delivery_id": sd["receipt"]["delivery_id"], "version": 1,
+                    "decision": "accepted", "note": "kernel checked",
+                    "reviewer_id": "planner", "author_id": "agent-d",
+                    "entry_id": "lemma-d-fixed",
+                    "lean_receipt": {"status": "kernel_checked", "axioms": ["propext"]},
+                    "refresh_atlas": True,
+                })
+
+                qu = json.loads(app_d.call_tool("pm1227_atlas_query", {
+                    "query": "delta_key_44",
+                    "unconditional_only": True,
+                })["content"][0]["text"])
+                self.assertEqual(qu["retrieval_status"], "direct_hit")
+                self.assertEqual(qu["hits"][0]["trust_state"], "verified")
+                self.assertFalse(qu["hits"][0]["needs_recheck"])
+
+                # 5. CLI eval-retrieval 端到端验证（含真实磁盘新增文件 refresh 耗时）
+                eval_file = td_path / "eval_suite.json"
+                eval_file.write_text(
+                    json.dumps({
+                        "top5_target": 0.90,
+                        "queries": [
+                            {"id": "q1", "query": "delta_key_44", "expected_ids": ["lemma-d-fixed"], "unconditional_only": True},
+                            {"id": "q2", "query": "beta_key_22", "expected_ids": ["lemma-b"], "expect_needs_recheck_id": "lemma-b"},
+                            {"id": "q3", "query": "unknown_math_xyz_99", "unconditional_only": True, "expect_zero_hits": True},
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [str(atlas_bin), "eval-retrieval", "--kb-root", str(kb_v3), "--no-ledger", "--eval", str(eval_file)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                report = json.loads(proc.stdout)
+                self.assertTrue(report["passed"])
+                self.assertEqual(report["conditionality_mislabel_count"], 0)
+                self.assertIsNotNone(report["real_file_refresh_e2e_ms"])
 
 
 if __name__ == "__main__":

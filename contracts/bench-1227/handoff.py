@@ -36,6 +36,16 @@ CONDITIONALITY_VALUES = (
     "refuted",
 )
 
+# 四态可信度模型：Agent 提交一律强制为 draft，仅独立复核/内核核验可晋级。
+TRUST_STATES = (
+    "draft",
+    "reviewed",
+    "verified",
+    "refuted",
+)
+STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+DRAFTS_DIRNAME = "_drafts"
+
 KB_CATEGORIES = (
     "problems",
     "routes",
@@ -148,6 +158,7 @@ class ResearchHandoff:
     tags: list[str] = field(default_factory=list)
     artifact_paths: list[str] = field(default_factory=list)
     artifact_hashes: dict[str, str] = field(default_factory=dict)
+    trust_state: str = "draft"
     verification_status: str = "unverified"
     author_id: str = ""
     model_id: str = ""
@@ -178,6 +189,8 @@ class ResearchHandoff:
             raise ValueError(f"不支持的 delivery_kind：{self.delivery_kind!r}，允许 {DELIVERY_KINDS}")
         if self.conditionality not in CONDITIONALITY_VALUES:
             raise ValueError(f"不支持的 conditionality：{self.conditionality!r}，允许 {CONDITIONALITY_VALUES}")
+        if self.trust_state not in TRUST_STATES:
+            raise ValueError(f"不支持的 trust_state：{self.trust_state!r}，允许 {TRUST_STATES}")
         if self.conditionality == "unconditional":
             substantive = _has_substantive_assumptions(self.assumptions)
             if substantive:
@@ -221,6 +234,7 @@ class ResearchHandoff:
             "next_steps": [s.strip() for s in self.next_steps if s.strip()],
             "conditionality": self.conditionality,
             "evidence_level": self.evidence_level.strip(),
+            "trust_state": self.trust_state,
             "verification_status": self.verification_status,
             "depends_on": list(dict.fromkeys(self.depends_on)),
             "refutes": list(dict.fromkeys(self.refutes)),
@@ -271,6 +285,7 @@ class ResearchHandoff:
             "conditionality": doc["conditionality"],
             "delivery_kind": doc["delivery_kind"],
             "evidence_level": doc["evidence_level"],
+            "trust_state": doc["trust_state"],
             "verification_status": doc["verification_status"],
             "depends_on": doc["depends_on"],
             "refutes": doc["refutes"],
@@ -286,6 +301,30 @@ class ResearchHandoff:
             "tags": tags,
             "metadata": metadata,
         }
+
+    def save_draft(
+        self,
+        kb_v3_root: str | Path,
+        entry_id: str,
+        *,
+        category: str | None = None,
+        delivery_receipt: dict[str, Any] | None = None,
+    ) -> Path:
+        """原子落盘未复核草稿至 `kb/v3/_drafts/<entry_id>.json`（绝不进入正式检索索引）。"""
+        _validate_entry_id(entry_id)
+        cat = category or _DEFAULT_CATEGORY_BY_DELIVERY[self.delivery_kind]
+        if cat not in KB_CATEGORIES:
+            raise ValueError(f"未知 kb/v3 分类：{cat!r}")
+        # 草稿强制锁定 draft / unverified，防止 Agent 自授可信等级。
+        doc = self.to_dict(entry_id=entry_id, category=cat)
+        doc["trust_state"] = "draft"
+        doc["verification_status"] = "unverified"
+        if delivery_receipt is not None:
+            doc["pm_delivery_receipt"] = delivery_receipt
+        target = Path(kb_v3_root) / DRAFTS_DIRNAME / f"{entry_id}.json"
+        raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        _atomic_write_bytes(target, raw)
+        return target
 
     def save_to_kb_v3(
         self,
@@ -306,10 +345,114 @@ class ResearchHandoff:
         return target
 
 
-def handoff_from_dict(data: dict[str, Any]) -> ResearchHandoff:
-    """从字典反序列化 `ResearchHandoff` 并执行全部校验。"""
+def _is_valid_lean_verified_receipt(lean_receipt: dict[str, Any] | None) -> bool:
+    if not isinstance(lean_receipt, dict):
+        return False
+    if lean_receipt.get("status") != "kernel_checked":
+        return False
+    axioms = lean_receipt.get("axioms")
+    if not isinstance(axioms, list):
+        return False
+    return all(isinstance(ax, str) and ax in STANDARD_LEAN_AXIOMS for ax in axioms)
+
+
+def promote_draft_to_kb_v3(
+    kb_v3_root: str | Path,
+    entry_id: str,
+    *,
+    decision: str,
+    reviewer_id: str,
+    author_id: str,
+    review_note: str = "",
+    statement_false: bool = False,
+    lean_receipt: dict[str, Any] | None = None,
+    review_receipt: dict[str, Any] | None = None,
+) -> Path:
+    """将 `_drafts/<entry_id>.json` 经可信非作者复核晋级写入正式 `kb/v3/`（或保留草稿待退修）。
+
+    - `reviewer_id == author_id` 一律拒绝；
+    - `accepted` + 合法标准公理 Lean `kernel_checked` 回执 → `trust_state="verified"`；
+    - `accepted`（无 Lean 内核回执） → `trust_state="reviewed"`；
+    - `needs_revision` + `statement_false=True` → `trust_state="refuted"` 并落盘 `barriers/` 作避坑资料；
+    - 普通 `needs_revision` → 留在 `_drafts/` 并记录退修意见，不进入正式 `kb/v3/`。
+    """
+    _validate_entry_id(entry_id)
+    if reviewer_id == author_id:
+        raise ValueError("禁止作者自审晋级（reviewer_id == author_id）")
+    if decision not in ("accepted", "needs_revision"):
+        raise ValueError(f"不支持的复核决定：{decision!r}")
+
+    root = Path(kb_v3_root)
+    draft_path = root / DRAFTS_DIRNAME / f"{entry_id}.json"
+    if not draft_path.is_file():
+        raise FileNotFoundError(f"草稿不存在：{draft_path}")
+
+    doc = json.loads(draft_path.read_text(encoding="utf-8"))
+    review_meta: dict[str, Any] = {
+        "reviewer_id": reviewer_id,
+        "author_id": author_id,
+        "decision": decision,
+        "note": review_note,
+        "statement_false": bool(statement_false),
+        "reviewed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if review_receipt is not None:
+        review_meta["pm_review_receipt"] = review_receipt
+    if lean_receipt is not None:
+        review_meta["lean_receipt"] = lean_receipt
+    doc["review"] = review_meta
+
+    if decision == "needs_revision" and not statement_false:
+        doc["trust_state"] = "draft"
+        doc["verification_status"] = "needs_revision"
+        raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        _atomic_write_bytes(draft_path, raw)
+        return draft_path
+
+    if decision == "needs_revision" and statement_false:
+        doc["trust_state"] = "refuted"
+        doc["verification_status"] = "refuted"
+        doc["conditionality"] = "refuted"
+        doc["kind"] = "barrier"
+        doc["category"] = "barriers"
+        target = root / "barriers" / f"{entry_id}.json"
+    else:
+        cat = str(doc.get("category") or _DEFAULT_CATEGORY_BY_DELIVERY.get(str(doc.get("delivery_kind")), "handoffs"))
+        if cat not in KB_CATEGORIES:
+            cat = "handoffs"
+        doc["category"] = cat
+        doc["kind"] = _KIND_BY_CATEGORY[cat]
+        if _is_valid_lean_verified_receipt(lean_receipt):
+            doc["trust_state"] = "verified"
+            doc["verification_status"] = "verified"
+        else:
+            doc["trust_state"] = "reviewed"
+            doc["verification_status"] = "reviewed"
+        target = root / cat / f"{entry_id}.json"
+
+    raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(target, raw)
+    try:
+        draft_path.unlink()
+    except OSError:
+        pass
+    return target
+
+
+def handoff_from_dict(data: dict[str, Any], *, allow_trusted_state: bool = False) -> ResearchHandoff:
+    """从字典反序列化 `ResearchHandoff` 并执行全部校验。
+
+    安全默认：除非显式传入 `allow_trusted_state=True`（仅限可信晋级内部调用），
+    一律忽略调用方自报的 `trust_state` / `verification_status`，强制降为 `draft` / `unverified`。
+    """
     if not isinstance(data, dict):
         raise ValueError("交接单输入必须为 JSON 对象")
+    if allow_trusted_state:
+        trust_state = str(data.get("trust_state") or "draft")
+        verification_status = str(data.get("verification_status") or "unverified")
+    else:
+        trust_state = "draft"
+        verification_status = "unverified"
     return ResearchHandoff(
         goal=str(data.get("goal", "")),
         findings=str(data.get("findings", "")),
@@ -328,7 +471,8 @@ def handoff_from_dict(data: dict[str, Any]) -> ResearchHandoff:
         tags=list(data.get("tags") or []),
         artifact_paths=list(data.get("artifact_paths") or []),
         artifact_hashes=dict(data.get("artifact_hashes") or {}),
-        verification_status=str(data.get("verification_status") or "unverified"),
+        trust_state=trust_state,
+        verification_status=verification_status,
         author_id=str(data.get("author_id") or ""),
         model_id=str(data.get("model_id") or ""),
         created_at=str(data.get("created_at") or ""),

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 7 个中立核心工具，零重型决策引擎依赖：
-1. `pm1227_atlas_query`      — Rust 常驻倒排检索（四态 + 条件/无条件强隔离 + 关联障碍）
-2. `pm1227_atlas_refresh`    — 增量刷新 `kb/v3/` 与 Lean 语料
-3. `pm1227_pm_list_work`     — 读取 ProofMesh `/api/v4/projects/{p}/work`
-4. `pm1227_pm_claim`         — 认领租约
-5. `pm1227_pm_submit_handoff`— 校验 6 字段交接单 → 本地 outbox + `kb/v3/` → 提交 PM → 可选写 `/knowledge`
-6. `pm1227_pm_review`        — 非作者独立复核（支持 `STATEMENT_FALSE:`）
-7. `pm1227_lean_verify`      — 按需 Lean 4.36.0 校验或三路重放
+只暴露 10 个中立核心工具，零重型决策引擎依赖：
+1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
+2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
+3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
+4.  `pm1227_pm_get_work`       — 读取工单详情（含 `spec` / `source` / `sources[]` / `events`）
+5.  `pm1227_pm_get_delivery`   — 读取上游交付原文与复核状态（支持零聊天记录接棒）
+6.  `pm1227_pm_create_work`    — 创建或派生工单（单来源或最多 64 项多合一，可跨研究台/证明台）
+7.  `pm1227_pm_claim`          — 认领租约
+8.  `pm1227_pm_submit_handoff` — 先交 PM 成功后落盘 `_drafts/`（未复核绝不进入正式 `kb/v3/`）
+9.  `pm1227_pm_review`         — 非作者独立复核，通过/证伪后将草稿晋级入正式 `kb/v3/`
+10. `pm1227_lean_verify`       — 按需 Lean 4.36.0 校验或三路重放
 
 所有工具调用与异常全量追加写入 `telemetry_calls.jsonl`（无 100 条截断）。
 """
@@ -32,7 +35,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
-from handoff import handoff_from_dict  # noqa: E402
+from handoff import handoff_from_dict, promote_draft_to_kb_v3  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -55,13 +58,15 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "primitive_only": {"type": "boolean"},
                 "unconditional_only": {"type": "boolean"},
                 "include_barriers": {"type": "boolean"},
+                "include_drafts": {"type": "boolean"},
+                "min_trust": {"type": "string", "enum": ["draft", "reviewed", "verified"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
             },
         },
     },
     {
         "name": "pm1227_atlas_refresh",
-        "description": "增量刷新 pm-atlas 内存索引（仅重解析变化/新增文件，原子切换读视图）。",
+        "description": "增量刷新 pm-atlas 内存索引（跳过 `_drafts/`，原子切换读视图并返回真实端到端耗时）。",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -75,6 +80,49 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "claimable": {"type": "boolean"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                 "after": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_get_work",
+        "description": "读取 ProofMesh 工单完整详情（含 spec、source/sources[] 与近期 events）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "work_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "work_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_get_delivery",
+        "description": "读取 ProofMesh 上游交付原文、摘要与复核状态（支持零聊天记录接棒）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "delivery_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "delivery_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_create_work",
+        "description": "创建或派生 ProofMesh 工单（支持单来源 source 或最多 64 项 sources[] 多合一，可跨研究台/证明台）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "work_id", "bench_id", "manifest_version", "kind", "title", "spec"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "work_id": {"type": "string"},
+                "bench_id": {"type": "string"},
+                "manifest_version": {"type": "string"},
+                "kind": {"type": "string"},
+                "title": {"type": "string"},
+                "spec": {"type": "object"},
+                "source": {"type": "object"},
+                "sources": {"type": "array", "items": {"type": "object"}},
             },
         },
     },
@@ -94,7 +142,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_pm_submit_handoff",
-        "description": "校验 6 字段研究交接单，落盘本地 outbox 与 kb/v3/，提交 ProofMesh 交付，并可选同步至 /knowledge 与即时刷新检索。",
+        "description": "校验 6 字段交接单（强制 draft），先提交 ProofMesh 成功后落盘 `kb/v3/_drafts/`，等待非作者复核晋级。",
         "inputSchema": {
             "type": "object",
             "required": [
@@ -115,14 +163,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "entry_id": {"type": "string"},
                 "handoff": {"type": "object"},
                 "category": {"type": "string"},
-                "sync_knowledge": {"type": "boolean"},
-                "refresh_atlas": {"type": "boolean"},
             },
         },
     },
     {
         "name": "pm1227_pm_review",
-        "description": "非作者独立复核 ProofMesh 交付；支持 statement_false=true 自动添加 STATEMENT_FALSE: 保留前缀。",
+        "description": "非作者独立复核 ProofMesh 交付；传入 entry_id 时自动按复核/Lean 回执将草稿晋级入正式 `kb/v3/`。",
         "inputSchema": {
             "type": "object",
             "required": [
@@ -143,6 +189,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "reviewer_id": {"type": "string"},
                 "author_id": {"type": "string"},
                 "statement_false": {"type": "boolean"},
+                "entry_id": {"type": "string"},
+                "lean_receipt": {"type": "object"},
+                "sync_knowledge": {"type": "boolean"},
+                "refresh_atlas": {"type": "boolean"},
             },
         },
     },
@@ -253,6 +303,8 @@ class Research1227App:
                     primitive_only=bool(args.get("primitive_only", False)),
                     unconditional_only=bool(args.get("unconditional_only", False)),
                     include_barriers=bool(args.get("include_barriers", True)),
+                    include_drafts=bool(args.get("include_drafts", False)),
+                    min_trust=args.get("min_trust"),
                     limit=int(args.get("limit", 10)),
                 )
                 retrieval_status = str(res.get("retrieval_status") or "query_failed")
@@ -291,6 +343,49 @@ class Research1227App:
                 )
                 return _mcp_tool_result(res)
 
+            if name == "pm1227_pm_get_work":
+                res = self._require_pm().get_work(
+                    str(args["project_id"]),
+                    str(args["work_id"]),
+                )
+                self.telemetry.record(
+                    tool=name,
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_pm_get_delivery":
+                res = self._require_pm().get_delivery(
+                    str(args["project_id"]),
+                    str(args["delivery_id"]),
+                )
+                self.telemetry.record(
+                    tool=name,
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_pm_create_work":
+                res = self._require_pm().create_work(
+                    project_id=str(args["project_id"]),
+                    work_id=str(args["work_id"]),
+                    bench_id=str(args["bench_id"]),
+                    manifest_version=str(args["manifest_version"]),
+                    kind=str(args["kind"]),
+                    title=str(args["title"]),
+                    spec=dict(args["spec"]),
+                    source=args.get("source"),
+                    sources=args.get("sources"),
+                )
+                self.telemetry.record(
+                    tool=name,
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return _mcp_tool_result(res)
+
             if name == "pm1227_pm_claim":
                 res = self._require_pm().claim_work(
                     str(args["project_id"]),
@@ -308,15 +403,13 @@ class Research1227App:
             if name == "pm1227_pm_submit_handoff":
                 pm = self._require_pm()
                 entry_id = str(args["entry_id"])
-                handoff = handoff_from_dict(args["handoff"])
+                # 强制剥离 Agent 自报可信等级，一律作为 draft 提交。
+                handoff = handoff_from_dict(args["handoff"], allow_trusted_state=False)
                 category = args.get("category")
                 content_text, cfg_sha, fp = handoff.to_pm_delivery_content(entry_id=entry_id)
 
-                saved_path: str | None = None
-                if self.kb_v3_root is not None:
-                    saved = handoff.save_to_kb_v3(self.kb_v3_root, entry_id, category=category)
-                    saved_path = str(saved)
-
+                # 安全提交顺序：先提交 ProofMesh 成功拿到回执，再落盘 `_drafts/`。
+                # 若服务端失败，本地 `_drafts/` 与正式 `kb/v3/` 均零文件写入。
                 record = pm.prepare_delivery(
                     project_id=str(args["project_id"]),
                     work_id=str(args["work_id"]),
@@ -331,51 +424,92 @@ class Research1227App:
                 )
                 receipt = pm.submit_delivery(record)
 
-                knowledge_receipt: dict[str, Any] | None = None
-                if bool(args.get("sync_knowledge", False)):
-                    ke = handoff.to_pm_knowledge_entry(entry_id, category=category)
-                    knowledge_receipt = pm.record_knowledge(
-                        project_id=str(args["project_id"]),
-                        **ke,
+                draft_path: str | None = None
+                if self.kb_v3_root is not None:
+                    saved = handoff.save_draft(
+                        self.kb_v3_root,
+                        entry_id,
+                        category=category,
+                        delivery_receipt=receipt,
                     )
-
-                atlas_stats: dict[str, Any] | None = None
-                if bool(args.get("refresh_atlas", False)) and self.atlas_client is not None:
-                    atlas_stats = self.atlas_client.refresh()
+                    draft_path = str(saved)
 
                 out = {
                     "ok": True,
                     "entry_id": entry_id,
-                    "kb_v3_path": saved_path,
+                    "trust_state": "draft",
+                    "draft_path": draft_path,
                     "receipt": receipt,
-                    "knowledge_receipt": knowledge_receipt,
-                    "atlas_stats": atlas_stats,
                 }
                 self.telemetry.record(
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
-                    extra={"entry_id": entry_id, "delivery_kind": handoff.delivery_kind},
+                    extra={"entry_id": entry_id, "delivery_kind": handoff.delivery_kind, "trust_state": "draft"},
                 )
                 return _mcp_tool_result(out)
 
             if name == "pm1227_pm_review":
-                res = self._require_pm().review_delivery(
+                pm = self._require_pm()
+                decision = str(args["decision"])
+                note = str(args["note"])
+                reviewer_id = str(args["reviewer_id"])
+                author_id = str(args["author_id"])
+                statement_false = bool(args.get("statement_false", False))
+                res = pm.review_delivery(
                     project_id=str(args["project_id"]),
                     delivery_id=str(args["delivery_id"]),
                     version=int(args["version"]),
-                    decision=str(args["decision"]),
-                    note=str(args["note"]),
-                    reviewer_id=str(args["reviewer_id"]),
-                    author_id=str(args["author_id"]),
-                    statement_false=bool(args.get("statement_false", False)),
+                    decision=decision,
+                    note=note,
+                    reviewer_id=reviewer_id,
+                    author_id=author_id,
+                    statement_false=statement_false,
                 )
+                promoted_path: str | None = None
+                knowledge_receipt: dict[str, Any] | None = None
+                atlas_stats: dict[str, Any] | None = None
+                entry_id = args.get("entry_id")
+                if entry_id and self.kb_v3_root is not None:
+                    promoted = promote_draft_to_kb_v3(
+                        self.kb_v3_root,
+                        str(entry_id),
+                        decision=decision,
+                        reviewer_id=reviewer_id,
+                        author_id=author_id,
+                        review_note=note,
+                        statement_false=statement_false,
+                        lean_receipt=args.get("lean_receipt"),
+                        review_receipt=res,
+                    )
+                    promoted_path = str(promoted)
+                    # 仅已进入正式 kb/v3/（reviewed / verified / refuted）的条目才允许同步 /knowledge。
+                    if bool(args.get("sync_knowledge", False)) and promoted.parent.name != "_drafts":
+                        promoted_doc = json.loads(promoted.read_text(encoding="utf-8"))
+                        ke = handoff_from_dict(promoted_doc, allow_trusted_state=True).to_pm_knowledge_entry(
+                            str(entry_id),
+                            category=promoted_doc.get("category"),
+                        )
+                        knowledge_receipt = pm.record_knowledge(
+                            project_id=str(args["project_id"]),
+                            **ke,
+                        )
+                    if bool(args.get("refresh_atlas", False)) and self.atlas_client is not None:
+                        atlas_stats = self.atlas_client.refresh()
+
+                out = dict(res)
+                if promoted_path is not None:
+                    out["promoted_path"] = promoted_path
+                if knowledge_receipt is not None:
+                    out["knowledge_receipt"] = knowledge_receipt
+                if atlas_stats is not None:
+                    out["atlas_stats"] = atlas_stats
                 self.telemetry.record(
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                 )
-                return _mcp_tool_result(res)
+                return _mcp_tool_result(out)
 
             if name == "pm1227_lean_verify":
                 timeout_secs = float(args.get("timeout_secs", DEFAULT_LEAN_TIMEOUT_SECS))
