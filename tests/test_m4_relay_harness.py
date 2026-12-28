@@ -787,10 +787,10 @@ class LeanTests(unittest.TestCase):
                 "  | intro f hz h n\n    induction n with\n"
                 "    | zero => exact hz\n    | succ n ih => rw [h, ih]\n")
         downstream = lean.theorem_header("conclusion", demo.PROP) + body
-        command = lean_diagnostics.command(lean.lean_command(), "stepResult", (0, len(downstream)))
-        removed = runtime.verifier.verify_lean_source(downstream, declaration="conclusion", command=command)
+        removed = runtime.verifier.verify_lean_source(downstream, declaration="conclusion", command=lean.lean_command())
         self.assertEqual(removed["exit_code"], 1)
-        self.assertFalse(lean_diagnostics.unpack(removed)["diagnostics"]["lost_dependency"])
+        result = lean_diagnostics.unpack(removed, downstream, "stepResult", (0, len(downstream)))
+        self.assertFalse(result["diagnostics"]["lost_dependency"])
         result = lean.replay(upstream + downstream, upstream, "conclusion", demo.PROP,
                              dict(dependency="stepResult", redo_by="other", redo_proof=demo.REDO))
         self.assertEqual(result["contract_verdict"], "no_downstream_dep")
@@ -802,9 +802,8 @@ class LeanTests(unittest.TestCase):
         for text, end, expected in ((code, len(code), True), (code, 8, False),
                                     (code + "def bad : Nat := false\n", len(code), False)):
             with self.subTest(end=end, extra=text != code):
-                cmd = lean_diagnostics.command(lean.lean_command(), "helper", (0, end))
-                raw = runtime.verifier.verify_lean_source(text, declaration="consumer", command=cmd)
-                result = lean_diagnostics.unpack(raw)
+                raw = runtime.verifier.verify_lean_source(text, declaration="consumer", command=lean.lean_command())
+                result = lean_diagnostics.unpack(raw, text, "helper", (0, end))
                 self.assertEqual(result["diagnostics"]["lost_dependency"], expected)
 
     def test_frozen_target_keeps_decidable_membership_auxiliary_proofs(self):

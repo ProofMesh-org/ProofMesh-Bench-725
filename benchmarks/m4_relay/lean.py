@@ -156,7 +156,7 @@ def _receipt(result: dict) -> dict:
 
 def verify(source: str, declaration: str) -> dict:
     result = verifier.verify_lean_source(_verifier_source(source), declaration=declaration,
-                                         command=lean_diagnostics.command(lean_command()))
+                                         command=lean_command())
     return lean_diagnostics.unpack(result)
 
 
@@ -216,7 +216,7 @@ def _replace_dependency(source: str, upstream: str, name: str, ranges: list) -> 
     return verify(variant.decode(), name)
 
 
-def _ablation(source: str, upstream: str, edge: dict) -> tuple[str, tuple[int, int]] | None:
+def _ablation(source: str, upstream: str, edge: dict) -> tuple[str, str, tuple[int, int]] | None:
     """Remove only the nominated command. Bind diagnostics to the consumer's proof body."""
     if any(len(edge.get(key, [])) != 1 for key in ("ranges", "declarations", "consumers")):
         return None
@@ -228,14 +228,29 @@ def _ablation(source: str, upstream: str, edge: dict) -> tuple[str, tuple[int, i
         return None
     # Lean reports UTF-8 byte ranges. Diagnostic columns count characters in
     # the exact text sent to the bridge, including escaped literal values.
-    prefix = (raw[:start] + b"\n" + raw[stop:first]).decode()
+    # #113 checks a whole-line deletion against Lean's declaration span.
+    # Mask leading doc comments in both input views so the span begins at
+    # the theorem keyword. The original file was audited byte-for-byte above.
+    block = raw[start:stop].decode()
+    keyword = re.match(r"\s*theorem\b", _strip_comments_and_strings(block))
+    if not keyword:
+        return None
+    offset = keyword.end() - len("theorem")
+    lead = raw[:start].decode() + re.sub(r"[^\r\n]", " ", block[:offset])
+    line = lead.rfind("\n") + 1
+    tail = raw[stop:first].decode()
+    newline = tail.find("\n")
+    if lead[line:].strip() or newline < 0 or tail[:newline].strip():
+        return None
+    original = _verifier_source(lead + block[offset:] + raw[stop:].decode())
+    prefix = lead[:line] + tail[newline + 1:]
     body = raw[first:last].decode()
     removed = _verifier_source(prefix + body + raw[last:].decode())
     before = _verifier_source(prefix)
     through = _verifier_source(prefix + body)
     if not removed.startswith(through) or not through.startswith(before):
         return None
-    return removed, (len(before), len(through))
+    return original, removed, (len(before), len(through))
 
 
 def replay(source: str, upstream: str, name: str, statement: str, spec: dict) -> dict:
@@ -253,13 +268,13 @@ def replay(source: str, upstream: str, name: str, statement: str, spec: dict) ->
     variant = _ablation(source, upstream, edge)
     if variant is None:
         return {"verified": False, "contract_verdict": "unverified", "reason": "ambiguous declaration spans"}
-    ablated, bounds = variant
+    original, ablated, bounds = variant
     live = edge["direct"] and edge["live"]
     helper = _replace_dependency(source, upstream, name, edge["ranges"])
-    result = verifier.three_way_replay(_verifier_source(source), ablated,
+    result = verifier.three_way_replay(original, ablated,
                                        _verifier_source(header + " " + _ROUTINE),
-                                       declaration=name, command=lean_diagnostics.command(lean_command(), dep, bounds))
-    removed = lean_diagnostics.unpack(result["removed"] or {})
+                                       declaration=name, command=lean_command())
+    removed = lean_diagnostics.unpack(result["removed"] or {}, ablated, dep, bounds)
     routine = lean_diagnostics.unpack(result["replacement"] or {})
     lost_dep = removed.get("diagnostics", {}).get("lost_dependency") is True
     redo_src = header + " " + spec["redo_proof"] + "\n"

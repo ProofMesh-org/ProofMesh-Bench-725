@@ -260,7 +260,7 @@ class CorpusTests(unittest.TestCase):
 
     def test_real_lean_436_kernel_and_standard_axioms(self):
         cmd = verifier.detect_lean_command()
-        if not shutil.which(cmd[0]):
+        if cmd is None or not shutil.which(cmd[0]):
             self.skipTest("Lean executable unavailable")
         cli = [x for x in cmd if x != "--stdin"]
         version = subprocess.check_output([*cli, "--version"], text=True, timeout=20)

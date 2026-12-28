@@ -11,12 +11,26 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+_BRIDGE = str(Path(__file__).resolve().parents[1] / "pm-bridge")
+if _BRIDGE not in sys.path:
+    sys.path.insert(0, _BRIDGE)
+
+from client import PMBridgeClient, file_lock, sync_directory
+from local_contract import AXIOMS
+
+if __package__:
+    from .verifier import verify_host_leaf, verify_lean_source
+else:
+    from verifier import verify_host_leaf, verify_lean_source
+
+STANDARD_LEAN_AXIOMS = frozenset(AXIOMS)
 HANDOFF_SCHEMA = "proofmesh/research-handoff/v3"
 MAX_DELIVERY_CONTENT_BYTES = 65_536
 ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -26,6 +40,7 @@ DELIVERY_KINDS = (
     "barrier_report",
     "reusable_tool",
     "formal_certificate",
+    "leaf_proof",
 )
 
 CONDITIONALITY_VALUES = (
@@ -43,7 +58,6 @@ TRUST_STATES = (
     "verified",
     "refuted",
 )
-STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 DRAFTS_DIRNAME = "_drafts"
 
 KB_CATEGORIES = (
@@ -64,6 +78,7 @@ _DEFAULT_CATEGORY_BY_DELIVERY = {
     "barrier_report": "barriers",
     "reusable_tool": "tools",
     "formal_certificate": "lemmas",
+    "leaf_proof": "lemmas",
 }
 
 _KIND_BY_CATEGORY = {
@@ -117,6 +132,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        sync_directory(path.parent)
     except Exception:
         try:
             os.unlink(tmp)
@@ -167,6 +183,7 @@ class ResearchHandoff:
     tokens_used_by_task: int | None = None
     parent_ids: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+    proof_body: str = ""
 
     def __post_init__(self) -> None:
         self.validate()
@@ -187,6 +204,8 @@ class ResearchHandoff:
             raise ValueError("next_steps 必须为非空字符串列表")
         if self.delivery_kind not in DELIVERY_KINDS:
             raise ValueError(f"不支持的 delivery_kind：{self.delivery_kind!r}，允许 {DELIVERY_KINDS}")
+        if self.delivery_kind == "leaf_proof" and (not isinstance(self.proof_body, str) or not self.proof_body.strip()):
+            raise ValueError("lean4-proof 的 leaf_proof 交付必须包含非空 proof_body")
         if self.conditionality not in CONDITIONALITY_VALUES:
             raise ValueError(f"不支持的 conditionality：{self.conditionality!r}，允许 {CONDITIONALITY_VALUES}")
         if self.trust_state not in TRUST_STATES:
@@ -255,14 +274,21 @@ class ResearchHandoff:
             doc["id"] = entry_id
         if self.extra:
             doc["extra"] = self.extra
+        if self.delivery_kind == "leaf_proof":
+            # Host 从正文顶层读取证明体，命题与 import 白名单由工单 spec 锁定。
+            doc["proof_body"] = self.proof_body
         return doc
 
-    def to_pm_delivery_content(self, *, entry_id: str | None = None) -> tuple[str, str, str]:
+    def to_pm_delivery_content(
+        self, *, entry_id: str | None = None, category: str | None = None
+    ) -> tuple[str, str, str]:
         """生成 ProofMesh 交付正文（UTF-8 LF JSON，<=64 KiB）及摘要。
 
         返回 `(content_text, config_sha256, input_fingerprint)`。
         """
-        doc = self.to_dict(entry_id=entry_id)
+        if not self.created_at:
+            self.created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        doc = self.to_dict(entry_id=entry_id, category=category)
         text = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
         raw = text.encode("utf-8")
         if len(raw) > MAX_DELIVERY_CONTENT_BYTES:
@@ -272,6 +298,85 @@ class ResearchHandoff:
         cfg_sha = hashlib.sha256(_canonical_json_bytes(doc)).hexdigest()
         return text, cfg_sha, f"sha256:{cfg_sha}"
 
+    def prepare_pm_delivery(
+        self,
+        pm: PMBridgeClient,
+        *,
+        project_id: str,
+        work_id: str,
+        work_version: int,
+        lease_epoch: int,
+        request_id: str,
+        entry_id: str,
+        category: str | None = None,
+    ) -> dict[str, Any]:
+        """在 outbox 的请求键锁内冻结时间戳，重试时按原始交付内容逐项比对。"""
+
+        def encode(prior: dict[str, Any] | None) -> tuple[str, str, str]:
+            selected = category
+            if prior is not None:
+                frozen = json.loads(prior["payload"]["content"])
+                if not isinstance(frozen, dict) or not isinstance(frozen.get("created_at"), str):
+                    raise ValueError("outbox 中的交付缺少原始时间戳")
+                if not self.created_at:
+                    self.created_at = frozen["created_at"]
+                # #106 applied category overrides only when saving locally. Preserve
+                # the frozen wire bytes on replay. New outboxes bind the category.
+                if (
+                    not prior.get("generated_content")
+                    and category in KB_CATEGORIES
+                    and self.delivery_kind != "leaf_proof"
+                    and frozen.get("category") == _DEFAULT_CATEGORY_BY_DELIVERY[self.delivery_kind]
+                ):
+                    selected = frozen["category"]
+            return self.to_pm_delivery_content(entry_id=entry_id, category=selected)
+
+        return pm.prepare_delivery(
+            project_id=project_id,
+            work_id=work_id,
+            work_version=work_version,
+            lease_epoch=lease_epoch,
+            request_id=request_id,
+            kind=self.delivery_kind,
+            evidence_level=self.evidence_level,
+            encode=encode,
+        )
+
+    def submit_pm_delivery(
+        self,
+        pm: PMBridgeClient,
+        record: dict[str, Any],
+        kb_v3_root: str | Path | None,
+    ) -> tuple[dict[str, Any], Path | None]:
+        """Serialize competing claims on one local ID, including the Host commit."""
+        if pm.dry_run or kb_v3_root is None:
+            return pm.submit_delivery(record), None
+
+        root = Path(kb_v3_root)
+        doc = json.loads(record["payload"]["content"])
+        entry_id = doc["id"]
+        with _entry_lock(root, entry_id):
+            # Avoid committing an unrelated delivery that could never own this draft.
+            prior = _existing_entry(root, entry_id)
+            if prior:
+                previous = _read(prior).get("pm_delivery_receipt", {})
+                expected = {
+                    "project_id": record["project_id"],
+                    "work_id": record["work_id"],
+                    "request_id": record["request_id"],
+                    "version": record["payload"]["work_version"],
+                    "lease_epoch": record["payload"]["lease_epoch"],
+                    "content_sha256": record["expected_content_sha256"],
+                }
+                if any(previous.get(k) != v for k, v in expected.items()):
+                    raise ValueError("entry_id 已绑定其他交付")
+            receipt = pm.submit_delivery(record)
+            if prior:
+                _check_owner(previous, receipt)
+                # A retry after review must not resurrect the draft or erase a revision note.
+                return receipt, prior if prior.parent.name == DRAFTS_DIRNAME else None
+            return receipt, _save_draft_locked(root, doc, receipt)
+
     def to_pm_knowledge_entry(self, entry_id: str, *, category: str | None = None) -> dict[str, Any]:
         """生成可直接提交到 ProofMesh `/api/v4/projects/{p}/knowledge` 的条目载荷。"""
         _validate_entry_id(entry_id)
@@ -279,7 +384,7 @@ class ResearchHandoff:
         body_text = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
         if len(body_text.encode("utf-8")) > MAX_DELIVERY_CONTENT_BYTES:
             raise ValueError("知识条目正文超过 64 KiB 上限")
-        tags = list(dict.fromkeys([*doc["tags"], doc["conditionality"], doc["delivery_kind"]]))[:32]
+        tags = list(dict.fromkeys([*doc["tags"], doc["conditionality"], doc["delivery_kind"]]))
         metadata = {
             "schema": HANDOFF_SCHEMA,
             "conditionality": doc["conditionality"],
@@ -312,19 +417,16 @@ class ResearchHandoff:
     ) -> Path:
         """原子落盘未复核草稿至 `kb/v3/_drafts/<entry_id>.json`（绝不进入正式检索索引）。"""
         _validate_entry_id(entry_id)
-        cat = category or _DEFAULT_CATEGORY_BY_DELIVERY[self.delivery_kind]
-        if cat not in KB_CATEGORIES:
-            raise ValueError(f"未知 kb/v3 分类：{cat!r}")
-        # 草稿强制锁定 draft / unverified，防止 Agent 自授可信等级。
-        doc = self.to_dict(entry_id=entry_id, category=cat)
-        doc["trust_state"] = "draft"
-        doc["verification_status"] = "unverified"
-        if delivery_receipt is not None:
-            doc["pm_delivery_receipt"] = delivery_receipt
-        target = Path(kb_v3_root) / DRAFTS_DIRNAME / f"{entry_id}.json"
-        raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
-        _atomic_write_bytes(target, raw)
-        return target
+        root = Path(kb_v3_root)
+        doc = self.to_dict(entry_id=entry_id, category=category)
+        with _entry_lock(root, entry_id):
+            prior = _existing_entry(root, entry_id)
+            if prior:
+                if prior.parent.name != DRAFTS_DIRNAME or delivery_receipt is None:
+                    raise ValueError("entry_id 已有草稿或正式记录")
+                _check_owner(_read(prior).get("pm_delivery_receipt", {}), delivery_receipt)
+                return prior
+            return _save_draft_locked(root, doc, delivery_receipt)
 
     def save_to_kb_v3(
         self,
@@ -339,21 +441,252 @@ class ResearchHandoff:
         if cat not in KB_CATEGORIES:
             raise ValueError(f"未知 kb/v3 分类：{cat!r}")
         doc = self.to_dict(entry_id=entry_id, category=cat)
-        target = Path(kb_v3_root) / cat / f"{entry_id}.json"
-        raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
-        _atomic_write_bytes(target, raw)
-        return target
+        if "verified" in (doc["trust_state"], doc["verification_status"]):
+            raise ValueError("verified 必须经过受信 Host 和独立内核核验")
+        root = Path(kb_v3_root)
+        with _entry_lock(root, entry_id):
+            prior = _existing_entry(root, entry_id)
+            if prior and (prior.parent.name == DRAFTS_DIRNAME or "pm_delivery_receipt" in _read(prior)):
+                raise ValueError("禁止覆盖已有草稿或 PM 晋级记录")
+            target = root / cat / f"{entry_id}.json"
+            _write(target, doc)
+            return target
 
 
-def _is_valid_lean_verified_receipt(lean_receipt: dict[str, Any] | None) -> bool:
-    if not isinstance(lean_receipt, dict):
+def _entry_lock(root: Path, entry_id: str):
+    _validate_entry_id(entry_id)
+    return file_lock(root / DRAFTS_DIRNAME / "_locks" / f"{entry_id}.lock")
+
+
+def _read(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_bytes())
+
+
+def _write(path: Path, doc: dict[str, Any]) -> None:
+    data = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    _atomic_write_bytes(path, data.encode("utf-8"))
+
+
+def _existing_entry(root: Path, entry_id: str) -> Path | None:
+    # A published record also handles a crash between publication and draft removal.
+    for category in (*KB_CATEGORIES, DRAFTS_DIRNAME):
+        path = root / category / f"{entry_id}.json"
+        if path.is_file():
+            return path
+    return None
+
+
+def _check_owner(previous: dict[str, Any], receipt: dict[str, Any]) -> None:
+    keys = ("project_id", "delivery_id", "version", "content_sha256")
+    if any(not previous.get(k) or previous[k] != receipt.get(k) for k in keys):
+        raise ValueError("entry_id 已绑定其他交付")
+
+
+def _save_draft_locked(root: Path, doc: dict[str, Any], receipt: dict[str, Any] | None) -> Path:
+    target = root / DRAFTS_DIRNAME / f"{doc['id']}.json"
+    draft = dict(doc, trust_state="draft", verification_status="unverified", _pm_draft_format=2)
+    if receipt is not None:
+        if receipt.get("dry_run"):
+            raise ValueError("禁止保存 dry-run 回执")
+        draft["pm_delivery_receipt"] = receipt
+    _write(target, draft)
+    return target
+
+
+def _bound_original(
+    doc: dict[str, Any],
+    entry_id: str,
+    delivery: dict[str, Any],
+    author_id: str,
+    version: int,
+) -> dict[str, Any]:
+    """Reconstruct the original from the exact Host bytes, never from local edits."""
+    receipt = doc.get("pm_delivery_receipt", {})
+    keys = (
+        "project_id",
+        "work_id",
+        "delivery_id",
+        "version",
+        "author_id",
+        "content_sha256",
+        "bench_id",
+        "manifest_version",
+        "request_id",
+        "lease_epoch",
+    )
+    expected = {k: delivery[k] for k in keys}
+    expected["work_version"] = version
+    if (
+        delivery["author_id"] != author_id
+        or delivery["version"] != version
+        or _canonical_json_bytes(receipt) != _canonical_json_bytes(expected)
+        or hashlib.sha256(delivery["content"].encode("utf-8")).hexdigest() != delivery["content_sha256"]
+    ):
+        raise ValueError("草稿交付回执与待复核交付不一致")
+    original = json.loads(delivery["content"])
+    if (
+        original.get("schema") != HANDOFF_SCHEMA
+        or original.get("id") != entry_id
+        or original.get("author_id") not in ("", author_id)
+        or original.get("trust_state") != "draft"
+        or original.get("verification_status") != "unverified"
+        or original.get("category") not in KB_CATEGORIES
+        or original.get("kind") != _KIND_BY_CATEGORY[original["category"]]
+    ):
+        raise ValueError("草稿编号、类别、状态或作者与待复核交付不一致")
+    return dict(original, pm_delivery_receipt=receipt)
+
+
+def _legacy_matches(local: dict[str, Any], original: dict[str, Any]) -> bool:
+    """#106 serialized the default category and read the UTC clock twice."""
+    kind = original["delivery_kind"]
+    if (
+        kind == "leaf_proof"
+        or original["category"] != _DEFAULT_CATEGORY_BY_DELIVERY.get(kind)
+        or local.get("category") not in KB_CATEGORIES
+        or local.get("kind") != _KIND_BY_CATEGORY[local["category"]]
+    ):
         return False
-    if lean_receipt.get("status") != "kernel_checked":
-        return False
-    axioms = lean_receipt.get("axioms")
-    if not isinstance(axioms, list):
-        return False
-    return all(isinstance(ax, str) and ax in STANDARD_LEAN_AXIOMS for ax in axioms)
+    if local.get("created_at") != original["created_at"]:
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        try:
+            times = [datetime.strptime(d["created_at"], fmt) for d in (original, local)]
+        except (KeyError, TypeError, ValueError):
+            return False
+        if any(t.strftime(fmt) != d["created_at"] for t, d in zip(times, (original, local))):
+            return False
+        if (times[1] - times[0]).total_seconds() != 1:
+            return False
+    fixed = dict(local, **{k: original[k] for k in ("category", "kind", "created_at")})
+    return _canonical_json_bytes(fixed) == _canonical_json_bytes(original)
+
+
+def _check_draft_locked(
+    path: Path,
+    entry_id: str,
+    delivery: dict[str, Any],
+    author_id: str,
+    version: int,
+) -> dict[str, Any]:
+    draft = _read(path)
+    original = _bound_original(draft, entry_id, delivery, author_id, version)
+    body = dict(draft)
+    legacy = "_pm_draft_format" not in body
+    if not legacy and body.pop("_pm_draft_format") != 2:
+        raise ValueError("未知草稿格式")
+    if body.get("verification_status") == "needs_revision":
+        previous = body.pop("review", {})
+        if (
+            delivery.get("review_status") != "needs_revision"
+            or previous.get("decision") != "needs_revision"
+            or previous.get("reviewer_id") != delivery.get("reviewer_id")
+        ):
+            raise ValueError("草稿退修状态与 Host 不一致")
+        body["verification_status"] = "unverified"
+    if _canonical_json_bytes(body) != _canonical_json_bytes(original):
+        if not legacy or not _legacy_matches(body, original):
+            raise ValueError("草稿正文与待复核交付不一致")
+        # Discard both legacy differences. Only the Host's body may be promoted.
+        draft = dict(original, _pm_draft_format=2)
+        _write(path, draft)
+    return draft
+
+
+def check_pm_draft(
+    root: Path,
+    entry_id: str,
+    delivery: dict[str, Any],
+    author_id: str,
+    version: int,
+) -> dict[str, Any]:
+    with _entry_lock(root, entry_id):
+        return _check_draft_locked(
+            root / DRAFTS_DIRNAME / f"{entry_id}.json",
+            entry_id,
+            delivery,
+            author_id,
+            version,
+        )
+
+
+def _is_valid_lean_verified_receipt(receipt: Any) -> bool:
+    """Structural check for the corpus auditor. Never authorize caller-supplied JSON."""
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("status") == "kernel_checked"
+        and receipt.get("exit_code") == 0
+        and isinstance(receipt.get("axioms"), list)
+        and all(isinstance(ax, str) and ax in STANDARD_LEAN_AXIOMS for ax in receipt["axioms"])
+        and isinstance(receipt.get("source_sha256"), str)
+        and re.fullmatch("[0-9a-f]{64}", receipt["source_sha256"]) is not None
+        and isinstance(receipt.get("declaration"), str)
+        and bool(receipt["declaration"].strip())
+    )
+
+
+def _review_document(
+    draft: dict[str, Any],
+    decision: str,
+    reviewer_id: str,
+    author_id: str,
+    note: str,
+    statement_false: bool,
+    kernel: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not reviewer_id or not author_id or reviewer_id == author_id:
+        raise ValueError("禁止作者自审晋级（reviewer_id == author_id）")
+    if (
+        draft.get("author_id") not in ("", author_id)
+        or draft.get("pm_delivery_receipt", {}).get("author_id", author_id) != author_id
+    ):
+        raise ValueError("复核作者与草稿不匹配")
+    if decision not in ("accepted", "needs_revision") or type(statement_false) is not bool:
+        raise ValueError("非法复核决定或 statement_false 标志")
+    if statement_false and decision != "needs_revision":
+        raise ValueError("statement_false 必须配合 needs_revision")
+    doc = dict(draft)
+    review = {
+        "reviewer_id": reviewer_id,
+        "author_id": author_id,
+        "decision": decision,
+        "note": note,
+        "statement_false": statement_false,
+    }
+    doc["review"] = review
+    if decision == "needs_revision" and not statement_false:
+        doc.update(trust_state="draft", verification_status="needs_revision")
+        return doc
+    doc.pop("_pm_draft_format", None)
+    if decision == "needs_revision":
+        doc.update(conditionality="refuted", kind="barrier", category="barriers")
+        state = "refuted"
+    elif _is_valid_lean_verified_receipt(kernel):
+        review["lean_receipt"] = kernel
+        state = "verified"
+    else:
+        state = "reviewed"
+    doc.update(trust_state=state, verification_status=state)
+    return doc
+
+
+def _commit_review_locked(root: Path, entry_id: str, doc: dict[str, Any], draft: dict[str, Any]) -> Path:
+    path = root / DRAFTS_DIRNAME / f"{entry_id}.json"
+    if _canonical_json_bytes(_read(path)) != _canonical_json_bytes(draft):
+        raise ValueError("复核期间草稿发生变化，拒绝晋级")
+    doc["review"]["reviewed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if doc["trust_state"] == "draft":
+        _write(path, doc)
+        return path
+    if doc["category"] not in KB_CATEGORIES or _existing_entry(root, entry_id) != path:
+        raise ValueError("禁止覆盖已晋级的记录")
+    target = root / doc["category"] / path.name
+    # The promoted JSON itself is the durable recovery record. Both PM receipts
+    # are saved atomically before removing the draft or attempting /knowledge.
+    _write(target, doc)
+    if _canonical_json_bytes(_read(path)) == _canonical_json_bytes(draft):
+        path.unlink()
+        sync_directory(path.parent)
+    return target
 
 
 def promote_draft_to_kb_v3(
@@ -367,76 +700,128 @@ def promote_draft_to_kb_v3(
     statement_false: bool = False,
     lean_receipt: dict[str, Any] | None = None,
     review_receipt: dict[str, Any] | None = None,
+    expected_draft: dict[str, Any] | None = None,
+    lean_artifact: tuple[str, bytes, str] | None = None,
+    lean_command: list[str] | None = None,
 ) -> Path:
-    """将 `_drafts/<entry_id>.json` 经可信非作者复核晋级写入正式 `kb/v3/`（或保留草稿待退修）。
-
-    - `reviewer_id == author_id` 一律拒绝；
-    - `accepted` + 合法标准公理 Lean `kernel_checked` 回执 → `trust_state="verified"`；
-    - `accepted`（无 Lean 内核回执） → `trust_state="reviewed"`；
-    - `needs_revision` + `statement_false=True` → `trust_state="refuted"` 并落盘 `barriers/` 作避坑资料；
-    - 普通 `needs_revision` → 留在 `_drafts/` 并记录退修意见，不进入正式 `kb/v3/`。
-    """
-    _validate_entry_id(entry_id)
-    if reviewer_id == author_id:
-        raise ValueError("禁止作者自审晋级（reviewer_id == author_id）")
-    if decision not in ("accepted", "needs_revision"):
-        raise ValueError(f"不支持的复核决定：{decision!r}")
-
+    """Offline custodian review. Recheck the bound file, never trust reviewer JSON."""
     root = Path(kb_v3_root)
-    draft_path = root / DRAFTS_DIRNAME / f"{entry_id}.json"
-    if not draft_path.is_file():
-        raise FileNotFoundError(f"草稿不存在：{draft_path}")
+    with _entry_lock(root, entry_id):
+        draft = _read(root / DRAFTS_DIRNAME / f"{entry_id}.json")
+        kernel = None
+        if lean_artifact is not None:
+            # Only M4's local custody path uses this option. PM drafts must go
+            # through review_pm_handoff and the trusted Host L1 gate instead.
+            path, raw, declaration = lean_artifact
+            sha = hashlib.sha256(raw).hexdigest()
+            if (
+                "pm_delivery_receipt" in draft
+                or draft["delivery_kind"] == "leaf_proof"
+                or decision != "accepted"
+                or path not in draft["artifact_paths"]
+                or draft["artifact_hashes"].get(path) != sha
+                or not path.endswith(".lean")
+            ):
+                raise ValueError("Lean artifact is not bound to this offline draft")
+            result = verify_lean_source(raw.decode("utf-8"), declaration=declaration, command=lean_command)
+            result.pop("command", None)
+            kernel = dict(result, source_sha256=sha, source_path=path)
+        doc = _review_document(draft, decision, reviewer_id, author_id, review_note, statement_false, kernel)
+        if review_receipt is not None:
+            bound = draft.get("pm_delivery_receipt")
+            if bound and any(review_receipt.get(k) != bound[k] for k in ("delivery_id", "version")):
+                raise ValueError("复核回执与草稿交付版本不一致")
+            doc["review"]["pm_review_receipt"] = review_receipt
+        return _commit_review_locked(root, entry_id, doc, expected_draft if expected_draft is not None else draft)
 
-    doc = json.loads(draft_path.read_text(encoding="utf-8"))
-    review_meta: dict[str, Any] = {
-        "reviewer_id": reviewer_id,
-        "author_id": author_id,
-        "decision": decision,
-        "note": review_note,
-        "statement_false": bool(statement_false),
-        "reviewed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    if review_receipt is not None:
-        review_meta["pm_review_receipt"] = review_receipt
-    if lean_receipt is not None:
-        review_meta["lean_receipt"] = lean_receipt
-    doc["review"] = review_meta
 
-    if decision == "needs_revision" and not statement_false:
-        doc["trust_state"] = "draft"
-        doc["verification_status"] = "needs_revision"
-        raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
-        _atomic_write_bytes(draft_path, raw)
-        return draft_path
-
-    if decision == "needs_revision" and statement_false:
-        doc["trust_state"] = "refuted"
-        doc["verification_status"] = "refuted"
-        doc["conditionality"] = "refuted"
-        doc["kind"] = "barrier"
-        doc["category"] = "barriers"
-        target = root / "barriers" / f"{entry_id}.json"
-    else:
-        cat = str(doc.get("category") or _DEFAULT_CATEGORY_BY_DELIVERY.get(str(doc.get("delivery_kind")), "handoffs"))
-        if cat not in KB_CATEGORIES:
-            cat = "handoffs"
-        doc["category"] = cat
-        doc["kind"] = _KIND_BY_CATEGORY[cat]
-        if _is_valid_lean_verified_receipt(lean_receipt):
-            doc["trust_state"] = "verified"
-            doc["verification_status"] = "verified"
+def review_pm_handoff(
+    pm: PMBridgeClient,
+    root: Path,
+    entry_id: str,
+    *,
+    project_id: str,
+    delivery_id: str,
+    version: int,
+    decision: str,
+    note: str,
+    reviewer_id: str,
+    author_id: str,
+    statement_false: bool,
+    sync_knowledge: bool,
+    lean_command: list[str] | None,
+) -> dict[str, Any]:
+    """Check, review and durably promote one entry. A failed sync can be replayed."""
+    with _entry_lock(root, entry_id):
+        delivery = pm.get_delivery(project_id, delivery_id)
+        if delivery["project_id"] != project_id or delivery["delivery_id"] != delivery_id:
+            raise ValueError("PM 交付请求与响应不一致")
+        path = _existing_entry(root, entry_id)
+        if path is None:
+            raise FileNotFoundError(f"草稿不存在：{entry_id}")
+        saved = _read(path) if path.parent.name != DRAFTS_DIRNAME else None
+        if saved is not None:
+            draft = _bound_original(saved, entry_id, delivery, author_id, version)
         else:
-            doc["trust_state"] = "reviewed"
-            doc["verification_status"] = "reviewed"
-        target = root / cat / f"{entry_id}.json"
+            draft = _check_draft_locked(path, entry_id, delivery, author_id, version)
 
-    raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    _atomic_write_bytes(target, raw)
-    try:
-        draft_path.unlink()
-    except OSError:
-        pass
-    return target
+        # A replay must reproduce the published state, never silently upgrade it.
+        kernel = None
+        if decision == "accepted" and (saved is None or saved["trust_state"] == "verified"):
+            kernel = verify_host_leaf(pm, delivery, command=lean_command)
+        doc = _review_document(draft, decision, reviewer_id, author_id, note, statement_false, kernel)
+        if saved is not None:
+            previous = saved["review"]
+            if (
+                any(
+                    previous.get(k) != doc["review"][k]
+                    for k in ("reviewer_id", "author_id", "decision", "note", "statement_false")
+                )
+                or delivery.get("review_status") != decision
+                or delivery.get("reviewer_id") != reviewer_id
+                or _canonical_json_bytes(dict(saved, review=None)) != _canonical_json_bytes(dict(doc, review=None))
+                or path.parent.name != doc["category"]
+            ):
+                raise ValueError("晋级记录与本次复核不匹配")
+
+        knowledge = None
+        if sync_knowledge and doc["trust_state"] != "draft":
+            entry = handoff_from_dict(doc, allow_trusted_state=True).to_pm_knowledge_entry(
+                entry_id,
+                category=doc["category"],
+            )
+            knowledge = pm.prepare_knowledge(project_id=project_id, **entry)
+
+        # Host replay reauthenticates the reviewer and requires the same version,
+        # decision and note. It never creates a second review event.
+        receipt = pm.review_delivery(
+            project_id=project_id,
+            delivery_id=delivery_id,
+            version=version,
+            decision=decision,
+            note=note,
+            reviewer_id=reviewer_id,
+            author_id=author_id,
+            statement_false=statement_false,
+        )
+        if (
+            receipt.get("delivery_id") != delivery_id
+            or receipt.get("version") != version
+            or receipt.get("reviewer_id") != reviewer_id
+            or receipt.get("review_status") != decision
+        ):
+            raise ValueError("PM 复核回执不匹配，拒绝晋级")
+        if saved is not None:
+            if saved["review"].get("pm_review_receipt") != receipt:
+                raise ValueError("PM 重放回执与晋级记录不匹配")
+        else:
+            doc["review"]["pm_review_receipt"] = receipt
+            path = _commit_review_locked(root, entry_id, doc, draft)
+
+    result = dict(receipt, promoted_path=str(path))
+    if knowledge is not None:
+        result["knowledge_receipt"] = pm.record_knowledge(project_id=project_id, **knowledge)
+    return result
 
 
 def handoff_from_dict(data: dict[str, Any], *, allow_trusted_state: bool = False) -> ResearchHandoff:
@@ -480,4 +865,5 @@ def handoff_from_dict(data: dict[str, Any], *, allow_trusted_state: bool = False
         tokens_used_by_task=data.get("tokens_used_by_task"),
         parent_ids=list(data.get("parent_ids") or []),
         extra=dict(data.get("extra") or {}),
+        proof_body=data.get("proof_body", ""),
     )
