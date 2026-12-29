@@ -71,6 +71,8 @@ HEADING = re.compile(
 )
 FENCE = re.compile(r"^\s*(\x60{3,}|~{3,})\s*(?:ya?ml|toml|ini|metadata)\s*$", re.I)
 JSON_START = re.compile(r'\{(?=\s*")')
+RENDER_MARKERS = ("experimentarm", "armlabel", "armassignment", "gitignore", "gitattributes",
+                  "tokensusedbytask", "wallclockms", "pm1227", "pmatlas", "kbv3", "truststate")
 
 
 def _content(value):
@@ -130,6 +132,39 @@ def _visible_lines(text: str):
     require(fence is None, "unterminated metadata block")
 
 
+def _render_issues(text: str) -> int:
+    """Count fingerprints that can arise after separate sections are joined."""
+    issues = 0
+    for value in decoded_forms(text):
+        body = " ".join(value.casefold().split())
+        compact = re.sub(r"[\W_]+", "", body)
+        issues += int(_arm_field(value))
+        issues += sum(compact.count(marker) for marker in RENDER_MARKERS)
+        issues += len(FINGERPRINT.findall(body)) + len(METADATA.findall(body))
+        issues += sum(1 for line in value.splitlines() if HEADING.search(line) or TRACE.search(line))
+    return issues
+
+
+def _drop_joined_fingerprints(text: str) -> str:
+    """Remove metadata fragments that only become a fingerprint across lines."""
+    lines = text.splitlines()
+    while lines:
+        current = "\n".join(lines)
+        before = _render_issues(current)
+        if before == 0:
+            return current
+        best_index, best_gain = None, 0
+        for index in range(len(lines)):
+            candidate = "\n".join(lines[:index] + lines[index + 1:])
+            gain = before - _render_issues(candidate)
+            if gain > best_gain:
+                best_index, best_gain = index, gain
+        if best_index is None:
+            return current
+        del lines[best_index]
+    return ""
+
+
 def _identities(events: dict) -> re.Pattern:
     ids = set()
     for rows in events.values():
@@ -150,6 +185,11 @@ def scrub(value: str, identities: re.Pattern | None = None) -> str:
         if line.strip().startswith(("```", "~~~")):
             continue
         original = line
+        # _audit_rendered checks decoded compatibility forms.  Apply the same
+        # decision before emitting a line so a full-width or otherwise
+        # normalized fingerprint cannot reappear after scrubbing.
+        if any(FINGERPRINT.search(decoded) for decoded in decoded_forms(line)):
+            continue
         line = HEADING.sub("", line)
         line = FINGERPRINT.sub("", line)
         if identities:
@@ -157,7 +197,7 @@ def scrub(value: str, identities: re.Pattern | None = None) -> str:
         line = re.sub(r"^\s*#+\s+", "", line).rstrip()
         if any(c.isalnum() for c in line) or (original == line and line.strip()):
             output.append(line)
-    return "\n".join(output)
+    return _drop_joined_fingerprints("\n".join(output))
 
 
 def _project(root: Path, rows: list[dict], identities: re.Pattern) -> tuple[dict, str]:
@@ -173,12 +213,18 @@ def _project(root: Path, rows: list[dict], identities: re.Pattern) -> tuple[dict
                 section = scrub(part, identities)
                 if section:
                     sections.append(section)
-                    masked.append(_location_view(section) if path.suffix == ".lean" else section)
-        body = "\n\n".join(sections)
+                    masked.append(_location_view(section) if path.suffix.lower() == ".lean" else section)
+        # Scrub once more after joining.  Metadata can be split across JSON
+        # values or Markdown/Lean file boundaries, and the rendered packet is
+        # the security boundary checked by _audit_rendered.
+        body = scrub("\n\n".join(sections), identities)
+        masked_body = scrub("\n\n".join(masked), identities)
         require(body or row["truncated"], "projection empty after scrubbing")
         work.append(body)
-        views.append("\n\n".join(masked))
-    submission = {"problem": (root / "frozen/problem.md").read_text("utf-8"), "work": work}
+        views.append(masked_body)
+    problem = scrub((root / "frozen/problem.md").read_text("utf-8"), identities)
+    require(problem, "projection problem empty after scrubbing")
+    submission = {"problem": problem, "work": work}
     return submission, canonical_bytes(dict(submission, work=views)).decode() + "\n"
 
 
@@ -187,9 +233,7 @@ def _audit_rendered(text: str, *, work: bool) -> None:
     for value in decoded_forms(text):
         body = " ".join(value.casefold().split())
         compact = re.sub(r"[\W_]+", "", body)
-        markers = ("experimentarm", "armlabel", "armassignment", "gitignore", "gitattributes",
-                   "tokensusedbytask", "wallclockms", "pm1227", "pmatlas", "kbv3", "truststate")
-        require(not _arm_field(value) and not any(marker in compact for marker in markers)
+        require(not _arm_field(value) and not any(marker in compact for marker in RENDER_MARKERS)
                 and not FINGERPRINT.search(body) and not METADATA.search(body)
                 and not any(HEADING.search(line) or TRACE.search(line) for line in value.splitlines()),
                 "arm/tool fingerprint in reviewer packet")
@@ -226,6 +270,12 @@ def audit_packets(directory: Path, terms: list[str], count: int,
         for index, s in enumerate([submission["problem"], *submission["work"]]):
             require(isinstance(s, str), "text-only packets required")
             _audit_rendered(s, work=index > 0)
+        # A fingerprint can be split between adjacent work elements. Audit the
+        # ordered work stream both as a normal rendered stream and as an
+        # unseparated stream so the boundary itself cannot hide a marker.
+        work = submission["work"]
+        _audit_rendered("\n".join(work), work=True)
+        _audit_rendered("".join(work), work=True)
         require(not identities or not any(identities.search(s) for s in submission["work"]),
                 "worker identity in reviewer packet")
     return {"leak_audit_passed": True, "artifact_hashes": hashes}
