@@ -13,7 +13,7 @@ from benchmarks.blind.blindlib.canonical import canonical_bytes, digest_obj, loa
 from benchmarks.blind.blindlib.seal import assert_not_in_git
 
 from .leakcheck import deny_terms, files, scan_json, scan_text, scan_tree
-from .schema import (ARMS, GRACE_MINUTES, SCHEMA, TARGETS, now, require,
+from .schema import (ARMS, GRACE_MINUTES, SCHEMA, TARGETS, TOKEN_FIELDS, now, require,
                      validate_eval, validate_plan)
 
 
@@ -115,6 +115,9 @@ def freeze_run(root: Path, plan: dict, problem: str, kb: Path, evaluation: dict,
             p.chmod(0o400)
         receipt = dict(plan, schema=SCHEMA, arms=list(ARMS), synthetic=synthetic, created_at=now(),
                        grace_minutes=GRACE_MINUTES, targets=TARGETS, guard_sha256=digest_obj(terms),
+                       observability=dict(source_schema="structured-source/v1", claim_schema="structured-claim/v1",
+                                          atlas_query_audit="atlas_query_audit.jsonl",
+                                          token_telemetry_fields=list(TOKEN_FIELDS), heartbeat_blocked_alert=True),
                        artifact_hashes=inventory(frozen))
         commit(tmp / "manifest.json", receipt)
     return receipt
