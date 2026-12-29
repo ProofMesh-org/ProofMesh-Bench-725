@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -18,6 +19,8 @@ LEAN = Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"
 
 
 def lean_command() -> list[str]:
+    if not os.environ.get("LEAN_COMMAND", "").strip():
+        raise unittest.SkipTest("LEAN_COMMAND is not configured")
     if not LEAN.is_file():
         raise unittest.SkipTest("Lean 4.36.0 is not installed")
     return [str(LEAN), "--stdin"]
@@ -80,14 +83,17 @@ theorem real : True := True.intro
             f"theorem theorem_{i} : True := True.intro\n#print axioms theorem_{i}"
             for i in range(24)
         ) + "\n"
+        over = lean.audit_source(source, tuple(f"theorem_{i}" for i in range(5)), max_targets=2)
+        self.assertEqual(over["status"], "unverified")
+        self.assertEqual(over["reason"], "audit_target_budget_exceeded")
+
+        # The batch proof itself requires the real Lean toolchain. Keep the
+        # pure-Python budget assertion above runnable in CI images without it.
+        lean_command()
         result = lean.audit_source(source, ("theorem_0",), timeout=60.0)
         self.assertTrue(lean.checked_lean(result), result)
         self.assertEqual(result["declaration_count"], 24)
         self.assertLess(result["duration_ms"], 60_000)
-
-        over = lean.audit_source(source, tuple(f"theorem_{i}" for i in range(5)), max_targets=2)
-        self.assertEqual(over["status"], "unverified")
-        self.assertEqual(over["reason"], "audit_target_budget_exceeded")
 
     def test_compile_failure_never_has_a_none_reason(self):
         source = "theorem broken : True := by\n  exact doesNotExist\n"
