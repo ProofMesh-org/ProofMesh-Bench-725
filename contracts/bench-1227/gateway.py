@@ -80,6 +80,7 @@ _WRITE_TOOLS = frozenset(
     {
         "pm1227_blackboard_claim",
         "pm1227_blackboard_release",
+        "pm1227_blackboard_renew",
         "pm1227_blackboard_post",
         "pm1227_blackboard_review",
         "pm1227_blackboard_curate",
@@ -398,7 +399,8 @@ class GitSyncWorker:
 
 
 def _aggregate_telemetry(path: Path, max_lines: int = 2000) -> dict[str, Any]:
-    total_calls = 0
+    total_calls = missing = total_retries = timed_calls = 0
+    duration_sum = 0.0
     error_calls = 0
     in_tokens = 0
     out_tokens = 0
@@ -408,15 +410,31 @@ def _aggregate_telemetry(path: Path, max_lines: int = 2000) -> dict[str, Any]:
     recent: list[dict[str, Any]] = []
 
     if path.is_file():
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        total_calls = len(lines)
-        for raw in lines[-max_lines:]:
-            if not raw.strip():
-                continue
-            try:
-                ev = json.loads(raw)
-            except Exception:
-                continue
+        # 全量分母只统计可解析的调用，模型/工具明细沿用最近 max_lines 条的窗口。
+        window: deque[dict[str, Any]] = deque(maxlen=max_lines)
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for raw in stream:
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or not ev.get("tool"):
+                    continue
+                total_calls += 1
+                present = ev.get("token_headers_present")
+                if present is None:  # 兼容旧版 JSONL
+                    present = ev.get("input_tokens") is not None and ev.get("output_tokens") is not None
+                if not present:
+                    missing += 1
+                duration = ev.get("duration_ms")
+                if isinstance(duration, (int, float)) and duration >= 0:
+                    duration_sum += duration
+                    timed_calls += 1
+                retries = ev.get("retry_count")
+                if type(retries) is int and retries >= 0:
+                    total_retries += retries
+                window.append(ev)
+        for ev in window:
             tool = str(ev.get("tool") or "unknown")
             by_tool[tool] = by_tool.get(tool, 0) + 1
             if not ev.get("ok", True):
@@ -440,6 +458,7 @@ def _aggregate_telemetry(path: Path, max_lines: int = 2000) -> dict[str, Any]:
                     "tool": tool,
                     "ok": bool(ev.get("ok", True)),
                     "duration_ms": ev.get("duration_ms"),
+                    "retry_count": ev.get("retry_count", 0),
                     "agent_id": agent or None,
                     "model_id": model or None,
                 }
@@ -447,6 +466,10 @@ def _aggregate_telemetry(path: Path, max_lines: int = 2000) -> dict[str, Any]:
 
     return {
         "total_calls": total_calls,
+        "token_telemetry_mode": "reference_only",
+        "token_header_missing_rate": missing / total_calls if total_calls else 0.0,
+        "avg_duration_ms": round(duration_sum / timed_calls, 3) if timed_calls else 0.0,
+        "total_retries": total_retries,
         "error_calls": error_calls,
         "input_tokens": in_tokens,
         "output_tokens": out_tokens,
@@ -479,6 +502,13 @@ def _check_and_bind_identity(
         if supplied and supplied != agent_id:
             return args, f"禁止冒名执行 curate（令牌归属 {agent_id}，请求 editor_id={supplied}）"
         args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_blackboard_renew":
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, "仅当前认领者可以续租"
+        args["agent_id"] = agent_id
         return args, None
 
     if tool_name == "pm1227_blackboard_claim":
@@ -563,6 +593,7 @@ MONITOR_HTML = """<!doctype html>
 </header>
 <main>
   <section class="grid" id="kpis"></section>
+  <section class="card" id="alerts" hidden></section>
   <section class="two">
     <div class="card">
       <h2>悬赏看板（Open / Claimed）</h2>
@@ -575,7 +606,7 @@ MONITOR_HTML = """<!doctype html>
   </section>
   <section class="two">
     <div class="card">
-      <h2>模型调用与 Token 计量</h2>
+      <h2>最近 2000 次调用 · Token 自报参考值（reference_only，禁止跨模型成本排名）</h2>
       <table><thead><tr><th>模型</th><th>调用</th><th>输入 Token</th><th>输出 Token</th></tr></thead><tbody id="models"></tbody></table>
     </div>
     <div class="card">
@@ -617,13 +648,21 @@ async function tick() {
       ['已复核 reviewed', ts.reviewed || 0],
       ['死路墓碑 refuted', ts.refuted || 0],
       ['待审草稿', ov.draft_queue_count || 0],
+      ['HQ 证据预警', ov.hq_alert_count || 0],
       ['开放/已认领悬赏', (ov.open_bounties || []).length + ' / ' + (ov.claimed_bounties_count || 0)],
       ['可回收过期租约', ov.expired_reclaimable_count || 0],
-      ['总 Token / 调用', (tel.total_tokens || 0) + ' / ' + (tel.total_calls || 0)],
+      ['总调用', tel.total_calls || 0],
+      ['Token 头缺失率', ((tel.token_header_missing_rate || 0) * 100).toFixed(1) + '%'],
+      ['平均耗时 (ms)', tel.avg_duration_ms || 0],
+      ['累计重试', tel.total_retries || 0],
     ];
     document.getElementById('kpis').innerHTML = kpis.map(([l,v]) =>
       `<div class="card"><div class="label">${esc(l)}</div><div class="kpi">${esc(v)}</div></div>`
     ).join('');
+
+    const alerts = document.getElementById('alerts');
+    alerts.hidden = !ov.hq_alert_count;
+    alerts.textContent = 'HQ · ' + (ov.hq_alerts || []).map(x => x.entry_id + ' (' + x.reason + ')').join(' · ');
 
     const brows = [...(ov.open_bounties || []), ...(ov.claimed_bounties || [])];
     document.getElementById('bounties').innerHTML = brows.length ? brows.map(b =>
@@ -632,7 +671,7 @@ async function tick() {
 
     const drows = (d.drafts && d.drafts.drafts) || [];
     document.getElementById('drafts').innerHTML = drows.length ? drows.map(x =>
-      `<tr><td><code>${esc(x.entry_id)}</code></td><td>${esc(x.author_id)}</td><td>${esc(x.category)}</td><td>${esc(x.title)}</td></tr>`
+      `<tr><td><code>${esc(x.entry_id)}</code></td><td>${esc(x.author_id)}</td><td>${esc(x.category)} · ${esc(x.verification_status)}</td><td>${esc(x.title)}</td></tr>`
     ).join('') : '<tr><td colspan="4" class="label">草稿队列为空</td></tr>';
 
     const mrows = Object.entries(tel.by_model || {});
@@ -798,7 +837,9 @@ class BlackboardGatewayServer:
                     self._send_html(200, JOIN_MARKDOWN.replace("{{GATEWAY_URL}}", f"http://{host}:{port}"))
                     return
 
-                if path == "/api/blackboard":
+                if path == "/api/blackboard" or (
+                    path == "/monitor" and "application/json" in self.headers.get("Accept", "")
+                ):
                     ov = gw.app.blackboard.overview(max_items=20) if gw.app.blackboard is not None else {"ok": False}
                     dr = gw.app.blackboard.list_drafts(limit=30) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
                     tel = _aggregate_telemetry(gw.app.telemetry.path)
@@ -880,6 +921,7 @@ class BlackboardGatewayServer:
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
 
+                request_started = time.monotonic()
                 identity: dict[str, Any] | None = None
                 if gw.auth.enabled:
                     identity = gw.auth.authenticate(self.headers.get("Authorization"))
@@ -910,6 +952,7 @@ class BlackboardGatewayServer:
 
                 meta: dict[str, Any] = {
                     "model_id": (self.headers.get("X-Model-Id") or "").strip() or None,
+                    "retry_count": _safe_int_header(self.headers.get("X-Retry-Count")) or 0,
                     "input_tokens": _safe_int_header(self.headers.get("X-Input-Tokens")),
                     "output_tokens": _safe_int_header(self.headers.get("X-Output-Tokens")),
                     "baton_id": (self.headers.get("X-Baton-Id") or "").strip() or None,
@@ -929,6 +972,10 @@ class BlackboardGatewayServer:
                             identity_args["model_id"] = (self.headers.get("X-Model-Id") or "").strip()
                         bound_args, err = _check_and_bind_identity(tool_name, identity_args, identity)
                         if err is not None:
+                            gw.app.telemetry.record(
+                                tool=tool_name, ok=False, error_category="forbidden", meta=meta,
+                                duration_ms=(time.monotonic() - request_started) * 1000,
+                            )
                             self._send_json(
                                 403,
                                 {

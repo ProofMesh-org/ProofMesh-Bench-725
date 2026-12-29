@@ -21,8 +21,8 @@ BENCH_1227_DIR = ROOT / "contracts" / "bench-1227"
 if str(BENCH_1227_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_1227_DIR))
 
-from blackboard import BlackboardStore  # noqa: E402
-from gateway import BlackboardGatewayServer, GatewayAuth, GitSyncWorker  # noqa: E402
+from blackboard import BlackboardStore, _model_family  # noqa: E402
+from gateway import BlackboardGatewayServer, GatewayAuth, GitSyncWorker, _aggregate_telemetry  # noqa: E402
 from mcp_server import Research1227App, TOOL_SPECS  # noqa: E402
 
 
@@ -312,7 +312,7 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
             repo = _make_kb_repo(Path(td) / "kb")
             bb = BlackboardStore(repo)
             app = Research1227App(kb_v3_root=repo / "kb/v3", blackboard=bb, telemetry_path=Path(td) / "tel.jsonl")
-            self.assertEqual(len(TOOL_SPECS), 19)
+            self.assertEqual(len(TOOL_SPECS), 20)
 
             # 1. 认领 + 投递草稿 + 列表（认领时已顺带回收过期的 bty-exp-1）
             c1 = bb.claim_bounty("bty-race-1", "agent-a", "explorer", ttl_minutes=60)
@@ -635,7 +635,7 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
 
         for tool in ("pm1227_pm_create_work", "pm1227_pm_claim", "pm1227_pm_review",
                      "pm1227_pm_submit_handoff", "pm1227_blackboard_review", "pm1227_blackboard_curate",
-                     "pm1227_blackboard_claim", "pm1227_blackboard_release", "pm1227_atlas_refresh",
+                     "pm1227_blackboard_claim", "pm1227_blackboard_renew", "pm1227_blackboard_release", "pm1227_atlas_refresh",
                      "pm1227_lean_verify", "ext_future_tool"):
             with self.subTest(tool=tool):
                 self.assertEqual(call(tool)[0], 403)
@@ -777,6 +777,247 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
                 self.assertEqual(status, 400)
             finally:
                 gw.shutdown()
+
+
+class P1BlackboardTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = _make_kb_repo(Path(tmp.name))
+        self.bb = BlackboardStore(self.root)
+        self.log = self.root / "telemetry_calls.jsonl"
+        self.app = Research1227App(blackboard=self.bb, telemetry_path=self.log)
+        self.now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        clock = patch("blackboard._now_utc", return_value=self.now)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        env = patch.dict(os.environ, {"PM1227_BOUNTY_SHORT_TTL_MINUTES": "", "PM1227_BOUNTY_LONG_TTL_MINUTES": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_task_tiers_overrides_and_reclaim_at_exact_expiry(self):
+        short = ("review", "refute", "counterexample", "regression", "verify")
+        long = ("explore", "formalize", "analytic", "synthesize", "other")
+        self.bb.curate_digest(editor_id="editor", add_bounties=[
+            {"id": task, "task_type": task, "title": task, "role": "explorer"} for task in short + long
+        ])
+        for task in short + long:
+            with self.subTest(task=task):
+                bounty = self.bb.claim_bounty(task, "agent-a", "explorer")["bounty"]
+                expiry = datetime.fromisoformat(bounty["lease_expires_at"])
+                self.assertEqual((expiry - self.now).total_seconds(), 1800 if task in short else 7200)
+        self.clock.return_value = self.now + timedelta(minutes=30)
+        claim = self.bb.claim_bounty("review", "agent-b", "explorer")
+        self.assertCountEqual(claim["reaped_expired_ids"], short)
+        self.assertEqual(self.bb.overview()["claimed_bounties_count"], 6)
+        self.clock.return_value = self.now + timedelta(minutes=120)
+        reaped = self.bb.curate_digest(editor_id="editor")["reaped_expired_ids"]
+        self.assertCountEqual(reaped, (*long, "review"))
+        with patch.dict(os.environ, PM1227_BOUNTY_SHORT_TTL_MINUTES="15", PM1227_BOUNTY_LONG_TTL_MINUTES="150"):
+            for task, override, expected in (("review", None, 15), ("explore", None, 150), ("verify", 60, 60),
+                                             ("bty-exp-1", None, 15), ("bty-race-1", None, 150)):
+                b = self.bb.claim_bounty(task, "agent-c", "explorer", ttl_minutes=override)["bounty"]
+                self.assertEqual(b["lease_ttl_minutes"], expected)
+
+    def test_renewal_requires_current_owner_and_progress_and_never_stacks(self):
+        bid = "bty-race-1"
+        with self.assertRaises(RuntimeError):
+            self.bb.renew_bounty(bid, "agent-a", progress_note="unclaimed")
+        self.bb.claim_bounty(bid, "agent-a", "explorer", ttl_minutes=45)
+        self.clock.return_value = self.now + timedelta(minutes=15)
+        with self.assertRaises(PermissionError):
+            self.bb.renew_bounty(bid, "agent-b", progress_note="wrong owner")
+        for invalid in ("  ", None, 42):
+            with self.assertRaises(ValueError):
+                self.bb.renew_bounty(bid, "agent-a", progress_note=invalid)
+        for progress in ({"progress_note": "checked cases 1–10"}, {"artifact_ref": "runs/10.json"}):
+            b = self.bb.renew_bounty(bid, "agent-a", **progress)["bounty"]
+            self.assertEqual(b["lease_expires_at"], "2030-01-01T01:00:00Z")
+            self.assertEqual(b["claimed_at"], "2030-01-01T00:00:00Z")
+            self.assertTrue(progress.items() <= b["last_heartbeat"].items())
+        self.clock.return_value = self.now + timedelta(hours=1)
+        with self.assertRaises(RuntimeError):
+            self.bb.renew_bounty(bid, "agent-a", artifact_ref="late.json")
+        reclaimed = self.bb.claim_bounty(bid, "agent-b", "explorer")
+        self.assertIn(bid, reclaimed["reaped_expired_ids"])
+        self.assertNotIn("last_heartbeat", reclaimed["bounty"])
+
+    def gateway(self):
+        auth = GatewayAuth({"owner": {"agent_id": "agent-a"}, "editor": {"agent_id": "agent-b", "can_curate": True}})
+        gw = BlackboardGatewayServer(self.app, port=0, auth=auth)
+        gw.start_background()
+        self.addCleanup(gw.shutdown)
+        self.base = "http://%s:%s" % gw.server_address
+
+    def call(self, tool, token="owner", headers=None, **args):
+        return _http_json(self.base + "/mcp", method="POST",
+                          headers={"Authorization": "Bearer " + token, **(headers or {})},
+                          body={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": "pm1227_blackboard_" + tool, "arguments": args}})
+
+    def test_gateway_renew_binds_identity_even_for_curators(self):
+        self.gateway()
+        args = {"bounty_id": "bty-exp-1"}
+        status, response = self.call("claim", role="refuter", **args)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(response["result"]["content"][0]["text"])["bounty"]["lease_ttl_minutes"], 30)
+        args["progress_note"] = "replayed the first failing case"
+        self.assertEqual(self.call("renew", "editor", agent_id="agent-a", **args)[0], 403)
+        denied = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual(denied["error_category"], "forbidden")
+        self.assertEqual(denied["agent_id"], "agent-b")
+        self.assertEqual(denied["retry_count"], 0)
+        self.assertIs(denied["token_headers_present"], False)
+        self.assertTrue(self.call("renew", "editor", **args)[1]["result"]["isError"])
+        self.clock.return_value += timedelta(minutes=10)
+        self.assertFalse(self.call("renew", **args)[1]["result"]["isError"])
+        self.assertEqual(self.bb.overview()["claimed_bounties"][0]["lease_expires_at"], "2030-01-01T00:40:00Z")
+
+    def test_reference_telemetry_http_json_html_and_errors(self):
+        self.gateway()
+        self.assertEqual(_aggregate_telemetry(self.log)["total_calls"], 0)
+        with patch("mcp_server.time.perf_counter", side_effect=[1, 1.125, 2, 2.25]):
+            self.call("overview", headers={"X-Model-Id": "gpt-test", "X-Input-Tokens": "0",
+                                           "X-Output-Tokens": "42", "X-Retry-Count": "2"})
+            self.call("renew", headers={"X-Input-Tokens": "1", "X-Output-Tokens": "-1", "X-Retry-Count": "-1"})
+        events = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([e["ok"] for e in events], [True, False])
+        self.assertEqual([e["duration_ms"] for e in events], [125, 250])
+        self.assertEqual([e["retry_count"] for e in events], [2, 0])
+        self.assertEqual([e["token_headers_present"] for e in events], [True, False])
+        self.assertTrue(all(e["token_telemetry_mode"] == "reference_only" for e in events))
+        summary = _http_json(self.base + "/monitor", headers={"Accept": "application/json"})[1]["telemetry"]
+        self.assertEqual(summary, _http_json(self.base + "/api/blackboard")[1]["telemetry"])
+        self.assertEqual(summary["total_calls"], 2)
+        self.assertEqual(summary["avg_duration_ms"], 187.5)
+        self.assertEqual(summary["token_header_missing_rate"], 0.5)
+        self.assertEqual(summary["total_retries"], 2)
+        with urllib.request.urlopen(self.base + "/monitor", timeout=10) as response:
+            html = response.read().decode()
+        for field in ("reference_only", "token_header_missing_rate", "avg_duration_ms", "total_calls"):
+            self.assertIn(field, html)
+
+    def test_legacy_telemetry_and_missing_headers_outside_recent_window(self):
+        self.log.write_text('{"tool":"legacy","input_tokens":0,"output_tokens":0}\n\n{bad\n')
+        self.app.call_tool("pm1227_blackboard_overview", {})
+        event = json.loads(self.log.read_text().splitlines()[-1])
+        self.assertIs(event["token_headers_present"], False)
+        self.assertEqual(event["retry_count"], 0)
+        summary = _aggregate_telemetry(self.log, max_lines=1)
+        self.assertEqual(summary["total_calls"], 2)
+        self.assertEqual(summary["token_header_missing_rate"], 0.5)
+        self.assertEqual(summary["avg_duration_ms"], event["duration_ms"])
+
+    def post(self, **kwargs):
+        self.bb.post_card(entry_id="route-01", category="routes", author_id="author",
+                          goal="Check bound", findings="Positive for n > 0", barriers="Boundary case", **kwargs)
+
+    def review(self, reviewer="first", model="gpt-5", decision="accepted", **kwargs):
+        return self.bb.review_draft("route-01", reviewer, decision, "Checked the endpoint",
+                                    model_id=model, verification_method="boundary-check",
+                                    evidence_summary=kwargs.pop("evidence_summary", "At n=1 both sides equal one."),
+                                    **kwargs)
+
+    def test_model_family_normalization(self):
+        for model, expected in (("vendor/Claude-4", "anthropic"), ("GPT-5", "openai"), ("o3", "openai"),
+                                ("codex-mini", "openai"), ("Gemini-3", "google"), ("deepseek-v3", "deepseek"),
+                                ("Qwen3", "qwen"), ("Kimi-K2", "moonshot"), ("MiniMax-M2", "minimax"),
+                                ("Local_7B", "local")):
+            with self.subTest(model=model):
+                self.assertEqual(_model_family(model), expected)
+        self.assertEqual(_model_family("internal", "  Custom  "), "custom")
+        with self.assertRaises(ValueError):
+            _model_family("gpt-5", "anthropic")
+
+    def test_core_requires_independent_agreement_before_any_side_effects(self):
+        self.post(core_route=True, bounty_id="bty-race-1")
+        with patch("blackboard._run_lean_verify") as verify:
+            first = self.review(bounty_action="complete", lean_source="source", lean_declaration="foo")
+            verify.assert_not_called()
+        self.assertEqual(first["verification_status"], "needs_second_review")
+        self.assertIsNone(first["bounty_updated"])
+        self.assertEqual(self.bb.list_drafts()["drafts"][0]["verification_status"], "needs_second_review")
+        with self.assertRaises(PermissionError):
+            self.review("author", "claude-4")
+        with self.assertRaises(PermissionError):
+            self.review("first", "claude-4")
+        with self.assertRaises(ValueError):
+            self.review("second", "claude-4", evidence_summary="LGTM")
+        same = self.review("second", "codex-mini")
+        self.assertEqual(same["verification_status"], "needs_second_review")
+        self.assertEqual(same["trust_state"], "draft")
+        self.assertFalse((self.root / "kb/v3/routes/route-01.json").exists())
+        accepted = self.review("third", "claude-4", bounty_action="complete")
+        self.assertEqual(accepted["trust_state"], "reviewed")
+        self.assertEqual(accepted["bounty_updated"]["status"], "completed")
+        records = json.loads((self.root / accepted["path"]).read_text())["review_history"]
+        self.assertEqual([r["model_family"] for r in records], ["openai", "openai", "anthropic"])
+        self.assertEqual(self.bb.overview()["hq_alerts"], [])
+
+    def test_analytic_disagreement_stays_disputed_without_refutation_or_promotion(self):
+        self.post(tags=[" Analytic "], refutes=["lem-base"])
+        self.review()
+        same = self.review("second", "o4-mini", "refuted")
+        self.assertEqual(same["verification_status"], "disputed")
+        self.assertFalse(same["needs_hq_review"])
+        cross = self.review("third", "gemini-pro", "refuted")
+        self.assertEqual(cross["verification_status"], "disputed")
+        self.assertEqual(cross["marked_stale_entries"], [])
+        self.assertTrue(cross["needs_hq_review"])
+        self.assertEqual(self.bb.overview()["hq_alerts"][0]["reason"], "cross_family_dispute")
+        self.assertFalse(self.bb.overview()["pillars_lemmas"][0]["needs_recheck"])
+        with self.assertRaises(RuntimeError):
+            self.review("fourth", "kimi-k2")
+        self.assertEqual(self.bb.overview()["hq_alert_count"], 1)
+
+    def test_reviewer_can_require_double_review_before_refutation(self):
+        self.post(refutes=["lem-base"])
+        first = self.review(decision="refuted", core_route=True)
+        self.assertEqual(first["verification_status"], "needs_second_review")
+        self.assertEqual(first["marked_stale_entries"], [])
+        second = self.review("second", "claude-4", "refuted")
+        self.assertEqual(second["trust_state"], "refuted")
+        self.assertCountEqual(second["marked_stale_entries"], ["lem-base", "route-dep"])
+        self.assertEqual(self.bb.overview()["hq_alerts"], [])
+
+    def test_routine_revision_conflict_requires_a_second_family(self):
+        self.post()
+        self.assertEqual(self.review(decision="needs_revision")["verification_status"], "needs_revision")
+        self.assertEqual(self.review("second", "codex")["verification_status"], "disputed")
+        self.assertFalse(self.bb.overview()["hq_alerts"])
+        self.assertTrue(self.review("third", "qwen3")["needs_hq_review"])
+
+    def test_explicit_evidence_alerts_and_routine_promotion(self):
+        self.post()
+        with self.assertRaises(ValueError):
+            self.review(lemma_gap="TBD")
+        self.assertEqual(self.review()["trust_state"], "reviewed")
+        self.assertEqual(self.bb.overview()["hq_alerts"], [])
+        for key, detail, decision in (("counterexample_ref", "replays/failure-42.json", "refuted"),
+                                      ("lemma_gap", "Lemma 2 needs positivity at n=0", "needs_revision")):
+            self.bb.post_card(entry_id=key, category="routes", author_id="author",
+                              goal="Check domain", findings="Endpoint fails", barriers="Missing premise")
+            result = self.bb.review_draft(key, "reviewer", decision, "Check n=0", model_id="local",
+                                          verification_method="replay", evidence_summary="n=0 gives 0 > 0",
+                                          **{key: detail})
+            self.assertTrue(result["needs_hq_review"])
+        self.assertCountEqual([a["reason"] for a in self.bb.overview()["hq_alerts"]],
+                              ["counterexample_ref", "lemma_gap"])
+
+    def test_mcp_tags_and_model_family_are_persisted(self):
+        post = self.app.call_tool("pm1227_blackboard_post", dict(
+            entry_id="route-01", author_id="author", category="routes", tags=["core"],
+            goal="Check endpoint", findings="n=0 is excluded", barriers="Missing justification"))
+        self.assertFalse(post["isError"])
+        args = dict(entry_id="route-01", decision="accepted", note="Checked the endpoint",
+                    verification_method="boundary-check", evidence_summary="n=0 is excluded by lemma 2.")
+        for reviewer, model, family, expected in (("first", "internal", "google", "needs_second_review"),
+                                                  ("second", "gemini-3", None, "needs_second_review"),
+                                                  ("third", "kimi-k2", None, "reviewed")):
+            result = self.app.call_tool("pm1227_blackboard_review",
+                                        dict(args, reviewer_id=reviewer, model_family=family), meta={"model_id": model})
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(json.loads(result["content"][0]["text"])["verification_status"], expected)
 
 
 if __name__ == "__main__":

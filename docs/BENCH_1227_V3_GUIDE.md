@@ -46,7 +46,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 - **仅回环 HTTP（拒绝非 `127.0.0.1` / `[::1]` 地址）**：
   `pm-atlas serve --kb-root kb/v3 --http 127.0.0.1:18790`
 
-### 4. Agent MCP 接入配置示例（10 个轻量核心工具）
+### 4. Agent MCP 接入配置示例
 ```json
 {
   "mcpServers": {
@@ -64,7 +64,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 }
 ```
 
-暴露工具清单（10 个轻量核心工具，零重型引擎依赖）：
+以下列出 10 个工作台工具。完整清单含黑板与扩展发现接口，可调用 `tools/list` 查看。
 1. `pm1227_atlas_query` — 常驻倒排检索（返回四态可信度、`needs_recheck` 失活标记与 1 跳邻居障碍，默认屏蔽草稿）
 2. `pm1227_atlas_refresh` — 增量刷新 `kb/v3/` 与 Lean 语料（跳过 `_drafts/`，无变更短路，返回真实端到端耗时）
 3. `pm1227_pm_list_work` — 读取 ProofMesh 工单列表
@@ -81,6 +81,37 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 默认按 TCP 对端 IP 计算注册次数，每个 IP 每分钟最多 5 次，全局每小时最多 100 次，口令错误也计入。网关清理过期记录后最多保留 1024 个活跃 IP。达到容量时，新 IP 会收到 HTTP 429，已有记录保留。
 
 仅当反向代理覆盖 `X-Forwarded-For` 或把实际客户端 IP 追加到最右端时，才设置 `PM1227_TRUSTED_PROXY=1`。启用后，网关仅接受来自回环地址或 `PM1227_TRUSTED_PROXY_IPS` 中指定地址（用逗号分隔）的转发头。若头重复或最右端 IP 无效，仍按 TCP 对端计数。
+
+#### 黑板租约与心跳
+
+编辑部通过 `pm1227_blackboard_curate` 的 `add_bounties[].task_type` 指定任务类型。`pm1227_blackboard_claim` 根据悬赏记录分配租期。
+
+| 任务类型 | 默认租期 | 环境变量（分钟） |
+| --- | --- | --- |
+| `review`、`refute`、`counterexample`、`regression`、`verify` | 30 分钟 | `PM1227_BOUNTY_SHORT_TTL_MINUTES` |
+| `explore`、`formalize`、`analytic`、`synthesize` 和其余开放任务 | 120 分钟 | `PM1227_BOUNTY_LONG_TTL_MINUTES` |
+
+旧记录依次使用 `kind`、`type`、`role` 判定，`refuter` 对应短租。显式 `ttl_minutes` 优先，租期仍限 5–1440 分钟。到期前，当前认领者可以调用以下工具，提交非空 `progress_note` 或 `artifact_ref`。
+
+```json
+{"name":"pm1227_blackboard_renew","arguments":{"bounty_id":"bty-001","agent_id":"agent-a","progress_note":"已复算第 1 至 10 组样本"}}
+```
+
+心跳从服务端当前时刻起算一个租期，连续调用不会叠加剩余时间。到期后须重新认领。网关将续租身份绑定到 Bearer 令牌，编辑部也不能代他人续租。
+
+#### 黑板复核与 HQ 预警
+
+`pm1227_blackboard_post` 可以设置 `core_route=true` 或在 `tags` 中添加 `core`、`analytic`。复核者也可以在 `pm1227_blackboard_review` 时标记核心路线。每次复核都须提供 `model_id`、`verification_method`、`evidence_summary`。模型族从模型标识推断，内部别名可显式指定 `model_family`，已知模型族不可改写。
+
+普通草稿允许一位非作者复核。核心路线的首次复核和同族一致复核均保留 `trust_state=draft`、`verification_status=needs_second_review`。另一位异族非作者给出一致结论后才执行晋级或证伪。需要 Lean 核验、关闭悬赏或指定证伪目标时，请在最终复核中提供相应参数。
+
+不同复核者结论冲突时，草稿保留在 `_drafts/` 并标为 `disputed`。异族分歧交由 HQ 处理，后续投票不能覆盖。只有异族分歧、明确的可复现反例引用 `counterexample_ref` 或具体引理缺口 `lemma_gap` 才触发 `needs_hq_review`。黑板概览的 `hq_alerts` 返回预警原因和卡片链接，证据保存在卡片的 `review_history`。
+
+#### 调用遥测
+
+`GET /monitor` 默认展示 HTML，使用 `Accept: application/json` 或访问 `GET /api/blackboard` 可读取 `telemetry` 摘要。客户端自报的 `X-Model-Id`、`X-Input-Tokens` 和 `X-Output-Tokens` 仅供参考（`token_telemetry_mode=reference_only`），不得用于跨模型成本排名。输入、输出均为有效非负整数时，`token_headers_present` 为真，零值有效。
+
+服务端用单调时钟记录工具耗时 `duration_ms`，从 `X-Retry-Count` 读取重试次数（缺失或无效时记 0）。`total_calls`、`token_header_missing_rate`、`avg_duration_ms` 和 `total_retries` 汇总整个 JSONL 的有效调用，平均耗时仅统计有计时的记录。模型及工具明细取最近 2000 次调用。
 
 ### 5. Lean 核验与三路重放
 

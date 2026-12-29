@@ -527,7 +527,7 @@ class Bench1227V3Tests(unittest.TestCase):
                     kb_v3_root=kb_v3,
                     telemetry_path=tel_path,
                 )
-                self.assertEqual(len(TOOL_SPECS), 19)
+                self.assertEqual(len(TOOL_SPECS), 20)
 
                 claim_res = json.loads(app.call_tool("pm1227_pm_claim", {
                     "project_id": "goldbach-v3",

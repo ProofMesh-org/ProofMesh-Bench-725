@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 19 个中立核心工具（10 个工作台/检索/验真接口 + 8 个大黑板/审稿/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
+只暴露 20 个中立核心工具（10 个工作台/检索/验真接口 + 9 个大黑板/审稿/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
@@ -242,6 +242,21 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "pm1227_blackboard_renew",
+        "description": "当前认领者凭进度说明或产物引用续租，按原租期滚动延长。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["bounty_id", "agent_id"],
+            "anyOf": [{"required": ["progress_note"]}, {"required": ["artifact_ref"]}],
+            "properties": {
+                "bounty_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "progress_note": {"type": "string"},
+                "artifact_ref": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "pm1227_blackboard_release",
         "description": "认领者主动退单或编辑部强制释放悬赏，使其恢复为 open 状态。",
         "inputSchema": {
@@ -280,6 +295,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "model_id": {"type": "string"},
                 "verification_method": {"type": "string"},
                 "evidence_summary": {"type": "string"},
+                "model_family": {"type": "string"},
+                "core_route": {"type": "boolean"},
+                "counterexample_ref": {"type": "string", "description": "可复现反例的脚本或产物引用"},
+                "lemma_gap": {"type": "string", "description": "缺失的具体引理及未满足的前提"},
                 "target_category": {"type": "string"},
                 "refutes_entry_id": {"type": "string"},
                 "lean_source": {"type": "string"},
@@ -308,6 +327,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "next_steps": {"type": "array", "items": {"type": "string"}},
                 "depends_on": {"type": "array", "items": {"type": "string"}},
                 "refutes": {"type": "array", "items": {"type": "string"}},
+                "core_route": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string"}},
                 "bounty_id": {"type": "string"},
             },
         },
@@ -321,7 +342,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "properties": {
                 "editor_id": {"type": "string"},
                 "note": {"type": "string"},
-                "add_bounties": {"type": "array", "items": {"type": "object"}},
+                "add_bounties": {"type": "array", "items": {"type": "object"},
+                                 "description": "每项含 id、title、role，可选 task_type 指定短租或长租任务类型"},
                 "close_bounty_ids": {"type": "array", "items": {"type": "string"}},
             },
         },
@@ -363,7 +385,12 @@ class TelemetryLogger:
         extra: dict[str, Any] | None = None,
         meta: dict[str, Any] | None = None,
     ) -> None:
+        meta = meta or {}
+        retry_count = meta.get("retry_count", 0)
         event: dict[str, Any] = {
+            "token_telemetry_mode": "reference_only",
+            "token_headers_present": all(meta.get(k) is not None for k in ("input_tokens", "output_tokens")),
+            "retry_count": retry_count if type(retry_count) is int and retry_count >= 0 else 0,
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             "tool": tool,
             "ok": bool(ok),
@@ -375,10 +402,9 @@ class TelemetryLogger:
             event["error_message"] = error_message[:500]
         if extra:
             event["extra"] = extra
-        if meta:
-            for k in ("agent_id", "model_id", "input_tokens", "output_tokens", "baton_id", "role"):
-                if k in meta and meta[k] is not None:
-                    event[k] = meta[k]
+        for k in ("agent_id", "model_id", "input_tokens", "output_tokens", "baton_id", "role"):
+            if meta.get(k) is not None:
+                event[k] = meta[k]
         raw = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -498,6 +524,7 @@ class Research1227App:
                     ok=ok,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     error_category="none" if ok else "atlas_error",
+                    meta=meta,
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
@@ -512,6 +539,7 @@ class Research1227App:
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
                 )
                 return _mcp_tool_result(res)
 
@@ -524,6 +552,7 @@ class Research1227App:
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
                 )
                 return _mcp_tool_result(res)
 
@@ -536,6 +565,7 @@ class Research1227App:
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
                 )
                 return _mcp_tool_result(res)
 
@@ -555,6 +585,7 @@ class Research1227App:
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
                 )
                 return _mcp_tool_result(res)
 
@@ -569,6 +600,7 @@ class Research1227App:
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
                 )
                 return _mcp_tool_result(res)
 
@@ -604,6 +636,7 @@ class Research1227App:
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     extra={"entry_id": entry_id, "delivery_kind": handoff.delivery_kind, "trust_state": "draft"},
+                    meta=meta,
                 )
                 return _mcp_tool_result(out)
 
@@ -650,6 +683,7 @@ class Research1227App:
                     tool=name,
                     ok=True,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
                 )
                 return _mcp_tool_result(out)
 
@@ -698,7 +732,7 @@ class Research1227App:
                     str(args["bounty_id"]),
                     str(args["agent_id"]),
                     str(args["role"]),
-                    ttl_minutes=int(args.get("ttl_minutes", 90)),
+                    ttl_minutes=args.get("ttl_minutes"),
                 )
                 self.telemetry.record(
                     tool=name,
@@ -706,6 +740,15 @@ class Research1227App:
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     meta=meta,
                 )
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_renew":
+                res = self._require_blackboard().renew_bounty(
+                    args["bounty_id"], args["agent_id"],
+                    progress_note=args.get("progress_note", ""),
+                    artifact_ref=args.get("artifact_ref", ""),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_release":
@@ -741,6 +784,10 @@ class Research1227App:
                         model_id=args.get("model_id") or (meta or {}).get("model_id"),
                         verification_method=args.get("verification_method"),
                         evidence_summary=args.get("evidence_summary"),
+                        model_family=args.get("model_family"),
+                        core_route=args.get("core_route", False),
+                        counterexample_ref=args.get("counterexample_ref"),
+                        lemma_gap=args.get("lemma_gap"),
                     )
                 if args.get("refresh_atlas", True) and res.get("trust_state") != "draft" and self.atlas_client is not None:
                     res["atlas_stats"] = self.atlas_client.refresh()
@@ -761,6 +808,8 @@ class Research1227App:
                     next_steps=args.get("next_steps"),
                     depends_on=args.get("depends_on"),
                     refutes=args.get("refutes"),
+                    core_route=args.get("core_route", False),
+                    tags=args.get("tags"),
                     bounty_id=args.get("bounty_id"),
                 )
                 self.telemetry.record(

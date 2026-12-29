@@ -27,7 +27,9 @@ from typing import Any, Iterator
 
 DEFAULT_KB_GITHUB_URL = "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227"
 DEFAULT_KB_REF = "main"
-DEFAULT_BOUNTY_TTL_MINUTES = 90
+DEFAULT_BOUNTY_TTL_MINUTES = 120
+SHORT_BOUNTY_TTL_MINUTES = 30
+SHORT_TASKS = {"review", "refute", "refuter", "counterexample", "regression", "verify", "verification"}
 STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 VALID_ROLES = ("explorer", "refuter", "formalizer", "synthesizer")
 VALID_PRIORITIES = ("P0", "P1", "P2")
@@ -119,6 +121,82 @@ def _review_placeholder(text: str) -> bool:
     compact = re.sub(r"[\W_]+", "", text.casefold())
     return compact in {"", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none",
                        "null", "todo", "tbd", "未提供", "无"}
+
+
+def _model_family(model_id: str, explicit: str | None = None) -> str:
+    name = model_id.strip().casefold().rsplit("/", 1)[-1]
+    families = {
+        "claude": "anthropic", "gpt": "openai", "codex": "openai", "gemini": "google",
+        "deepseek": "deepseek", "qwen": "qwen", "kimi": "moonshot", "minimax": "minimax",
+    }
+    known = next((family for prefix, family in families.items() if name.startswith(prefix)), None)
+    if re.match(r"o(?:\d|[-_.]|$)", name):
+        known = "openai"
+    if explicit is not None:
+        if not isinstance(explicit, str) or _review_placeholder(explicit):
+            raise ValueError("model_family 必须提供有效值")
+        family = explicit.strip().casefold()
+        family = families.get(family, family)
+        if known and known != family:
+            raise ValueError("model_family 与已知 model_id 不符")
+        return family
+    return known or re.split(r"[-_.:\s]+", name, maxsplit=1)[0]
+
+
+def _is_core(doc: dict[str, Any]) -> bool:
+    tags = doc.get("tags") or []
+    if isinstance(tags, str):
+        tags = [tags]
+    return bool(doc.get("core_route")) or any(str(tag).strip().casefold() in {"core", "analytic"} for tag in tags)
+
+
+def _review_gate(doc: dict[str, Any], record: dict[str, Any]) -> str | None:
+    """在写入前判定是否留在草稿队列。异源分歧交由 HQ，后续投票不能覆盖。"""
+    history = doc.get("review_history") or []
+    core = _is_core(doc)
+    if doc.get("verification_status") == "disputed" and doc.get("hq_reason") == "cross_family_dispute":
+        raise RuntimeError("异源复核存在分歧，等待 HQ 处理")
+    independent = False
+    disputed = False
+    for prior in history:
+        if prior.get("reviewer_id") == record["reviewer_id"]:
+            if core or doc.get("verification_status") == "disputed":
+                raise PermissionError("双审必须由不同复核者完成")
+            continue
+        if not prior.get("reviewer_id") or prior["reviewer_id"] == doc["author_id"]:
+            continue
+        # 旧的裸批注不计入独立复核。
+        if any(not isinstance(prior.get(k), str) or _review_placeholder(prior[k])
+               for k in ("model_id", "verification_method", "evidence_summary")):
+            continue
+        family = _model_family(prior["model_id"], prior.get("model_family"))
+        different = family != record["model_family"]
+        independent = independent or different
+        if prior["decision"] != record["decision"]:
+            disputed = True
+            if different:
+                doc["hq_reason"] = "cross_family_dispute"
+    if disputed:
+        return "disputed"
+    if core and not independent:
+        return "needs_second_review"
+    if record["decision"] == "needs_revision":
+        return "needs_revision"
+    return None
+
+
+def _task_type(bounty: dict[str, Any]) -> str:
+    task = bounty.get("task_type") or bounty.get("kind") or bounty.get("type") or bounty.get("role")
+    return str(task or "").strip().casefold()
+
+
+def _lease_minutes(bounty: dict[str, Any], override: int | None = None) -> int:
+    if override is None:
+        short = _task_type(bounty) in SHORT_TASKS
+        tier = "SHORT" if short else "LONG"
+        default = SHORT_BOUNTY_TTL_MINUTES if short else DEFAULT_BOUNTY_TTL_MINUTES
+        override = int(os.environ.get(f"PM1227_BOUNTY_{tier}_TTL_MINUTES") or default)
+    return max(5, min(int(override), 1440))
 
 
 def _is_bounty_expired(bounty: dict[str, Any], now_dt: datetime) -> bool:
@@ -238,6 +316,7 @@ class BlackboardStore:
                         "title": str(doc.get("title") or doc.get("goal") or doc.get("statement") or p.stem)[:96],
                         "trust_state": ts,
                         "needs_recheck": bool(doc.get("needs_recheck", False)),
+                        "hq_reason": doc.get("hq_reason"),
                         "path": rel,
                         "github_url": self.github_blob(rel),
                     }
@@ -326,6 +405,12 @@ class BlackboardStore:
         open_bounties = [b for b in bounties if b.get("status") == "open"]
         claimed_bounties = [b for b in bounties if b.get("status") == "claimed" and not _is_bounty_expired(b, now_dt)]
         state = self._read_json(self._state_path(), {})
+        drafts = self._draft_summaries()
+        # 从卡片派生队列，避免晋级时双写或重复告警。
+        alerts = [
+            {"entry_id": card["entry_id"], "reason": card["hq_reason"], "github_url": card["github_url"]}
+            for cards in (drafts, *by_cat.values()) for card in cards if card.get("hq_reason")
+        ]
         total_cards = sum(len(v) for v in by_cat.values())
 
         return {
@@ -339,7 +424,9 @@ class BlackboardStore:
             "last_curated_at": state.get("last_curated_at"),
             "last_curator": state.get("last_curator"),
             "total_formal_cards": total_cards,
-            "draft_queue_count": self._draft_count(),
+            "draft_queue_count": len(drafts),
+            "hq_alerts": alerts[:limit],
+            "hq_alert_count": len(alerts),
             "trust_state_counts": counts,
             "category_counts": {k: len(v) for k, v in by_cat.items() if v},
             "open_bounties": open_bounties[:limit],
@@ -357,7 +444,7 @@ class BlackboardStore:
         agent_id: str,
         role: str,
         *,
-        ttl_minutes: int = DEFAULT_BOUNTY_TTL_MINUTES,
+        ttl_minutes: int | None = None,
     ) -> dict[str, Any]:
         """按 4 种生态位异步认领悬赏（带锁防撞单 + 自动回收过期租约）。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -365,7 +452,6 @@ class BlackboardStore:
         r = str(role or "").strip().lower()
         if r not in VALID_ROLES:
             raise ValueError(f"非法生态位角色：{r!r}，可选 {VALID_ROLES}")
-        ttl = max(5, min(int(ttl_minutes), 1440))
         bp = self._bounties_path()
         with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
             doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
@@ -388,6 +474,9 @@ class BlackboardStore:
                     f"悬赏 {bid} 已被认领或关闭（status={target.get('status')}, claimed_by={target.get('claimed_by')}）"
                 )
             now_str = _format_iso(now_dt)
+            ttl = _lease_minutes(target, ttl_minutes)
+            target["lease_ttl_minutes"] = ttl
+            target.pop("last_heartbeat", None)
             exp_str = _format_iso(now_dt + timedelta(minutes=ttl))
             target["status"] = "claimed"
             target["claimed_by"] = aid
@@ -403,6 +492,44 @@ class BlackboardStore:
             "reaped_expired_ids": reaped,
             "bounties_url": self.github_blob("blackboard/bounties.json"),
         }
+
+    def renew_bounty(
+        self,
+        bounty_id: str,
+        agent_id: str,
+        *,
+        progress_note: str = "",
+        artifact_ref: str = "",
+    ) -> dict[str, Any]:
+        """仅允许当前租户凭进展续租。窗口从本次心跳起算，不叠加剩余时间。"""
+        bid = _safe_id(bounty_id, "bounty_id")
+        aid = _safe_id(agent_id, "agent_id")
+        if not isinstance(progress_note, str) or not isinstance(artifact_ref, str):
+            raise ValueError("progress_note 与 artifact_ref 必须为字符串")
+        if not (progress_note.strip() or artifact_ref.strip()):
+            raise ValueError("续租必须提供 progress_note 或 artifact_ref")
+        bp = self._bounties_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {})
+            target = next((b for b in doc.get("bounties", []) if b.get("id") == bid), None)
+            if target is None:
+                raise KeyError(f"悬赏不存在：{bid}")
+            now = _now_utc()
+            expiry = _parse_iso(target.get("lease_expires_at"))
+            if target.get("status") != "claimed" or expiry is None or expiry <= now:
+                raise RuntimeError(f"悬赏 {bid} 无有效租约")
+            if target.get("claimed_by") != aid:
+                raise PermissionError(f"仅当前认领者可续租悬赏 {bid}")
+            ttl = _lease_minutes(target, target.get("lease_ttl_minutes"))
+            target["lease_expires_at"] = _format_iso(max(expiry, now + timedelta(minutes=ttl)))
+            target["last_heartbeat"] = {
+                "at": _format_iso(now),
+                "progress_note": progress_note.strip()[:500],
+                "artifact_ref": artifact_ref.strip()[:500],
+            }
+            doc["updated_at"] = _format_iso(now)
+            _atomic_write_json(bp, doc)
+        return {"ok": True, "bounty": target, "bounties_url": self.github_blob("blackboard/bounties.json")}
 
     def release_bounty(
         self,
@@ -461,6 +588,8 @@ class BlackboardStore:
         bounty_id: str | None = None,
         depends_on: list[str] | None = None,
         refutes: list[str] | None = None,
+        core_route: bool = False,
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
         """将结构化 6 字段卡片强制以 `draft` 门卫状态投递至 `kb/v3/_drafts/`。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -476,7 +605,13 @@ class BlackboardStore:
         if self._find_formal_path(eid) is not None:
             raise FileExistsError(f"正式卡片已存在，禁止覆盖：{eid}")
 
+        if not isinstance(core_route, bool):
+            raise ValueError("core_route 必须为布尔值")
+        if tags is not None and (not isinstance(tags, list) or not all(isinstance(t, str) for t in tags)):
+            raise ValueError("tags 必须为字符串数组")
         card: dict[str, Any] = {
+            "core_route": core_route,
+            "tags": [t.strip() for t in tags or [] if t.strip()],
             "schema_version": 1,
             "entry_id": eid,
             "category": cat,
@@ -510,9 +645,7 @@ class BlackboardStore:
             "github_url": self.github_blob(rel),
         }
 
-    def list_drafts(self, *, limit: int = 30) -> dict[str, Any]:
-        """列出 `kb/v3/_drafts/` 待审队列摘要（不返回长正文）。"""
-        lim = max(1, min(int(limit), 100))
+    def _draft_summaries(self) -> list[dict[str, Any]]:
         draft_dir = self._drafts_dir()
         items: list[dict[str, Any]] = []
         if draft_dir.is_dir():
@@ -535,10 +668,19 @@ class BlackboardStore:
                         "bounty_id": doc.get("bounty_id"),
                         "verification_status": doc.get("verification_status", "draft"),
                         "review_count": len(doc.get("review_history") or []),
+                        "core_route": _is_core(doc),
+                        "needs_hq_review": bool(doc.get("needs_hq_review")),
+                        "hq_reason": doc.get("hq_reason"),
                         "path": rel,
                         "github_url": self.github_blob(rel),
                     }
                 )
+        return items
+
+    def list_drafts(self, *, limit: int = 30) -> dict[str, Any]:
+        """列出待审队列摘要（不返回长正文）。"""
+        lim = max(1, min(int(limit), 100))
+        items = self._draft_summaries()
         items.sort(key=lambda x: str(x.get("submitted_at") or ""))
         return {
             "ok": True,
@@ -563,6 +705,10 @@ class BlackboardStore:
         model_id: str | None = None,
         verification_method: str | None = None,
         evidence_summary: str | None = None,
+        model_family: str | None = None,
+        core_route: bool = False,
+        counterexample_ref: str | None = None,
+        lemma_gap: str | None = None,
     ) -> dict[str, Any]:
         """脱离完整 ProofMesh 主服务的纯黑板非作者独立复核与晋级/立墓碑。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -579,6 +725,11 @@ class BlackboardStore:
             raise ValueError("model_id 必须提供有效值")
         if not isinstance(verification_method, str) or _review_placeholder(verification_method):
             raise ValueError("verification_method 必须提供有效值")
+        if not isinstance(core_route, bool):
+            raise ValueError("core_route 必须为布尔值")
+        family = _model_family(model_id, model_family)
+        if not family:
+            raise ValueError("无法识别模型族，请提供 model_family")
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -608,20 +759,29 @@ class BlackboardStore:
                 "note": note,
                 "reviewed_at": now,
                 "model_id": model_id.strip(),
+                "model_family": family,
                 "verification_method": verification_method.strip(),
                 "evidence_summary": evidence_summary.strip(),
             }
 
-            if dec == "needs_revision":
-                history = list(doc.get("review_history") or [])
-                history.append(review_record)
-                doc["review_history"] = history
-                doc["review"] = review_record
+            for key, detail in (("counterexample_ref", counterexample_ref), ("lemma_gap", lemma_gap)):
+                if detail is not None:
+                    if not isinstance(detail, str) or _review_placeholder(detail):
+                        raise ValueError(f"{key} 必须提供可复核的具体证据")
+                    review_record[key] = detail.strip()
+                    doc.setdefault("hq_reason", key)
+            if core_route:
+                doc["core_route"] = True
+            pending = _review_gate(doc, review_record)
+            doc["needs_hq_review"] = bool(doc.get("hq_reason"))
+            doc["review_history"] = [*(doc.get("review_history") or []), review_record]
+            doc["review"] = review_record
+            bounty_id = doc.get("bounty_id")
+            if pending:
                 doc["trust_state"] = "draft"
-                doc["verification_status"] = "needs_revision"
+                doc["verification_status"] = pending
                 _atomic_write_json(draft_path, doc)
                 rel_out = f"kb/v3/_drafts/{eid}.json"
-                bounty_id = doc.get("bounty_id")
                 result_state = "draft"
             else:
                 if self._find_formal_path(eid) is not None:
@@ -677,20 +837,15 @@ class BlackboardStore:
                         refute_targets.append(_safe_id(refutes_entry_id, "refutes_entry_id"))
                     doc["refutes"] = list(dict.fromkeys(refute_targets))
 
-                history = list(doc.get("review_history") or [])
-                history.append(review_record)
-                doc["review_history"] = history
-                doc["review"] = review_record
                 rel_out = f"kb/v3/{cat}/{eid}.json"
                 target_path = self.root / rel_out
                 _atomic_write_json(target_path, doc)
                 draft_path.unlink()
-                bounty_id = doc.get("bounty_id")
 
                 if dec == "refuted" and doc.get("refutes"):
                     marked_stale = self._propagate_refutation(eid, list(doc.get("refutes") or []))
 
-        if bounty_id and bounty_action:
+        if bounty_id and bounty_action and pending not in ("needs_second_review", "disputed"):
             bounty_updated = self._update_bounty_after_review(str(bounty_id), bounty_action, rid)
 
         return {
@@ -698,6 +853,10 @@ class BlackboardStore:
             "entry_id": eid,
             "decision": dec,
             "trust_state": result_state,
+            "verification_status": doc["verification_status"],
+            "needs_hq_review": doc["needs_hq_review"],
+            "hq_reason": doc.get("hq_reason"),
+            "model_family": family,
             "path": rel_out,
             "github_url": self.github_blob(rel_out),
             "lean_receipt": lean_receipt,
@@ -764,6 +923,7 @@ class BlackboardStore:
                             "id": bid,
                             "title": title[:160],
                             "role": role,
+                            "task_type": _task_type(item),
                             "priority": priority,
                             "status": "open",
                             "claimed_by": None,
