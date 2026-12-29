@@ -277,6 +277,20 @@ class GateTests(unittest.TestCase):
         )
         self.assertFalse(calibration.passes(state, review))
 
+    def test_punctuated_placeholder_prefix_rejects_otherwise_valid_review(self):
+        state = {"seed": f"{0:064x}", "challenge_id": "opaque"}
+        review = _server_review(state)
+        review["evidence_summary"] = "L.G.T.M. " + review["evidence_summary"]
+        self.assertFalse(calibration.passes(state, review))
+
+    def test_negative_pair_contribution_cannot_match_positive_one(self):
+        state = {"seed": f"{3:064x}", "challenge_id": "opaque"}
+        review = _server_review(state)
+        for value in ("-1", "−1", "- 1", "+1", "1"):
+            with self.subTest(value=value):
+                review["evidence_summary"] = f"Each pair contributes {value}. check=101."
+                self.assertEqual(calibration.passes(state, review), value in ("+1", "1"))
+
     def test_independent_explanations_may_quote_short_mathematical_terms(self):
         explanations = (
             "The square 13² survives because trial division omits 13.",

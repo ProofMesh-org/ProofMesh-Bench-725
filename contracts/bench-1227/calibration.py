@@ -78,7 +78,8 @@ def _independent_reason(evidence: str, draft: str) -> str:
         return ""
 
     def words(text: str) -> list[str]:
-        return re.findall(r"[^\W_]+", text.casefold())
+        # A negative contribution must not become a positive witness during tokenization.
+        return re.findall(r"[-−]\s*\d+|[^\W_]+", text.casefold())
 
     def phrases(tokens: list[str]):
         return zip(tokens, tokens[1:], tokens[2:], tokens[3:])

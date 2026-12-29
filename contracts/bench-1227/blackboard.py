@@ -127,17 +127,26 @@ def _safe_id(value: str, label: str = "id") -> str:
     return text
 
 
+_REVIEW_PLACEHOLDERS = frozenset({
+    "", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none", "null", "todo",
+    "tbd", "未提供", "无", "placeholder", "fixme", "xxx", "待定", "待补充", "暂无",
+})
+
+
 def _review_placeholder(text: str) -> bool:
-    compact = re.sub(r"[\W_]+", "", text.casefold())
-    return compact in {"", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none",
-                       "null", "todo", "tbd", "未提供", "无", "placeholder", "fixme", "xxx",
-                       "待定", "待补充", "暂无"}
+    return re.sub(r"[\W_]+", "", text.casefold()) in _REVIEW_PLACEHOLDERS
 
 
 def starts_with_review_placeholder(text: str) -> bool:
-    """Use the same vocabulary for leading labels such as 'N/A:' or 'Looks good!'."""
-    words = re.findall(r"[^\W_]+", text.casefold())
-    return any(_review_placeholder("".join(words[:n])) for n in range(1, min(3, len(words)) + 1))
+    """Ignore punctuation between parts of a leading label such as 'L.G.T.M.'."""
+    prefix = ""
+    for part in re.finditer(r"[^\W_]+", text.casefold()):
+        prefix += part.group()
+        if prefix in _REVIEW_PLACEHOLDERS:
+            return True
+        if not any(label.startswith(prefix) for label in _REVIEW_PLACEHOLDERS):
+            break
+    return False
 
 
 def validate_review_evidence(model_id: str, verification_method: str, evidence_summary: str) -> None:
