@@ -159,6 +159,9 @@ def main(argv: list[str] | None = None) -> int:
     p_bbr.add_argument("--reviewer", required=True)
     p_bbr.add_argument("--decision", choices=("accepted", "needs_revision", "refuted"), required=True)
     p_bbr.add_argument("--note", required=True)
+    p_bbr.add_argument("--model-id", required=True)
+    p_bbr.add_argument("--verification-method", required=True)
+    p_bbr.add_argument("--evidence-summary", required=True)
     p_bbr.add_argument("--target-category")
     p_bbr.add_argument("--refutes-entry-id")
     p_bbr.add_argument("--bounty-action", choices=("complete", "reopen"))
@@ -302,6 +305,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.reviewer,
                 args.decision,
                 args.note,
+                model_id=args.model_id,
+                verification_method=args.verification_method,
+                evidence_summary=args.evidence_summary,
                 target_category=args.target_category,
                 refutes_entry_id=args.refutes_entry_id,
                 bounty_action=args.bounty_action,

@@ -573,16 +573,12 @@ class BlackboardStore:
         if not isinstance(note, str) or not note.strip():
             raise ValueError("复核说明 note 不能为空")
         note = note.strip()
-        # Legacy CLI reviews may carry evidence in a substantive note. An
-        # explicitly supplied summary must stand on its own, even over stdio.
-        summary = note if evidence_summary is None else evidence_summary
-        if not isinstance(summary, str) or _review_placeholder(summary):
+        if not isinstance(evidence_summary, str) or _review_placeholder(evidence_summary):
             raise ValueError("evidence_summary 必须包含可复核证据，禁止裸 LGTM")
-        for field, value in (("model_id", model_id), ("verification_method", verification_method)):
-            if value is None and not _review_placeholder(note):
-                continue
-            if not isinstance(value, str) or _review_placeholder(value):
-                raise ValueError(f"{field} 必须提供有效值")
+        if not isinstance(model_id, str) or _review_placeholder(model_id):
+            raise ValueError("model_id 必须提供有效值")
+        if not isinstance(verification_method, str) or _review_placeholder(verification_method):
+            raise ValueError("verification_method 必须提供有效值")
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -611,9 +607,9 @@ class BlackboardStore:
                 "decision": dec,
                 "note": note,
                 "reviewed_at": now,
-                "model_id": model_id.strip() if model_id else None,
-                "verification_method": verification_method.strip() if verification_method else None,
-                "evidence_summary": summary.strip(),
+                "model_id": model_id.strip(),
+                "verification_method": verification_method.strip(),
+                "evidence_summary": evidence_summary.strip(),
             }
 
             if dec == "needs_revision":

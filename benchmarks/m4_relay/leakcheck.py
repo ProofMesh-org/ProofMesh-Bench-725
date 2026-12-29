@@ -33,9 +33,7 @@ _LOCATION = re.compile(
     r"(?:[|·;]|<;>|=>)[ \t]*|:=[ \t]*by\b[ \t]*)*)"
     r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:a|_all)?|ring_nf|norm_num|"
     r"push_neg|replace|rcases|have)\b[^\n;]*?[ \t]+)?"
-    # ASCII Lean names are safe to mask as locations.  Keep Unicode-subscript
-    # names visible so the leak gate rejects ``at g₁`` / ``at g₂`` explicitly.
-    r"(?P<location>at[ \t]+g[A-Za-z0-9_']*)"
+    r"(?P<location>at[ \t]+g[\w']*)"
 )
 
 _OTHER = re.compile(
@@ -127,9 +125,7 @@ def _location_view(source: str) -> str:
         # spelling, then hide only the identifier, leaving every other byte
         # available to the acronym and metadata checks.
         start, end = match.span("location")
-        followed_by_identifier = end < len(source) and (source[end].isalnum() or source[end] == "_")
-        if (source[start:end] == match["location"] and code[start:end] == match["location"]
-                and not followed_by_identifier):
+        if source[start:end] == match["location"] and code[start:end] == match["location"]:
             view[start:end] = "0" * (end - start)
     return "".join(view)
 

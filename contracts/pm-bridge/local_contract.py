@@ -291,18 +291,17 @@ private def report (tag source target helper original : String) : Elab.Command.C
 
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     """Terminate a timed-out verifier and every child it launched."""
-    if proc.poll() is not None:
-        return
-    try:
-        if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        else:
-            proc.kill()
-    except (OSError, ProcessLookupError):
+    if os.name == "posix":
+        # start_new_session makes pid the group ID. The group can outlive
+        # its leader when a descendant still holds a pipe open.
         try:
-            proc.kill()
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
         except OSError:
-            pass
+            pass  # Fall back to killing the direct child.
+    proc.kill()
 
 
 def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple[int, str, str, bool]:
@@ -319,7 +318,16 @@ def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple
         stdout, stderr = proc.communicate(program + "\n", timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_process_group(proc)
-        stdout, stderr = proc.communicate()
+        try:
+            stdout, stderr = proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            # A detached child can retain a pipe even after the group dies.
+            # Keep cleanup within the outer adapter's five-second grace.
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            proc.wait(timeout=1.0)
+            stdout = stderr = ""
         return proc.returncode, stdout or "", stderr or "", True
     return proc.returncode, stdout or "", stderr or "", False
 

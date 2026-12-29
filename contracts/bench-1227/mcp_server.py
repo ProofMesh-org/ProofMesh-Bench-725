@@ -270,7 +270,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "脱离完整 ProofMesh Host 的纯黑板非作者独立复核（严禁自审；支持 Lean 4.36.0 核验晋级 verified、证伪立墓碑并传播 needs_recheck）。",
         "inputSchema": {
             "type": "object",
-            "required": ["entry_id", "reviewer_id", "decision", "note"],
+            "required": ["entry_id", "reviewer_id", "decision", "note",
+                         "model_id", "verification_method", "evidence_summary"],
             "properties": {
                 "entry_id": {"type": "string"},
                 "reviewer_id": {"type": "string"},

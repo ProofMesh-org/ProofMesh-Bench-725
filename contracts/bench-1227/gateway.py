@@ -59,6 +59,23 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 - 复核权限只由 HQ 在校准或审批后提升。
 """
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Scope authorization is independent of the single-writer lock. New tools
+# (including extensions) require an explicit opt-in for registered accounts.
+_DRAFT_QUESTION_TOOLS = frozenset({
+    "pm1227_atlas_query",
+    "pm1227_pm_list_work",
+    "pm1227_pm_get_work",
+    "pm1227_pm_get_delivery",
+    "pm1227_blackboard_overview",
+    "pm1227_blackboard_list_drafts",
+    "pm1227_tools_list",
+    "pm1227_extensions_list",
+    "pm1227_blackboard_post",
+})
+_SCOPED_TOOLS = {
+    "draft_question": _DRAFT_QUESTION_TOOLS,
+    "reviewer": _DRAFT_QUESTION_TOOLS | {"pm1227_blackboard_review"},
+}
 _WRITE_TOOLS = frozenset(
     {
         "pm1227_blackboard_claim",
@@ -90,6 +107,14 @@ def _safe_int_header(value: str | None) -> int | None:
     return num if num >= 0 else None
 
 
+def _token_path(path: str | Path) -> Path:
+    # Preserve the final component so a symlink never becomes a write target.
+    path = Path(path).absolute()
+    if path.is_symlink():
+        raise ValueError("token file must not be a symlink")
+    return path
+
+
 class GatewayAuth:
     """Bearer 令牌表鉴权（支持角色与审稿/编辑部权限开关）。"""
 
@@ -100,7 +125,7 @@ class GatewayAuth:
         token_file: str | Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
-        self.token_file = Path(token_file).resolve() if token_file else None
+        self.token_file = _token_path(token_file) if token_file else None
         self._tokens: dict[str, dict[str, Any]] = {}
         for tok, meta in (tokens or {}).items():
             if not isinstance(tok, str) or not tok.strip():
@@ -119,8 +144,10 @@ class GatewayAuth:
 
     @classmethod
     def from_json_file(cls, path: str | Path) -> "GatewayAuth":
-        path = Path(path)
-        data = json.loads(path.read_text(encoding="utf-8"))
+        path = _token_path(path)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
         if isinstance(data, dict) and "tokens" in data and isinstance(data["tokens"], dict):
             data = data["tokens"]
         if not isinstance(data, dict):
@@ -150,23 +177,20 @@ class GatewayAuth:
     def _persist_locked(self) -> None:
         if self.token_file is None:
             raise RuntimeError("registration token persistence is not configured")
-        path = self.token_file
+        path = _token_path(self.token_file)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(self._tokens, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         try:
-            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temp_name, path)
-            os.chmod(path, 0o600)
-        finally:
-            try:
-                os.unlink(temp_name)
-            except FileNotFoundError:
-                pass
+        except BaseException:
+            Path(temp_name).unlink(missing_ok=True)
+            raise
 
     def register_agent(self, agent_id: str) -> dict[str, Any]:
         with self._lock:
@@ -445,12 +469,8 @@ def _check_and_bind_identity(
     can_curate = bool(identity.get("can_curate", False))
     can_review = bool(identity.get("can_review", True))
     scope = str(identity.get("scope") or "full").strip().lower()
-    if tool_name in _WRITE_TOOLS and scope in {"draft_question", "reviewer"}:
-        allowed = {"pm1227_blackboard_post"}
-        if scope == "reviewer":
-            allowed.add("pm1227_blackboard_review")
-        if tool_name not in allowed:
-            return args, "当前令牌仅允许草稿/问题提交及已授予的复核操作"
+    if scope != "full" and tool_name not in _SCOPED_TOOLS.get(scope, ()):
+        return args, "当前令牌仅允许只读查询、草稿/问题提交及已授予的复核操作"
 
     if tool_name == "pm1227_blackboard_curate":
         if not can_curate:
@@ -827,8 +847,8 @@ class BlackboardGatewayServer:
                     except FileExistsError:
                         self._send_json(409, {"ok": False, "error": "agent_id_collision"})
                         return
-                    except (RuntimeError, OSError) as exc:
-                        self._send_json(503, {"ok": False, "error": type(exc).__name__})
+                    except (RuntimeError, OSError, ValueError):
+                        self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
                         return
                     self._send_json(201, {"ok": True, **result})
                     return
@@ -849,6 +869,9 @@ class BlackboardGatewayServer:
                         result = gw.auth.promote_reviewer(agent_id)
                     except KeyError:
                         self._send_json(404, {"ok": False, "error": "agent_not_found"})
+                        return
+                    except (RuntimeError, OSError, ValueError):
+                        self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
                         return
                     self._send_json(200, {"ok": True, **result})
                     return

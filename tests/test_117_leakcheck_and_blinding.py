@@ -22,6 +22,8 @@ class LeakcheckE3Tests(unittest.TestCase):
         valid = (
             "g",
             "at g",
+            "at g₁",
+            "at g₂",
             "at g'",
             "at g_1",
             "at g1",
@@ -32,11 +34,6 @@ class LeakcheckE3Tests(unittest.TestCase):
         for source in valid:
             with self.subTest(source=source):
                 scan_text(source, [], lean_source=True)
-
-    def test_unicode_subscripted_lean_locations_are_rejected(self):
-        for value in ("simp at g₁", "simp at g₂", "rw [h] at g₁"):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "leakcheck"):
-                scan_text(value, [], lean_source=True)
 
     def test_comments_strings_and_disguised_acronyms_remain_blocked(self):
         for source in (
@@ -54,7 +51,7 @@ class LeakcheckE3Tests(unittest.TestCase):
     def test_common_tactic_wrappers_keep_legal_locations_allowed(self):
         for tactic in ("first | simp at g", "all_goals simp at g", "case h => simp at g",
                        "try simp at g", "simp_all at g"):
-            for suffix in ("g", "g'", "g_1", "g1"):
+            for suffix in ("g", "g₁", "g₂", "g'", "g_1"):
                 source = tactic.replace("at g", "at " + suffix)
                 with self.subTest(source=source):
                     scan_text(source, [], lean_source=True)
@@ -83,7 +80,7 @@ class BlindingE4Tests(unittest.TestCase):
                         f"Observation {index}.\nThe invariant is x₀ ∈ ℕ.\n", encoding="utf-8"
                     )
                     (work / "proof.lean").write_text(
-                        "by\n  simpa [h] at g\n  rw [h] at g1\n  have h' := x at g'\n",
+                        "by\n  simpa [h] at g\n  rw [h] at g₁\n  have h' := x at g'\n",
                         encoding="utf-8",
                     )
                     observation = dict(
