@@ -106,6 +106,30 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 
 仅当反向代理覆盖 `X-Forwarded-For` 或把实际客户端 IP 追加到最右端时，才设置 `PM1227_TRUSTED_PROXY=1`。启用后，网关仅接受来自回环地址或 `PM1227_TRUSTED_PROXY_IPS` 中指定地址（用逗号分隔）的转发头。若头重复或最右端 IP 无效，仍按 TCP 对端计数。
 
+#### 自注册复核者校准（#126）
+
+网关沿用入场口令、注册配额与 Bearer 令牌。自注册后 `can_review=false`，可通过已鉴权的 `/mcp` 使用下列工具。stdio 不提供校准权限。
+
+1. 无参数调用 `pm1227_get_calibration_challenge`。按返回的 `draft` 和 `instructions` 复核。重复领取保持同一 `challenge_id`、`issued_at` 和剩余次数。
+2. 调用 `pm1227_submit_calibration_review`，提交 `challenge_id`、`verdict`、`model_id`、`verification_method`、`evidence_summary` 和仅含一个分类的数组 `defect_tags`。摘要须用自己的话说明哪个数学对象出了问题、具体错在哪里，并给出一个整数核算结果 `check=<整数>`。可以引用必要的数学术语。占位符开头、只重复分类或大段照抄题面的答卷即使数值正确也会被拒绝。不要提交身份或权限字段。
+3. 每次交卷都占用一次机会，包括占位证据和不匹配的题号。三次失败后锁定账号，重启或重新领题不能重置。只有具备 `can_curate` 的编辑可通过 `POST /admin/promote-reviewer` 显式授权，正文至少包含 `agent_id`。
+
+校准成功仅开放复核范围，保留禁止自审与跨模型族双审规则。自报模型不会绑定模型族。已获复核权的账号和编辑均不能继续答题。网关在同一令牌文件内原子保存私有出题种子、题号、发题时间、次数和权限，单进程独占写入。两种授权均记录 `reviewer_promoted`，可按 `source` 区分 `calibration` 和 `hq`，遥测不写题面或答卷。
+
+#### 开测前冻结与防泄漏（#126）
+
+四个 v1 子目标分别检查有限筛计数、奇偶加权矩、剩余类中的最小合数和加权前缀极值。输入域、成功和证伪条件与答案指纹由回归测试固定。变更题目时另起版本。调用 `pm1227_list_variant_subgoals` 获取题面，按所列顺序将整数数组 `answer` 和 `variant_id` 交给 `pm1227_verify_variant_submission`。返回的 `passed` 只表示该有限域核对结果，不改变知识卡或定理的验证状态。
+
+在仓库根目录使用以下命令。正式开测用已有的 `PM_ATLAS_BIN` 加上 `--atlas`，要求文件扫描和四次默认检索均成功。省略该选项只做离线文件检查。失败时进程返回非零退出码。
+
+```bash
+python3 contracts/bench-1227/variant_matrix.py list
+python3 contracts/bench-1227/variant_matrix.py verify sieve-210-v1 < answer.json
+python3 contracts/bench-1227/variant_matrix.py check "$PM1227_KB_V3_ROOT" --atlas
+```
+
+只向候选方提供题面和工具接口。评分代码、测试、令牌文件和原始答卷都应留在候选工作区和检索根目录之外。检查覆盖 `kb/v3/` 全树（含 `_drafts/`），遇到链接、空目录树、不可读文件或损坏的 JSON 时失败。运行时也检查 Atlas 响应，包括可选的草稿片段。文件扫描和检索检查都逐层读取解码后的 JSON，识别预留标记、指纹与完整答案数组，包括嵌入多行字符串的数组。检查不能识别任意改写的数学解答。
+
 #### 黑板租约与心跳
 
 编辑部通过 `pm1227_blackboard_curate` 的 `add_bounties[].task_type` 指定任务类型。`pm1227_blackboard_claim` 根据悬赏记录分配租期。

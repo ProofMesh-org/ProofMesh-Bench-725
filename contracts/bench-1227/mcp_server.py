@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 20 个中立核心工具（10 个工作台/检索/验真接口 + 9 个大黑板/审稿/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
+暴露 22 个核心工具，另有 2 个仅限网关鉴权的校准工具，并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
@@ -37,6 +37,8 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import calibration  # noqa: E402
+import variant_matrix  # noqa: E402
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient, query_atlas  # noqa: E402
 from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
@@ -368,6 +370,39 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "查看当前已加载的拓展模块、动态注册的 `ext_*` 工具、加载错误及启用说明。",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "pm1227_list_variant_subgoals",
+        "description": "列出预冻结的有限域变体、输入域和客观判据。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pm1227_verify_variant_submission",
+        "description": "按题目顺序核对整数数组，仅返回 passed，不变更知识库或信任状态。",
+        "inputSchema": {
+            "type": "object", "required": ["variant_id", "answer"],
+            "properties": {"variant_id": {"type": "string"},
+                           "answer": {"type": "array", "items": {"type": "integer"}}},
+        },
+    },
+]
+
+_CALIBRATION_SPECS = [
+    {
+        "name": calibration.GET_CHALLENGE,
+        "description": "领取或重读当前账号的复核校准题。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": calibration.SUBMIT_REVIEW,
+        "description": "提交校准复核。同一账号最多三次，通过后仅获复核权。",
+        "inputSchema": {
+            "type": "object", "required": list(calibration.REVIEW_FIELDS), "additionalProperties": False,
+            "properties": {
+                **{key: {"type": "string"} for key in calibration.REVIEW_FIELDS if key != "defect_tags"},
+                "defect_tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
+            },
+        },
+    },
 ]
 
 
@@ -626,6 +661,31 @@ class Research1227App:
         retrieval_status: str | None = None
         query_details = None
         try:
+            if name in (calibration.GET_CHALLENGE, calibration.SUBMIT_REVIEW):
+                calibrate = (meta or {}).get("calibrate")
+                if not identity or not calibrate:
+                    raise PermissionError("authenticated gateway required")
+                try:
+                    res = calibrate(identity["agent_id"], name, args)
+                except (KeyError, OSError, RuntimeError, ValueError):
+                    res = {"ok": False, "error": "calibration_unavailable"}
+                promotion = res.get("can_review") is True
+                self.telemetry.record(
+                    tool=name, ok=res["ok"], duration_ms=(time.perf_counter() - t0) * 1000,
+                    error_category=res.get("error", "none"), meta=meta,
+                    extra={"event": "reviewer_promoted", "source": "calibration",
+                           "target_agent_id": identity["agent_id"]} if promotion else None,
+                )
+                return _mcp_tool_result(res, is_error=not res["ok"])
+
+            if name in ("pm1227_list_variant_subgoals", "pm1227_verify_variant_submission"):
+                if name == "pm1227_list_variant_subgoals":
+                    res = {"variants": variant_matrix.list_variant_subgoals()}
+                else:
+                    res = variant_matrix.verify_variant_submission(args.get("variant_id"), args.get("answer"))
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000, meta=meta)
+                return _mcp_tool_result(res)
+
             if name == "pm1227_atlas_query":
                 retrieval_status = "query_failed"
                 query_details = {
@@ -1071,10 +1131,11 @@ class Research1227App:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
         if method == "tools/list":
+            gated = _CALIBRATION_SPECS if (meta or {}).get("calibrate") else []
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "result": {"tools": TOOL_SPECS + self.extension_registry.tool_specs()},
+                "result": {"tools": TOOL_SPECS + gated + self.extension_registry.tool_specs()},
             }
         if method == "tools/call":
             params = msg.get("params") or {}

@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from variant_matrix import contains_held_out
+
 DRAFT_WARNING = "[UNVERIFIED DRAFT — NOT CURATED OR VERIFIED]"
 _MAX_DRAFT_BYTES = 128 * 1024
 _MAX_DRAFT_ENTRIES = 512
@@ -122,11 +124,14 @@ def query_atlas(atlas: ResidentAtlasClient, root: Path | None, query: str, *,
         raise ValueError("include_drafts must be a boolean")
     limit = max(1, min(50, int(limit)))
     result = atlas.query(query, include_drafts=False, limit=limit, **filters)
-    if not include_drafts or not result.get("ok"):
-        return result
-    remaining = limit - len(result.get("hits") or [])
-    drafts = _draft_hits(root, query, remaining, filters) if root is not None else []
-    return {**result, "draft_hits": drafts}
+    if include_drafts and result.get("ok"):
+        remaining = limit - len(result.get("hits") or [])
+        drafts = _draft_hits(root, query, remaining, filters) if root is not None else []
+        result = {**result, "draft_hits": drafts}
+    # A stale index or an opt-in excerpt may differ from the preflight snapshot.
+    if contains_held_out(result):
+        return {"ok": False, "error": "held_out_content", "retrieval_status": "query_failed"}
+    return result
 
 
 def detect_pm_atlas_bin(explicit: str | Path | None = None) -> Path | None:
