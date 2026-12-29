@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "contracts" / "bench-1227"))
@@ -56,6 +57,53 @@ end Fibre
         self.assertEqual(promoted["trust_state"], "verified")
         self.assertEqual(promoted["verification_status"], "verified")
 
+    def test_section_end_keeps_outer_namespace_and_private_is_not_public_target(self):
+        source = """namespace Outer
+section
+theorem in_section : True := True.intro
+end
+theorem after_section : True := True.intro
+private theorem hidden : True := True.intro
+private
+  /- scoped helper -/
+  theorem hidden_too : True := True.intro
+end Outer
+"""
+        self.assertEqual(
+            extract_lean_declarations(source),
+            ["Outer.in_section", "Outer.after_section"],
+        )
+
+    def test_named_sections_and_dotted_namespaces_close_exactly(self):
+        source = """namespace Outer
+namespace A.B
+section Facts
+theorem inside : True := trivial
+end Facts
+theorem after : True := trivial
+end A.B
+theorem outside : True := trivial
+end Outer
+"""
+        self.assertEqual(extract_lean_declarations(source),
+                         ["Outer.A.B.inside", "Outer.A.B.after", "Outer.outside"])
+        mismatch = source.replace("end A.B", "end Other.B")
+        self.assertEqual(extract_lean_declarations(mismatch)[-1], "Outer.A.B.outside")
+
+    def test_real_lean_after_section_ignores_inert_forbidden_words(self):
+        source = '''namespace Outer
+section
+/- outer /- axiom #exit -/ unsafe def -/
+def text := "sorry admit sorryAx macro syntax #eval"
+end
+theorem after_section : True := True.intro
+#print axioms after_section
+end Outer
+'''
+        result = verify_lean_source(source, declaration="after_section", command=lean_command())
+        self.assertEqual(result["status"], "kernel_checked", result)
+        self.assertEqual(result["declaration"], "Outer.after_section")
+
     def test_sorry_custom_axiom_and_forged_output_are_rejected(self):
         cases = (
             "theorem bad : True := by sorry\n",
@@ -64,10 +112,29 @@ end Fibre
         )
         for source in cases:
             with self.subTest(source=source):
-                result = verify_lean_source(source, declaration="bad", command=lean_command())
-                self.assertNotEqual(result["status"], "kernel_checked", result)
+                result = verify_lean_source(source, declaration="bad")
+                self.assertEqual(result["status"], "rejected", result)
                 self.assertIsInstance(result.get("reason"), str)
                 self.assertTrue(result["reason"])
+
+    def test_unused_unsafe_declarations_are_rejected_before_target_check(self):
+        good = "theorem good : True := True.intro\n#print axioms good\n"
+        constructs = (
+            "axiom backdoor : False", "unsafe def hidden : Nat := 0",
+            'macro "evil" : term => `(True.intro)', 'syntax "evil" : term',
+            'elab "evil" : term => return Lean.mkConst ``True.intro',
+            "#eval 1", "#exit", "run_cmd pure ()", "theorem bad : False := by admit",
+            'def msg := s!"value {(sorry : Nat)}"', "def «--» := 1\naxiom rogue : False",
+            "def f_' := 0\naxiom rogue : False", "/- unterminated",
+        )
+        with patch("local_contract.lean_check", side_effect=AssertionError("launched Lean")):
+            for code in constructs:
+                for source in (code + "\n" + good, good + code):
+                    with self.subTest(source=source):
+                        result = verify_lean_source(source, declaration="good")
+                        self.assertEqual(result["status"], "rejected", result)
+                        self.assertTrue(result["reason"].strip())
+                        self.assertTrue(lean._prohibited(source))
 
     def test_comments_and_strings_cannot_forge_a_receipt(self):
         source = '''-- 'fake' does not depend on any axioms

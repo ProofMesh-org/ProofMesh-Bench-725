@@ -1227,7 +1227,8 @@ class VerifierReconcileTests(unittest.TestCase):
         self.assertEqual(replay["verdict"], "verified_irreplaceable")
         self.assertEqual(replay["dependency"], "helper")
 
-        noisy = "#eval IO.println (String.ofList (List.replicate 2100 'x'))\n" + self.consumer
+        # Exercise truncation without executing a prohibited #eval command.
+        noisy = '#check "' + 'x' * 2100 + '"\n' + self.consumer
         replay = three_way_replay(self.helper + noisy, noisy, declaration="demo", command=cmd)
         self.assertTrue(replay["removed"]["stdout_truncated"])
         self.assertIn("Unknown identifier `helper`", replay["removed"]["stdout"])
@@ -1323,7 +1324,10 @@ class VerifierReconcileTests(unittest.TestCase):
                 replay = three_way_replay(self.helper + self.consumer, self.consumer, replacement,
                                           declaration="demo", command=cmd)
                 self.assertEqual(replay["dependency"], "helper")
-                self.assertIn("unsolved goals", replay["replacement"]["stdout"])
+                if replacement.startswith("macro_rules"):
+                    self.assertEqual(replay["replacement"]["reason"], "prohibited_lean_construct")
+                else:
+                    self.assertIn("unsolved goals", replay["replacement"]["stdout"])
                 self.assertEqual(replay["verdict"], "unverified")
 
     def test_real_lean_typed_routine_failure(self):

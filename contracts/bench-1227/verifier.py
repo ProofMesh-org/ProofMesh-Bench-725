@@ -16,7 +16,7 @@ import shlex
 import shutil
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,41 +30,70 @@ import local_contract  # noqa: E402
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
 _LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
 _DECLARATION = re.compile(
-    r"^\s*(?:(?:private|protected|noncomputable|unsafe)\s+)*"
-    r"(?:theorem|lemma|def|opaque|abbrev)\s+([A-Za-z_][A-Za-z0-9_'.]*)\b"
+    rf"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:protected|noncomputable|public)\s+)*"
+    rf"(?:theorem|lemma|def|opaque|abbrev)\s+({_LEAN_NAME.pattern})"
 )
-_NAMESPACE = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$")
-_END = re.compile(r"^\s*end(?:\s+[A-Za-z_][A-Za-z0-9_'.]*)?\s*$")
+_NAMESPACE = re.compile(rf"^\s*namespace\s+({_LEAN_NAME.pattern})\s*$")
+_SECTION = re.compile(rf"^\s*(?:noncomputable\s+)?section(?:\s+({_LEAN_NAME.pattern}))?\s*$")
+_END = re.compile(rf"^\s*end(?:\s+({_LEAN_NAME.pattern}))?\s*$")
+_PRINT_AXIOMS = re.compile(rf"^[ \t]*#print[ \t]+axioms[ \t]+{_LEAN_NAME.pattern}[ \t]*(?=\r?$)", re.M)
+_UNSAFE = re.compile(r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|native_decide|run_cmd|"
+                     r"run_tac|elab|elab_rules|macro|macro_rules|syntax|unsafe|initialize|builtin_initialize|"
+                     r"implemented_by|m4KernelWitness)\b|#(?:eval|exit|run|guard_msgs)\b")
+_PLACEHOLDER = re.compile(r"\b(?:sorry|sorryAx|admit)\b")
+_RAW = re.compile(r"(?<![\w'])r(#*)\"")
+_CHAR = re.compile(r"(?<![\w'])'(?:\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|[^'\\\n])'")
 
 
-def _mask_lean_noncode(source: str) -> str:
-    """Mask comments and literals while retaining line and byte positions."""
-    masked = list(source)
-    i, n, depth = 0, len(source), 0
+def _noncode(source: str) -> Iterator[tuple[int, int, str]]:
+    """Yield half-open comment and literal spans, keeping interpolated expressions visible."""
+    i, n = 0, len(source)
+    holes: list[int] = []  # Brace depth for each open interpolation.
     while i < n:
         start = i
-        inert = True
-        if depth:
-            if source.startswith("/-", i):
-                depth += 1
-                i += 2
-            elif source.startswith("-/", i):
-                depth -= 1
-                i += 2
-            else:
-                i += 1
-        elif source.startswith("--", i):
+        if source.startswith("--", i):
             i = source.find("\n", i + 2)
-            i = n if i < 0 else i
+            if i < 0:
+                i = n
+            yield start, i, "comment"
         elif source.startswith("/-", i):
             depth = 1
             i += 2
-        elif source[i] == "r" and (raw := re.match(r'r(#*)"', source[i:])):
+            while depth and i < n:
+                if source.startswith("/-", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("-/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unterminated Lean block comment")
+            yield start, i, "comment"
+        elif source[i] == "«":
+            # Quoted identifiers can contain comment delimiters and quotes.
+            i = source.find("»", i + 1)
+            if i < 0:
+                raise ValueError("unterminated Lean identifier")
+            i += 1
+        elif source[i] == "'" and (char := _CHAR.match(source, i)):
+            i = char.end()
+            yield start, i, "char"
+        elif source[i] == "r" and (raw := _RAW.match(source, i)):
             closer = '"' + raw[1]
-            i += raw.end()
-            end = source.find(closer, i)
-            i = n if end < 0 else end + len(closer)
-        elif source[i] == '"':
+            end = source.find(closer, raw.end())
+            if end < 0:
+                raise ValueError("unterminated Lean raw string")
+            i = end + len(closer)
+            yield start, i, "raw"
+        elif source[i] == '"' or (holes and source[i] == "}" and holes[-1] == 1):
+            prev = i - 1
+            while prev >= 0 and source[prev].isspace():
+                prev -= 1
+            interpolated = source[i] == "}" or (prev >= 0 and source[prev] == "!")
+            if source[i] == "}":
+                holes.pop()
             i += 1
             while i < n:
                 if source[i] == "\\":
@@ -72,63 +101,101 @@ def _mask_lean_noncode(source: str) -> str:
                 elif source[i] == '"':
                     i += 1
                     break
-                else:
-                    i += 1
-        elif source[i] == "'" and (i == 0 or not source[i - 1].isalnum()):
-            i += 1
-            while i < n:
-                if source[i] == "\\":
-                    i += 2
-                elif source[i] == "'":
+                elif interpolated and source[i] == "{":
+                    holes.append(1)
                     i += 1
                     break
                 else:
                     i += 1
+            else:
+                raise ValueError("unterminated Lean string")
+            yield start, i, "string"
         else:
+            if holes and source[i] in "{}":
+                holes[-1] += 1 if source[i] == "{" else -1
             i += 1
-            inert = False
-        if inert:
-            for j in range(start, min(i, n)):
-                if source[j] not in "\r\n":
-                    masked[j] = " "
+    if holes:
+        raise ValueError("unterminated Lean interpolation")
+
+
+def _strip_comments_and_strings(source: str) -> str:
+    """Preserve character positions and line endings in the lexical view only."""
+    masked = list(source)
+    for start, end, _ in _noncode(source):
+        masked[start:end] = re.sub(r"[^\r\n]", " ", source[start:end])
     return "".join(masked)
 
 
-def _strip_user_axiom_prints(source: str) -> str:
-    """Remove complete code lines containing only a user axiom print."""
-    masked = _mask_lean_noncode(source)
-    result = list(source)
-    begin = 0
-    for end in range(len(source) + 1):
-        if end != len(source) and source[end] not in "\r\n":
+def _prohibited(source: str) -> bool:
+    try:
+        return bool(_UNSAFE.search(_strip_comments_and_strings(source)))
+    except ValueError:
+        return True
+
+
+def _verifier_source(source: str) -> str:
+    """The frozen bridge also greps raw text for sorry/admit. Adapt only inert occurrences."""
+    if not _PLACEHOLDER.search(source):
+        return source
+    parts = []
+    last = 0
+    for start, end, kind in _noncode(source):
+        token = source[start:end]
+        if not _PLACEHOLDER.search(token):
             continue
-        line = "".join(masked[begin:end])
-        if re.fullmatch(r"[ \t]*#print[ \t]+axioms[ \t]+" + _LEAN_NAME.pattern + r"[ \t]*", line):
-            for index in range(begin, end):
-                if source[index] not in "\r\n":
-                    result[index] = " "
-        begin = end + 1
+        parts.append(source[last:start])
+        if kind == "comment":
+            token = _PLACEHOLDER.sub(lambda m: " " * len(m[0]), token)
+        else:
+            # Preserve the literal's value, including the exact submitted UTF-8
+            # source passed as a quoted argument to ProofProbe for byte ranges.
+            if kind == "raw":
+                token = json.dumps(token[token.index('"') + 1:token.rindex('"')], ensure_ascii=False)
+            token = _PLACEHOLDER.sub(lambda m: (r"\x61" if m[0] == "admit" else r"\x73") + m[0][1:], token)
+        parts.append(token)
+        last = end
+    parts.append(source[last:])
+    return "".join(parts)
+
+
+def _strip_user_axiom_prints(source: str) -> str:
+    """Blank only print commands, retaining surrounding comment delimiters."""
+    if "#print" not in source:
+        return source
+    masked = _strip_comments_and_strings(source)
+    result = list(source)
+    for match in _PRINT_AXIOMS.finditer(masked):
+        for index in range(match.start(), match.end()):
+            if not masked[index].isspace():
+                result[index] = " "
     return "".join(result)
 
 
 def extract_lean_declarations(source: str) -> list[str]:
-    """Extract declaration names with a namespace stack in source order."""
-    stack: list[list[str]] = []
+    """Track named scopes in order. Only namespaces qualify public names."""
+    stack: list[tuple[str, str | None]] = []
     names: list[str] = []
-    for line in _mask_lean_noncode(source).splitlines():
-        namespace = _NAMESPACE.match(line)
-        if namespace:
-            stack.append(namespace[1].split("."))
-            continue
-        if _END.match(line):
-            if stack:
-                stack.pop()
-            continue
-        declaration = _DECLARATION.match(line)
-        if declaration:
+    # A private modifier can be on its own line, separated by documentation.
+    code = re.sub(r"\bprivate\s+", "private ", _strip_comments_and_strings(source))
+    for line in code.splitlines():
+        if namespace := _NAMESPACE.match(line):
+            # Lean permits both 'end A.B' and 'end B' followed by 'end A'.
+            stack.extend(("namespace", part) for part in namespace[1].split("."))
+        elif section := _SECTION.match(line):
+            stack.append(("section", section[1]))
+        elif end := _END.match(line):
+            if not end[1]:
+                if stack:
+                    stack.pop()
+            else:
+                parts = end[1].split(".")
+                if [name for _, name in stack[-len(parts):]] == parts:
+                    del stack[-len(parts):]
+        elif declaration := _DECLARATION.match(line):
             name = declaration[1]
-            prefix = [part for group in stack for part in group]
-            names.append(name if "." in name or not prefix else ".".join((*prefix, name)))
+            prefix = [part for kind, part in stack if kind == "namespace" and part]
+            names.append(name.removeprefix("_root_.") if name.startswith("_root_.")
+                         else ".".join([*prefix, name]))
     return names
 
 
@@ -196,7 +263,14 @@ def verify_lean_source(
 ) -> dict[str, Any]:
     """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
     start = time.monotonic()
-    target, found = _resolve_declaration(source, declaration, declarations)
+    try:
+        checked_source = _strip_user_axiom_prints(source)
+        if _prohibited(checked_source) or (original and _prohibited(original)):
+            raise ValueError("prohibited_lean_construct")
+        target, found = _resolve_declaration(checked_source, declaration, declarations)
+    except ValueError as exc:
+        return {"status": "rejected", "reason": str(exc),
+                "declaration": declaration, "duration_ms": int((time.monotonic() - start) * 1000)}
     if not target:
         return {"status": "unverified", "reason": "declaration_not_found", "declarations": found,
                 "declaration": None, "duration_ms": int((time.monotonic() - start) * 1000)}
@@ -209,8 +283,8 @@ def verify_lean_source(
             "duration_ms": None, "detection_ms": (time.monotonic() - start) * 1000,
         }
     res = local_contract.lean_check(
-        _strip_user_axiom_prints(source), declaration=target, command=cmd, timeout=timeout,
-        helper=helper, original=original,
+        _verifier_source(checked_source), declaration=target, command=cmd, timeout=timeout,
+        helper=helper, original=_verifier_source(original),
     )
     res["command"] = cmd
     res["declaration"] = target
