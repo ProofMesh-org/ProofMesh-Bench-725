@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 16 个中立核心工具（10 个工作台/检索/验真接口 + 5 个大黑板/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
+只暴露 19 个中立核心工具（10 个工作台/检索/验真接口 + 8 个大黑板/审稿/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
@@ -225,7 +225,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_claim",
-        "description": "按 explorer/refuter/formalizer/synthesizer 四种生态位异步认领大黑板悬赏任务（带锁防撞单）。",
+        "description": "按 explorer/refuter/formalizer/synthesizer 四种生态位异步认领大黑板悬赏任务（带锁防撞单 + 自动回收过期租约）。",
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "agent_id", "role"],
@@ -233,6 +233,51 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "bounty_id": {"type": "string"},
                 "agent_id": {"type": "string"},
                 "role": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 5, "maximum": 1440},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_release",
+        "description": "认领者主动退单或编辑部强制释放悬赏，使其恢复为 open 状态。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["bounty_id", "actor_id"],
+            "properties": {
+                "bounty_id": {"type": "string"},
+                "actor_id": {"type": "string"},
+                "reason": {"type": "string"},
+                "force": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_list_drafts",
+        "description": "列出独立大仓 `kb/v3/_drafts/` 待审草稿队列摘要（不返回大段正文）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_review",
+        "description": "脱离完整 ProofMesh Host 的纯黑板非作者独立复核（严禁自审；支持 Lean 4.36.0 核验晋级 verified、证伪立墓碑并传播 needs_recheck）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id", "reviewer_id", "decision", "note"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["accepted", "needs_revision", "refuted"]},
+                "note": {"type": "string"},
+                "target_category": {"type": "string"},
+                "refutes_entry_id": {"type": "string"},
+                "lean_source": {"type": "string"},
+                "lean_declaration": {"type": "string"},
+                "bounty_action": {"type": "string", "enum": ["complete", "reopen"]},
+                "refresh_atlas": {"type": "boolean"},
             },
         },
     },
@@ -253,19 +298,23 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "assumptions": {"type": "array", "items": {"type": "string"}},
                 "evidence": {"type": "array", "items": {"type": "string"}},
                 "next_steps": {"type": "array", "items": {"type": "string"}},
+                "depends_on": {"type": "array", "items": {"type": "string"}},
+                "refutes": {"type": "array", "items": {"type": "string"}},
                 "bounty_id": {"type": "string"},
             },
         },
     },
     {
         "name": "pm1227_blackboard_curate",
-        "description": "轻量编辑部周期性“擦黑板”：汇总最新正式卡片与悬赏状态，刷新置顶 `BLACKBOARD.md`。",
+        "description": "轻量编辑部周期性“擦黑板”：回收过期租约、增删悬赏、汇总最新正式卡片并刷新置顶 `BLACKBOARD.md`。",
         "inputSchema": {
             "type": "object",
             "required": ["editor_id"],
             "properties": {
                 "editor_id": {"type": "string"},
                 "note": {"type": "string"},
+                "add_bounties": {"type": "array", "items": {"type": "object"}},
+                "close_bounty_ids": {"type": "array", "items": {"type": "string"}},
             },
         },
     },
@@ -304,6 +353,7 @@ class TelemetryLogger:
         retrieval_status: str | None = None,
         error_message: str | None = None,
         extra: dict[str, Any] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> None:
         event: dict[str, Any] = {
             "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
@@ -317,6 +367,10 @@ class TelemetryLogger:
             event["error_message"] = error_message[:500]
         if extra:
             event["extra"] = extra
+        if meta:
+            for k in ("agent_id", "model_id", "input_tokens", "output_tokens", "baton_id", "role"):
+                if k in meta and meta[k] is not None:
+                    event[k] = meta[k]
         raw = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -344,6 +398,7 @@ class Research1227App:
         blackboard: BlackboardStore | None = None,
         telemetry_path: str | Path | None = None,
         lean_command: list[str] | None = None,
+        lean_max_concurrency: int = 2,
         extension_registry: ExtensionRegistry | None = None,
         repo_root: str | Path | None = None,
     ) -> None:
@@ -354,6 +409,8 @@ class Research1227App:
         self.blackboard = blackboard
         self.telemetry = TelemetryLogger(Path(telemetry_path or "telemetry_calls.jsonl"))
         self.lean_command = lean_command
+        self.lean_max_concurrency = max(1, int(lean_max_concurrency))
+        self._lean_semaphore = threading.Semaphore(self.lean_max_concurrency)
         self.extension_ctx = ExtensionContext(
             repo_root=self.repo_root,
             kb_v3_root=self.kb_v3_root or (self.repo_root / "kb" / "v3"),
@@ -377,7 +434,13 @@ class Research1227App:
             raise RuntimeError("未配置常驻 pm-atlas 客户端")
         return self.atlas_client
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         args = dict(arguments or {})
         t0 = time.perf_counter()
         retrieval_status: str | None = None
@@ -573,35 +636,37 @@ class Research1227App:
 
             if name == "pm1227_lean_verify":
                 timeout_secs = float(args.get("timeout_secs", DEFAULT_LEAN_TIMEOUT_SECS))
-                if args.get("removed_source") is not None:
-                    res = three_way_replay(
-                        str(args["source"]),
-                        str(args["removed_source"]),
-                        str(args["replacement_source"]) if args.get("replacement_source") is not None else None,
-                        declaration=str(args["declaration"]),
-                        command=self.lean_command,
-                        timeout=timeout_secs,
-                    )
-                    ok = res["verdict"] in ("verified_irreplaceable", "replaceable_wrapper")
-                else:
-                    res = verify_lean_source(
-                        str(args["source"]),
-                        declaration=str(args["declaration"]),
-                        command=self.lean_command,
-                        timeout=timeout_secs,
-                    )
-                    ok = res["status"] == "kernel_checked"
+                with self._lean_semaphore:
+                    if args.get("removed_source") is not None:
+                        res = three_way_replay(
+                            str(args["source"]),
+                            str(args["removed_source"]),
+                            str(args["replacement_source"]) if args.get("replacement_source") is not None else None,
+                            declaration=str(args["declaration"]),
+                            command=self.lean_command,
+                            timeout=timeout_secs,
+                        )
+                        ok = res["verdict"] in ("verified_irreplaceable", "replaceable_wrapper")
+                    else:
+                        res = verify_lean_source(
+                            str(args["source"]),
+                            declaration=str(args["declaration"]),
+                            command=self.lean_command,
+                            timeout=timeout_secs,
+                        )
+                        ok = res["status"] == "kernel_checked"
                 self.telemetry.record(
                     tool=name,
                     ok=ok,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     error_category="none" if ok else "lean_verify_nonpass",
+                    meta=meta,
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
             if name == "pm1227_blackboard_overview":
                 res = self._require_blackboard().overview(max_items=int(args.get("max_items", 8)))
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_claim":
@@ -609,8 +674,56 @@ class Research1227App:
                     str(args["bounty_id"]),
                     str(args["agent_id"]),
                     str(args["role"]),
+                    ttl_minutes=int(args.get("ttl_minutes", 90)),
                 )
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_release":
+                res = self._require_blackboard().release_bounty(
+                    str(args["bounty_id"]),
+                    str(args["actor_id"]),
+                    reason=str(args.get("reason") or ""),
+                    force=bool(args.get("force", False)),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_list_drafts":
+                res = self._require_blackboard().list_drafts(limit=int(args.get("limit", 30)))
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_review":
+                bb = self._require_blackboard()
+                has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
+                if has_lean:
+                    with self._lean_semaphore:
+                        res = bb.review_draft(
+                            str(args["entry_id"]),
+                            str(args["reviewer_id"]),
+                            str(args["decision"]),
+                            str(args["note"]),
+                            target_category=args.get("target_category"),
+                            refutes_entry_id=args.get("refutes_entry_id"),
+                            lean_source=args.get("lean_source"),
+                            lean_declaration=args.get("lean_declaration"),
+                            lean_command=self.lean_command,
+                            bounty_action=args.get("bounty_action"),
+                        )
+                else:
+                    res = bb.review_draft(
+                        str(args["entry_id"]),
+                        str(args["reviewer_id"]),
+                        str(args["decision"]),
+                        str(args["note"]),
+                        target_category=args.get("target_category"),
+                        refutes_entry_id=args.get("refutes_entry_id"),
+                        bounty_action=args.get("bounty_action"),
+                    )
+                if args.get("refresh_atlas", True) and res.get("trust_state") != "draft" and self.atlas_client is not None:
+                    res["atlas_stats"] = self.atlas_client.refresh()
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_post":
@@ -625,27 +738,31 @@ class Research1227App:
                     assumptions=args.get("assumptions"),
                     evidence=args.get("evidence"),
                     next_steps=args.get("next_steps"),
+                    depends_on=args.get("depends_on"),
+                    refutes=args.get("refutes"),
                     bounty_id=args.get("bounty_id"),
                 )
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_curate":
                 res = self._require_blackboard().curate_digest(
                     editor_id=str(args["editor_id"]),
                     note=str(args.get("note") or ""),
+                    add_bounties=args.get("add_bounties"),
+                    close_bounty_ids=args.get("close_bounty_ids"),
                 )
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if name == "pm1227_tools_list":
                 res = self._require_blackboard().list_tools(category=args.get("category"))
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if name == "pm1227_extensions_list":
                 res = self.extension_registry.describe()
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 
             if self.extension_registry.has_tool(name):
@@ -656,6 +773,7 @@ class Research1227App:
                     ok=ok,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     error_category="none" if ok else "extension_error",
+                    meta=meta,
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
@@ -665,6 +783,7 @@ class Research1227App:
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 error_category="unknown_tool",
                 error_message=f"未知工具：{name}",
+                meta=meta,
             )
             return _mcp_tool_result({"ok": False, "error": f"unknown_tool:{name}"}, is_error=True)
 
@@ -676,6 +795,7 @@ class Research1227App:
                 error_category=exc.error_code or "bridge_error",
                 retrieval_status=retrieval_status,
                 error_message=str(exc),
+                meta=meta,
             )
             return _mcp_tool_result(
                 {"ok": False, "error": exc.error_code or "bridge_error", "message": str(exc)},
@@ -690,13 +810,19 @@ class Research1227App:
                 error_category=err_cat,
                 retrieval_status=retrieval_status,
                 error_message=str(exc),
+                meta=meta,
             )
             return _mcp_tool_result(
                 {"ok": False, "error": err_cat, "message": str(exc)},
                 is_error=True,
             )
 
-    def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+    def handle_jsonrpc(
+        self,
+        msg: dict[str, Any],
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         """处理单条 MCP JSON-RPC 2.0 消息（通知返回 None）。"""
         method = msg.get("method", "")
         msg_id = msg.get("id")
@@ -722,7 +848,7 @@ class Research1227App:
             }
         if method == "tools/call":
             params = msg.get("params") or {}
-            res = self.call_tool(str(params.get("name") or ""), params.get("arguments"))
+            res = self.call_tool(str(params.get("name") or ""), params.get("arguments"), meta=meta)
             return {"jsonrpc": "2.0", "id": msg_id, "result": res}
         if msg_id is None:
             return None
@@ -792,12 +918,14 @@ def build_app_from_env() -> Research1227App:
         )
         for ext_dir in ext_dirs:
             ext_registry.load_dir(ext_dir, ext_ctx)
+    lean_max_concurrency = max(1, int(os.environ.get("PM1227_LEAN_MAX_CONCURRENCY", "2") or "2"))
     return Research1227App(
         pm_client=pm_client,
         atlas_client=atlas_client,
         kb_v3_root=kb_v3_root,
         blackboard=blackboard,
         telemetry_path=telemetry_path,
+        lean_max_concurrency=lean_max_concurrency,
         extension_registry=ext_registry,
         repo_root=repo_root,
     )

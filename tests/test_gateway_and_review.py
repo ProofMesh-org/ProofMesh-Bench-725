@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""纯黑板审稿闭环、租约回收、编辑部增删悬赏、单写入者 HTTP/MCP 网关与 Git 同步单测。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCH_1227_DIR = ROOT / "contracts" / "bench-1227"
+if str(BENCH_1227_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_1227_DIR))
+
+from blackboard import BlackboardStore  # noqa: E402
+from gateway import BlackboardGatewayServer, GatewayAuth, GitSyncWorker  # noqa: E402
+from mcp_server import Research1227App, TOOL_SPECS  # noqa: E402
+
+
+def _make_kb_repo(base: Path) -> Path:
+    for rel in (
+        "blackboard",
+        "tools",
+        "kb/v3/lemmas",
+        "kb/v3/routes",
+        "kb/v3/barriers",
+        "kb/v3/counterexamples",
+        "kb/v3/handoffs",
+        "kb/v3/_drafts",
+    ):
+        (base / rel).mkdir(parents=True, exist_ok=True)
+    (base / "kb/v3/lemmas/lem-base.json").write_text(
+        json.dumps(
+            {
+                "entry_id": "lem-base",
+                "title": "基础引理",
+                "trust_state": "reviewed",
+                "depends_on": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (base / "kb/v3/routes/route-dep.json").write_text(
+        json.dumps(
+            {
+                "entry_id": "route-dep",
+                "title": "依赖基础引理的路线",
+                "trust_state": "reviewed",
+                "depends_on": ["lem-base"],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (base / "blackboard/state.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+    (base / "blackboard/bounties.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "bounties": [
+                    {
+                        "id": "bty-race-1",
+                        "title": "并发抢单测试悬赏",
+                        "role": "explorer",
+                        "priority": "P0",
+                        "status": "open",
+                        "claimed_by": None,
+                    },
+                    {
+                        "id": "bty-exp-1",
+                        "title": "过期租约测试悬赏",
+                        "role": "refuter",
+                        "priority": "P1",
+                        "status": "claimed",
+                        "claimed_by": "ghost-agent",
+                        "claimed_role": "refuter",
+                        "claimed_at": "2020-01-01T00:00:00Z",
+                        "lease_expires_at": (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (base / "tools/registry.json").write_text(json.dumps({"schema_version": 1, "tools": []}), encoding="utf-8")
+    return base
+
+
+def _http_json(url: str, *, method: str = "GET", body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        return exc.code, json.loads(raw) if raw.startswith("{") else {"raw": raw}
+
+
+class BlackboardReviewAndGatewayTests(unittest.TestCase):
+    def test_pure_blackboard_review_and_refutation_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            app = Research1227App(kb_v3_root=repo / "kb/v3", blackboard=bb, telemetry_path=Path(td) / "tel.jsonl")
+            self.assertEqual(len(TOOL_SPECS), 19)
+
+            # 1. 认领 + 投递草稿 + 列表（认领时已顺带回收过期的 bty-exp-1）
+            c1 = bb.claim_bounty("bty-race-1", "agent-a", "explorer", ttl_minutes=60)
+            self.assertIn("bty-exp-1", c1["reaped_expired_ids"])
+            bb.post_card(
+                entry_id="cand-review-1",
+                category="routes",
+                author_id="agent-a",
+                goal="探索新上界",
+                findings="条件成立",
+                barriers="需独立复核",
+                bounty_id="bty-race-1",
+            )
+            dl = bb.list_drafts()
+            self.assertEqual(dl["total"], 1)
+            self.assertEqual(dl["drafts"][0]["entry_id"], "cand-review-1")
+
+            # 2. 禁止自审
+            with self.assertRaises(PermissionError):
+                bb.review_draft("cand-review-1", "agent-a", "accepted", "self approve")
+
+            # 3. 退修保留在 _drafts/
+            rev1 = bb.review_draft("cand-review-1", "agent-b", "needs_revision", "补齐条件说明")
+            self.assertEqual(rev1["trust_state"], "draft")
+            self.assertTrue((repo / "kb/v3/_drafts/cand-review-1.json").is_file())
+
+            # 4. 非作者通过 → 晋级 reviewed 并关闭悬赏
+            rev2 = bb.review_draft("cand-review-1", "agent-b", "accepted", "复核通过", bounty_action="complete")
+            self.assertEqual(rev2["trust_state"], "reviewed")
+            self.assertTrue((repo / "kb/v3/routes/cand-review-1.json").is_file())
+            self.assertFalse((repo / "kb/v3/_drafts/cand-review-1.json").exists())
+            self.assertEqual(rev2["bounty_updated"]["status"], "completed")
+
+            # 5. 证伪立墓碑并传播 needs_recheck 给依赖卡片
+            bb.post_card(
+                entry_id="ce-base-1",
+                category="counterexamples",
+                author_id="agent-c",
+                goal="反驳基础引理",
+                findings="找到反例",
+                barriers="无",
+                refutes=["lem-base"],
+            )
+            r_ref = bb.review_draft("ce-base-1", "agent-b", "refuted", "反例成立")
+            self.assertEqual(r_ref["trust_state"], "refuted")
+            self.assertTrue((repo / "kb/v3/barriers/ce-base-1.json").is_file())
+            self.assertIn("lem-base", r_ref["marked_stale_entries"])
+            self.assertIn("route-dep", r_ref["marked_stale_entries"])
+            dep_doc = json.loads((repo / "kb/v3/routes/route-dep.json").read_text(encoding="utf-8"))
+            self.assertTrue(dep_doc["needs_recheck"])
+            self.assertEqual(dep_doc["stale_reason"], "refuted_by:ce-base-1")
+
+            # 6. 验证 MCP 层调用 list_drafts 与 curate 回收过期租约、增删悬赏并保留协议链接
+            bp = repo / "blackboard/bounties.json"
+            b_doc = json.loads(bp.read_text(encoding="utf-8"))
+            b_doc["bounties"].append(
+                {
+                    "id": "bty-exp-2",
+                    "title": "待修剪回收的过期悬赏",
+                    "role": "synthesizer",
+                    "priority": "P2",
+                    "status": "claimed",
+                    "claimed_by": "stale-agent",
+                    "claimed_role": "synthesizer",
+                    "claimed_at": "2020-01-01T00:00:00Z",
+                    "lease_expires_at": (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            )
+            bp.write_text(json.dumps(b_doc, ensure_ascii=False), encoding="utf-8")
+
+            res_cur = app.call_tool(
+                "pm1227_blackboard_curate",
+                {
+                    "editor_id": "editor-1",
+                    "note": "二公预演修剪",
+                    "add_bounties": [{"id": "bty-new-1", "title": "新悬赏", "role": "formalizer", "priority": "P1"}],
+                    "close_bounty_ids": ["bty-exp-1"],
+                },
+            )
+            self.assertFalse(res_cur["isError"])
+            cur_data = json.loads(res_cur["content"][0]["text"])
+            self.assertIn("bty-exp-2", cur_data["reaped_expired_ids"])
+            self.assertEqual(cur_data["added_bounty_ids"], ["bty-new-1"])
+            self.assertEqual(cur_data["closed_bounty_ids"], ["bty-exp-1"])
+            bb_md = (repo / "BLACKBOARD.md").read_text(encoding="utf-8")
+            self.assertIn("blackboard/MODERATOR_PROTOCOL.md", bb_md)
+            self.assertIn("bty-new-1", bb_md)
+
+    def test_lease_expiry_reap_and_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            ov = bb.overview()
+            self.assertEqual(ov["expired_reclaimable_count"], 1)
+
+            # 自动回收过期租约后可被新 Agent 认领
+            c = bb.claim_bounty("bty-exp-1", "agent-fresh", "refuter", ttl_minutes=30)
+            self.assertTrue(c["ok"])
+            self.assertIn("bty-exp-1", c["reaped_expired_ids"])
+            self.assertEqual(c["bounty"]["claimed_by"], "agent-fresh")
+
+            # 非认领者且非强制释放被拒
+            with self.assertRaises(PermissionError):
+                bb.release_bounty("bty-exp-1", "other-agent", force=False)
+
+            # 认领者主动退单成功
+            rel = bb.release_bounty("bty-exp-1", "agent-fresh", reason="换题")
+            self.assertEqual(rel["bounty"]["status"], "open")
+
+    def test_gateway_auth_monitor_tokens_and_10_thread_race(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            tel = Path(td) / "telemetry.jsonl"
+            bb = BlackboardStore(repo)
+            app = Research1227App(kb_v3_root=repo / "kb/v3", blackboard=bb, telemetry_path=tel)
+
+            # 非回环无令牌拒绝启动
+            with self.assertRaises(ValueError):
+                BlackboardGatewayServer(app, host="0.0.0.0", port=0, auth=GatewayAuth())
+
+            tokens = {
+                "tok-editor": {"agent_id": "editor-1", "role": "synthesizer", "can_review": True, "can_curate": True},
+                **{
+                    f"tok-a{i}": {"agent_id": f"agent-{i}", "role": "explorer", "can_review": True, "can_curate": False}
+                    for i in range(10)
+                },
+            }
+            gw = BlackboardGatewayServer(app, host="127.0.0.1", port=0, auth=GatewayAuth(tokens))
+            gw.start_background()
+            host, port = gw.server_address
+            base = f"http://{host}:{port}"
+            try:
+                # 1. /healthz, /api/blackboard, /monitor 均 200
+                st, h = _http_json(f"{base}/healthz")
+                self.assertEqual(st, 200)
+                self.assertTrue(h["ok"])
+                self.assertTrue(h["auth_enabled"])
+
+                st, ab = _http_json(f"{base}/api/blackboard")
+                self.assertEqual(st, 200)
+                self.assertIn("overview", ab)
+
+                with urllib.request.urlopen(f"{base}/monitor", timeout=10) as resp:
+                    html = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("大黑板实时监工台", html)
+
+                # 2. 无令牌 401
+                st, _ = _http_json(
+                    f"{base}/mcp",
+                    method="POST",
+                    body={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                self.assertEqual(st, 401)
+
+                # 3. 普通 Agent 调 curate 被拒 403
+                st, _ = _http_json(
+                    f"{base}/mcp",
+                    method="POST",
+                    headers={"Authorization": "Bearer tok-a0"},
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "pm1227_blackboard_curate", "arguments": {"editor_id": "agent-0"}},
+                    },
+                )
+                self.assertEqual(st, 403)
+
+                # 4. 冒名 post 被拒 403
+                st, _ = _http_json(
+                    f"{base}/mcp",
+                    method="POST",
+                    headers={"Authorization": "Bearer tok-a0"},
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "pm1227_blackboard_post",
+                            "arguments": {
+                                "entry_id": "spoof-1",
+                                "category": "routes",
+                                "author_id": "agent-1",
+                                "goal": "g",
+                                "findings": "f",
+                                "barriers": "b",
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(st, 403)
+
+                # 5. 合法 Token + Token 计量头落入遥测
+                st, r_ok = _http_json(
+                    f"{base}/mcp",
+                    method="POST",
+                    headers={
+                        "Authorization": "Bearer tok-editor",
+                        "X-Model-Id": "test-model-x",
+                        "X-Input-Tokens": "123",
+                        "X-Output-Tokens": "45",
+                        "X-Baton-Id": "baton-9",
+                    },
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "pm1227_blackboard_overview", "arguments": {}},
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertFalse(r_ok["result"]["isError"])
+                evs = [json.loads(line) for line in tel.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(evs[-1]["model_id"], "test-model-x")
+                self.assertEqual(evs[-1]["input_tokens"], 123)
+                self.assertEqual(evs[-1]["output_tokens"], 45)
+                self.assertEqual(evs[-1]["agent_id"], "editor-1")
+
+                # 6. 10 线程并发抢同一悬赏：精确 1 胜 9 败
+                barrier = threading.Barrier(10)
+                outcomes: list[bool] = []
+                lock = threading.Lock()
+
+                def _worker(idx: int) -> None:
+                    barrier.wait()
+                    code, payload = _http_json(
+                        f"{base}/mcp",
+                        method="POST",
+                        headers={"Authorization": f"Bearer tok-a{idx}"},
+                        body={
+                            "jsonrpc": "2.0",
+                            "id": 100 + idx,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "pm1227_blackboard_claim",
+                                "arguments": {"bounty_id": "bty-race-1", "agent_id": f"agent-{idx}", "role": "explorer"},
+                            },
+                        },
+                    )
+                    won = code == 200 and not payload.get("result", {}).get("isError", True)
+                    with lock:
+                        outcomes.append(won)
+
+                threads = [threading.Thread(target=_worker, args=(i,)) for i in range(10)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=15)
+
+                self.assertEqual(len(outcomes), 10)
+                self.assertEqual(sum(outcomes), 1)
+                # 验证 JSON 文件未被写坏
+                bdata = json.loads((repo / "blackboard/bounties.json").read_text(encoding="utf-8"))
+                target = next(b for b in bdata["bounties"] if b["id"] == "bty-race-1")
+                self.assertEqual(target["status"], "claimed")
+            finally:
+                gw.shutdown()
+
+    def test_git_sync_worker_commits_and_pushes_to_bare_remote(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bare = Path(td) / "remote.git"
+            work = Path(td) / "work"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+            _make_kb_repo(work)
+            subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "test-bot"], cwd=str(work), check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=str(work), check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(work), check=True)
+            (work / "BLACKBOARD.md").write_text("# init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=str(work), check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(work), check=True, capture_output=True)
+
+            # 写入新草稿后执行一次同步
+            bb = BlackboardStore(work)
+            bb.post_card(
+                entry_id="sync-draft-1",
+                category="conjectures",
+                author_id="agent-z",
+                goal="测试自动同步",
+                findings="正常",
+                barriers="无",
+            )
+            bb.curate_digest(editor_id="editor-1", note="sync")
+
+            worker = GitSyncWorker(work, writer_lock=threading.RLock(), branch="main", auto_push=True)
+            status = worker.sync_once()
+            self.assertIsNone(status["last_error"])
+            self.assertEqual(status["sync_count"], 1)
+            self.assertIsNotNone(status["last_commit"])
+            self.assertFalse(status["pending_dirty"])
+
+            remote_head = subprocess.check_output(
+                ["git", "--git-dir", str(bare), "rev-parse", "main"], text=True
+            ).strip()
+            self.assertEqual(remote_head, status["last_commit"])
+
+
+if __name__ == "__main__":
+    unittest.main()

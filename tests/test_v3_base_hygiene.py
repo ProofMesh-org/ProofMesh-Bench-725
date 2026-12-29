@@ -40,6 +40,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "atlas_client",
         "blackboard",
         "extensions",
+        "gateway",
         "handoff",
         "mcp_server",
         "verifier",
