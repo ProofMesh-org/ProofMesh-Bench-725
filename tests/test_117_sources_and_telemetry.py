@@ -50,6 +50,30 @@ class SourcesTests(unittest.TestCase):
 
 
 class TelemetryTests(unittest.TestCase):
+    def _fake_client(self, audit_path):
+        client = object.__new__(ResidentAtlasClient)
+        client.audit_path, client.relay_baton_id, client.relay_arm, client.relay_role = audit_path, "stage2", "C", "worker"
+        client.audit_write_error = None
+        client._audit_lock = threading.Lock()
+        client._rpc = lambda payload: {"ok": True, "hits": [{"doc_id": "card-1"}]}
+        return client
+
+    def test_unwritable_audit_path_does_not_break_query(self):
+        for audit_path in (Path("/proc/1/status"), Path("/proc")):
+            with self.subTest(audit_path=audit_path):
+                client = self._fake_client(audit_path)
+                result = client.query("x")
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["audit_write_error"]["code"], "audit_write_error")
+                self.assertIn(result["audit_write_error"]["error_type"], ("PermissionError", "IsADirectoryError"))
+                self.assertEqual(client.audit_write_error, result["audit_write_error"])
+
+    def test_malformed_query_summaries_fail_closed_without_string_splitting(self):
+        with self.assertRaisesRegex(ValueError, "hit_count"):
+            atlas_query_contribution([{"atlas_queries": [{"hit_card_ids": [], "hit_count": "forged"}], "sources": []}])
+        with self.assertRaisesRegex(ValueError, "hit_card_ids"):
+            atlas_query_contribution([{"atlas_queries": [{"hit_card_ids": "card-1"}], "sources": []}])
+
     def test_server_query_log_and_aggregation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "atlas.jsonl"

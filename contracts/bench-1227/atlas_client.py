@@ -63,6 +63,7 @@ class ResidentAtlasClient:
         self.relay_baton_id = relay_baton_id or os.environ.get("PM1227_RELAY_BATON_ID")
         self.relay_arm = relay_arm or os.environ.get("PM1227_RELAY_ARM")
         self.relay_role = relay_role or os.environ.get("PM1227_RELAY_ROLE", "atlas_query")
+        self.audit_write_error: dict[str, str] | None = None
         self._lock = threading.Lock()
         self._audit_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
@@ -175,13 +176,16 @@ class ResidentAtlasClient:
         except Exception as exc:
             self._write_query_audit(params, None, (time.perf_counter() - started) * 1000, str(exc))
             raise
-        self._write_query_audit(params, result, (time.perf_counter() - started) * 1000, None)
+        audit_error = self._write_query_audit(params, result, (time.perf_counter() - started) * 1000, None)
+        if audit_error is not None:
+            result = dict(result)
+            result["audit_write_error"] = audit_error
         return result
 
     def _write_query_audit(self, params: dict[str, Any], result: dict[str, Any] | None,
-                           duration_ms: float, error: str | None) -> None:
+                           duration_ms: float, error: str | None) -> dict[str, str] | None:
         if self.audit_path is None:
-            return
+            return None
         hits = result.get("hits", []) if isinstance(result, dict) else []
         ids = [hit.get("doc_id", hit.get("id")) for hit in hits if isinstance(hit, dict)]
         ids = [item for item in ids if isinstance(item, str) and item]
@@ -193,10 +197,18 @@ class ResidentAtlasClient:
         if error:
             event["error"] = error[:500]
         raw = (json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._audit_lock, self.audit_path.open("ab") as stream:
-            stream.write(raw)
-            stream.flush()
+        try:
+            self.audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._audit_lock, self.audit_path.open("ab") as stream:
+                stream.write(raw)
+                stream.flush()
+        except OSError as exc:
+            warning = {"code": "audit_write_error", "error_type": type(exc).__name__,
+                       "message": str(exc)[:500], "path": str(self.audit_path)}
+            self.audit_write_error = warning
+            return warning
+        self.audit_write_error = None
+        return None
 
     def _terminate_locked(self) -> None:
         if self._proc is None:
