@@ -270,6 +270,12 @@ def audit_packets(directory: Path, terms: list[str], count: int,
         for index, s in enumerate([submission["problem"], *submission["work"]]):
             require(isinstance(s, str), "text-only packets required")
             _audit_rendered(s, work=index > 0)
+        # A fingerprint can be split between adjacent work elements. Audit the
+        # ordered work stream both as a normal rendered stream and as an
+        # unseparated stream so the boundary itself cannot hide a marker.
+        work = submission["work"]
+        _audit_rendered("\n".join(work), work=True)
+        _audit_rendered("".join(work), work=True)
         require(not identities or not any(identities.search(s) for s in submission["work"]),
                 "worker identity in reviewer packet")
     return {"leak_audit_passed": True, "artifact_hashes": hashes}

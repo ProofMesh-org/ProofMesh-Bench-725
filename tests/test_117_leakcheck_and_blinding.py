@@ -13,6 +13,7 @@ from unittest.mock import patch
 from benchmarks.blind.blindlib.canonical import load_json
 from benchmarks.m4_relay import blinding, cli, demo, workspace
 from benchmarks.m4_relay.leakcheck import scan_text
+from benchmarks.m4_relay.manifest import write
 from benchmarks.m4_relay.schema import ARMS, now
 
 
@@ -46,6 +47,14 @@ class LeakcheckE3Tests(unittest.TestCase):
         ):
             with self.subTest(source=source), self.assertRaisesRegex(ValueError, "prohibited"):
                 scan_text(source, [], lean_source=True)
+
+    def test_common_tactic_wrappers_keep_legal_locations_allowed(self):
+        for tactic in ("first | simp at g", "all_goals simp at g", "case h => simp at g",
+                       "try simp at g", "simp_all at g"):
+            for suffix in ("g", "g₁", "g₂", "g'", "g_1"):
+                source = tactic.replace("at g", "at " + suffix)
+                with self.subTest(source=source):
+                    scan_text(source, [], lean_source=True)
 
 
 class BlindingE4Tests(unittest.TestCase):
@@ -125,6 +134,19 @@ class BlindingE4Tests(unittest.TestCase):
                 blinding.audit_packets(self.root / "packets", [], 3)
             path.write_bytes(original)
             path.chmod(0o400)
+
+    def test_work_element_boundaries_cannot_split_a_fingerprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            packets = Path(directory)
+            for work in (("pm-", "atlas"), ("Arm", " A"), ("Ａｒｍ", " Ａ"),
+                         ("research", "handoff")):
+                for packet in blinding.PACKETS:
+                    write(packets / packet / "submission.json", {"problem": "ok", "work": list(work)})
+                with self.subTest(work=work), self.assertRaises(ValueError):
+                    blinding.audit_packets(packets, [], 2)
+                for packet in blinding.PACKETS:
+                    (packets / packet / "submission.json").chmod(0o600)
+                    (packets / packet / "submission.json").unlink()
 
     def test_blind_failure_does_not_block_independent_audit_arm_archives(self):
         root = self.root

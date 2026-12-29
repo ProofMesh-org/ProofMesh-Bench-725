@@ -24,12 +24,15 @@ _ATG = re.compile(r"(?<![a-z])(?:atg|a[\W_]*t[\W_]*g(?![a-z]))", re.I)
 # decoding can never manufacture one.  The identifier suffix covers the forms
 # used by Lean names such as g₁, g₂, g', g_1 and g1.
 _LOCATION_BYTES = re.compile(rb"at[ \t]+g")
-# Permit a standalone location and the tactic forms used by Lean.  Restricting
-# the match to the beginning of a tactic line keeps prose such as ``look at g``
-# and arbitrary text from receiving the code exception.
+# Permit a standalone location and the tactic forms used by Lean.  The wrapper
+# prefixes are explicit so prose such as ``look at g`` and arbitrary text do
+# not receive the code exception.
 _LOCATION = re.compile(
-    r"(?m)^[ \t]*(?:(?:[|·;]|<;>|=>)[ \t]*|:=[ \t]*by\b[ \t]*)?"
-    r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:a)?|rcases|have)\b[^\n;]*?[ \t]+)?"
+    r"(?m)^[ \t]*(?:(?:first[ \t]*\|[ \t]*|all_goals[ \t]+|"
+    r"case[ \t]+[\w']+[ \t]*=>[ \t]*|try[ \t]+|"
+    r"(?:[|·;]|<;>|=>)[ \t]*|:=[ \t]*by\b[ \t]*)*)"
+    r"(?:(?:rw|rwa|erw|rewrite|d?simp(?:a|_all)?|ring_nf|norm_num|"
+    r"push_neg|replace|rcases|have)\b[^\n;]*?[ \t]+)?"
     r"(?P<location>at[ \t]+g[\w']*)"
 )
 
