@@ -1,6 +1,7 @@
 """1227 数学研究台（V3.0）轻量化接入包（零第三方依赖）。"""
 
 from .blackboard import BlackboardStore, DEFAULT_KB_GITHUB_URL, resolve_kb_repo_dir
+from .extensions import ExtensionContext, ExtensionRegistry
 from .handoff import (
     CONDITIONALITY_VALUES,
     DELIVERY_KINDS,
@@ -22,6 +23,8 @@ __all__ = [
     "DEFAULT_KB_GITHUB_URL",
     "DEFAULT_LEAN_TIMEOUT_SECS",
     "DELIVERY_KINDS",
+    "ExtensionContext",
+    "ExtensionRegistry",
     "TRUST_STATES",
     "ResearchHandoff",
     "detect_lean_command",
