@@ -31,8 +31,19 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
+from blackboard import resolve_kb_repo_dir  # noqa: E402
 from handoff import handoff_from_dict  # noqa: E402
 from mcp_server import build_app_from_env, serve_stdio  # noqa: E402
+
+
+def _default_kb_v3_root() -> str:
+    env_v3 = os.environ.get("PM1227_KB_V3_ROOT", "").strip()
+    if env_v3:
+        return env_v3
+    repo_dir = resolve_kb_repo_dir(_THIS_DIR.parents[1])
+    if repo_dir is not None:
+        return str(repo_dir / "kb" / "v3")
+    return str(_THIS_DIR.parents[1] / "kb" / "v3")
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
 
@@ -95,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sh.add_argument("--request-id", required=True)
     p_sh.add_argument("--entry-id", required=True)
     p_sh.add_argument("--handoff-json", required=True)
-    p_sh.add_argument("--kb-v3-root", default=str(_THIS_DIR.parents[1] / "kb" / "v3"))
+    p_sh.add_argument("--kb-v3-root", default=_default_kb_v3_root())
     p_sh.add_argument("--outbox", default=".pm1227_outbox")
     p_sh.add_argument("--sync-knowledge", action="store_true")
     p_sh.add_argument("--dry-run", action="store_true")
@@ -204,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "query":
-        kb_roots = args.kb_root or [str(_THIS_DIR.parents[1] / "kb" / "v3")]
+        kb_roots = args.kb_root or [_default_kb_v3_root()]
         with ResidentAtlasClient(kb_roots=kb_roots, lean_roots=args.lean_root) as atlas:
             res = atlas.query(
                 args.query,
@@ -216,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "refresh":
-        kb_roots = args.kb_root or [str(_THIS_DIR.parents[1] / "kb" / "v3")]
+        kb_roots = args.kb_root or [_default_kb_v3_root()]
         with ResidentAtlasClient(kb_roots=kb_roots, lean_roots=args.lean_root) as atlas:
             res = atlas.refresh()
         _print_json(res)

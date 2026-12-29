@@ -16,7 +16,14 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-KB = ROOT / "kb" / "v3"
+if os.environ.get("PM1227_KB_V3_ROOT", "").strip():
+    KB = Path(os.environ["PM1227_KB_V3_ROOT"])
+elif os.environ.get("PM1227_KB_REPO_DIR", "").strip():
+    KB = Path(os.environ["PM1227_KB_REPO_DIR"]) / "kb" / "v3"
+elif (ROOT / "external_kb" / "kb" / "v3").is_dir():
+    KB = ROOT / "external_kb" / "kb" / "v3"
+else:
+    KB = ROOT / "kb" / "v3"
 SUITE = ROOT / "benchmarks" / "retrieval_v3_eval.json"
 sys.path.insert(0, str(ROOT / "contracts" / "bench-1227"))
 
@@ -167,7 +174,7 @@ class LiveRetrieval(unittest.TestCase):
 
     def evaluate(self, path):
         return subprocess.run(
-            [str(self.binary), "eval-retrieval", "--kb-root", "kb/v3", "--eval", str(path)],
+            [str(self.binary), "eval-retrieval", "--kb-root", str(KB), "--eval", str(path)],
             cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=90,
         )
 

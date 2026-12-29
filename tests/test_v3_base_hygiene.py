@@ -38,6 +38,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "local_contract",
         "e6_handoff",
         "atlas_client",
+        "blackboard",
         "handoff",
         "mcp_server",
         "verifier",
@@ -116,7 +117,16 @@ class V3BaseHygieneTests(unittest.TestCase):
                 )
 
     def test_kb_v3_ten_categories_exist(self) -> None:
-        kb_v3 = REPO_ROOT / "kb" / "v3"
+        import os
+
+        if os.environ.get("PM1227_KB_V3_ROOT", "").strip():
+            kb_v3 = Path(os.environ["PM1227_KB_V3_ROOT"])
+        elif os.environ.get("PM1227_KB_REPO_DIR", "").strip():
+            kb_v3 = Path(os.environ["PM1227_KB_REPO_DIR"]) / "kb" / "v3"
+        elif (REPO_ROOT / "external_kb" / "kb" / "v3").is_dir():
+            kb_v3 = REPO_ROOT / "external_kb" / "kb" / "v3"
+        else:
+            kb_v3 = REPO_ROOT / "kb" / "v3"
         self.assertTrue((kb_v3 / "README.md").is_file())
         for name in REQUIRED_KB_V3_DIRS:
             self.assertTrue((kb_v3 / name).is_dir(), f"缺少 kb/v3/{name}/")

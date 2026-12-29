@@ -11,6 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ProofMesh-org/ProofMesh-KB-725-1227
+          ref: main
+          path: external_kb
           persist-credentials: false
-      - name: Run read-only #830 KB audit and emit derived index
-        run: python3 kb/scripts/audit_kb.py --kb-root kb --emit-index /tmp/kb-index.json --strict
+      - name: Run read-only #830 KB audit on external KB repo
+        run: python3 external_kb/kb/scripts/audit_kb.py --kb-root external_kb/kb --emit-index /tmp/kb-index.json --strict
