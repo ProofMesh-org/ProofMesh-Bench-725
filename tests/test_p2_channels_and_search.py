@@ -1,5 +1,6 @@
 """P2 extension, gateway and draft retrieval trust boundaries."""
 
+import io
 import json
 import sys
 import tempfile
@@ -13,7 +14,7 @@ sys.path[:0] = [str(ROOT / "contracts/bench-1227"), str(ROOT / "tests")]
 from blackboard import BlackboardStore
 from extensions import ExtensionRegistry
 from gateway import BlackboardGatewayServer, GatewayAuth
-from mcp_server import Research1227App
+from mcp_server import Research1227App, serve_stdio
 from test_gateway_and_review import _http_json, _make_kb_repo
 
 POST = "ext_blackboard_post_channel"
@@ -228,6 +229,51 @@ class P2Tests(unittest.TestCase):
         self.drafts.rename(self.kb / "elsewhere")
         self.drafts.symlink_to(self.kb / "elsewhere", target_is_directory=True)
         self.assertEqual(self.call(QUERY, query="marker", include_drafts=True)["draft_hits"], [])
+
+    def test_lone_surrogate_draft_preserves_http_and_stdio_hits(self):
+        (self.drafts / "broken.json").write_text(r'{"title":"marker \ud800"}', encoding="utf-8")
+        self.draft("valid-draft")
+        formal = [{"doc_id": "formal", "title": "有效结果"}]
+        self.atlas.query.return_value = {"ok": True, "hits": formal, "retrieval_status": "direct_hit"}
+        args = {"query": "marker", "include_drafts": True}
+
+        with self.subTest(transport="http"):
+            status, reply = self.gateway()(QUERY, **args)
+            self.assertEqual(status, 200)
+            data = json.loads(reply["result"]["content"][0]["text"])
+            self.assertEqual(data["hits"], formal)
+            self.assertEqual([hit["doc_id"] for hit in data["draft_hits"]], ["valid-draft"])
+
+        with self.subTest(transport="stdio"):
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": QUERY, "arguments": args}}
+            output = io.BytesIO()
+            with io.TextIOWrapper(output, encoding="utf-8", errors="strict") as stdout:
+                with patch("sys.stdin", io.StringIO(json.dumps(request) + "\n")), patch("sys.stdout", stdout):
+                    serve_stdio(self.app)
+                reply = json.loads(output.getvalue())
+            data = json.loads(reply["result"]["content"][0]["text"])
+            self.assertEqual(data["hits"], formal)
+            self.assertEqual([hit["doc_id"] for hit in data["draft_hits"]], ["valid-draft"])
+
+    def test_assumption_filter_is_casefolded_once_across_drafts(self):
+        class CountingFilter(str):
+            folds = 0
+
+            def __str__(self):
+                return self  # Preserve the counter through str(filter).
+
+            def casefold(self):
+                self.folds += 1
+                return super().casefold()
+
+        for i in range(3):
+            card = {"title": "marker", "assumptions": ["unrelated"] * 50 + ["Finite domain"]}
+            (self.drafts / f"card-{i}.json").write_text(json.dumps(card), encoding="utf-8")
+        assumption = CountingFilter("FINITE")
+        result = self.call(QUERY, query="marker", include_drafts=True, assumption=assumption)
+        self.assertEqual(len(result["draft_hits"]), 3)
+        self.assertEqual(assumption.folds, 1)
 
     def test_filters_and_shared_limits(self):
         for i in range(55):

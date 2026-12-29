@@ -74,6 +74,7 @@ def _draft_hits(root: Path, query: str, limit: int, filters: dict[str, Any]) -> 
             or filters.get("unconditional_only") or filters.get("primitive_only")):
         return []
     needle = query.strip().casefold()
+    assumption = str(filters.get("assumption") or "").casefold()
     hits = []
     for key, doc in _draft_documents(root):
         kind = doc.get("kind") or str(doc.get("category", "")).removesuffix("s")
@@ -90,14 +91,17 @@ def _draft_hits(root: Path, query: str, limit: int, filters: dict[str, Any]) -> 
         assumptions = _draft_strings(doc, "assumptions")
         if filters.get("tag") and str(filters["tag"]).casefold() not in (t.casefold() for t in tags):
             continue
-        if filters.get("assumption") and not any(
-            str(filters["assumption"]).casefold() in a.casefold() for a in assumptions
-        ):
+        if assumption and not any(assumption in a.casefold() for a in assumptions):
             continue
         fields = ("title", "goal", "findings", "statement", "evidence", "barriers", "next_steps")
         body = " ".join([key, *(s for field in fields for s in _draft_strings(doc, field)), *tags, *assumptions])
         match = body.casefold().find(needle)
         if match < 0:
+            continue
+        # JSON escapes can introduce lone surrogates even in valid UTF-8 files.
+        try:
+            body.encode("utf-8")
+        except UnicodeEncodeError:
             continue
         start = max(0, match - 60)
         excerpt = " ".join(body[start:start + 240].split())
