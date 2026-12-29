@@ -2,7 +2,7 @@
 """1227 研究台（V3.0）Lean 4.36.0 独立核验与三路重放校验器。
 
 复用 `contracts/pm-bridge/local_contract.py` 的 `lean_check`：
-- 默认超时放宽至 180s（覆盖三测 `r3-7536/arm_b` 122.84s 实测场景）；
+- 单文件编译默认限时 60s，显式超时上限为 300s；
 - 支持三路重放：① 原始编译 ② 删除依赖引理（确认下游真实报错）③ 常规替代重编（识别平凡包装）。
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -27,7 +28,10 @@ if str(_PM_BRIDGE_DIR) not in sys.path:
 import client as pm_bridge
 import local_contract  # noqa: E402
 
-DEFAULT_LEAN_TIMEOUT_SECS = 180.0
+# Single-file verification has a bounded circuit breaker.  Callers may raise
+# the budget for a known long proof, up to the explicit safety ceiling.
+DEFAULT_LEAN_TIMEOUT_SECS = 60.0
+MAX_LEAN_TIMEOUT_SECS = 300.0
 _LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
 _DECLARATION = re.compile(
     rf"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:protected|noncomputable|public)\s+)*"
@@ -263,6 +267,13 @@ def verify_lean_source(
 ) -> dict[str, Any]:
     """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
     start = time.monotonic()
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return {"status": "unverified", "reason": "invalid_timeout", "duration_ms": 0}
+    if not math.isfinite(timeout) or timeout <= 0:
+        return {"status": "unverified", "reason": "invalid_timeout", "duration_ms": 0}
+    timeout = min(timeout, MAX_LEAN_TIMEOUT_SECS)
     try:
         checked_source = _strip_user_axiom_prints(source)
         if _prohibited(checked_source) or (original and _prohibited(original)):

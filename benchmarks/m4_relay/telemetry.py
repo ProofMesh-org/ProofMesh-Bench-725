@@ -57,7 +57,7 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"invalid telemetry JSONL line {number}") from exc
         if not isinstance(item, dict):
             raise ValueError("telemetry record must be an object")
-        _validate_atlas_query_event(item, line_number)
+        _validate_atlas_query_event(item, number)
         rows.append(item)
     return rows
 

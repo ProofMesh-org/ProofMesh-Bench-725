@@ -115,6 +115,12 @@ def _safe_id(value: str, label: str = "id") -> str:
     return text
 
 
+def _review_placeholder(text: str) -> bool:
+    compact = re.sub(r"[\W_]+", "", text.casefold())
+    return compact in {"", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none",
+                       "null", "todo", "tbd", "未提供", "无"}
+
+
 def _is_bounty_expired(bounty: dict[str, Any], now_dt: datetime) -> bool:
     if bounty.get("status") != "claimed":
         return False
@@ -554,6 +560,9 @@ class BlackboardStore:
         lean_declaration: str | None = None,
         lean_command: list[str] | None = None,
         bounty_action: str | None = None,
+        model_id: str | None = None,
+        verification_method: str | None = None,
+        evidence_summary: str | None = None,
     ) -> dict[str, Any]:
         """脱离完整 ProofMesh 主服务的纯黑板非作者独立复核与晋级/立墓碑。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -563,6 +572,13 @@ class BlackboardStore:
             raise ValueError(f"非法复核决定：{dec!r}，可选 {VALID_REVIEW_DECISIONS}")
         if not isinstance(note, str) or not note.strip():
             raise ValueError("复核说明 note 不能为空")
+        note = note.strip()
+        if not isinstance(evidence_summary, str) or _review_placeholder(evidence_summary):
+            raise ValueError("evidence_summary 必须包含可复核证据，禁止裸 LGTM")
+        if not isinstance(model_id, str) or _review_placeholder(model_id):
+            raise ValueError("model_id 必须提供有效值")
+        if not isinstance(verification_method, str) or _review_placeholder(verification_method):
+            raise ValueError("verification_method 必须提供有效值")
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -589,8 +605,11 @@ class BlackboardStore:
                 "reviewer_id": rid,
                 "author_id": author_id,
                 "decision": dec,
-                "note": note.strip(),
+                "note": note,
                 "reviewed_at": now,
+                "model_id": model_id.strip(),
+                "verification_method": verification_method.strip(),
+                "evidence_summary": evidence_summary.strip(),
             }
 
             if dec == "needs_revision":

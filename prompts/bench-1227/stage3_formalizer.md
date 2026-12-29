@@ -8,11 +8,11 @@
 {"name":"pm1227_pm_create_work","arguments":{"project_id":"relay","work_id":"formal-a","bench_id":"research-1227","manifest_version":"3.0.0","kind":"formalize_harden","title":"验证支撑引理","spec":{"task":"核对局部声明及消费者"},"source":{"delivery_id":"up-a","version":1}}}
 ```
 
-下面第一行核验原版，第二行演示一个**可平凡替代**的负对照。每次编译超时 180s。传 `removed_source` 才进入内建三路重放（原版、删除、常规替代）。
+下面第一行核验原版，第二行演示一个**可平凡替代**的负对照。每次单文件编译默认限时 60s，调用方可在 300s 安全上限内显式调整。传 `removed_source` 才进入内建三路重放（原版、删除、常规替代）。
 
 ```jsonl
-{"name":"pm1227_lean_verify","arguments":{"source":"theorem helper : True := True.intro\ntheorem consumer : True := helper","declaration":"consumer","timeout_secs":180}}
-{"name":"pm1227_lean_verify","arguments":{"source":"theorem helper : True := True.intro\ntheorem consumer : True := helper","declaration":"consumer","removed_source":"theorem consumer : True := helper","replacement_source":"theorem consumer : True := True.intro","timeout_secs":180}}
+{"name":"pm1227_lean_verify","arguments":{"source":"theorem helper : True := True.intro\ntheorem consumer : True := helper","declaration":"consumer","timeout_secs":60}}
+{"name":"pm1227_lean_verify","arguments":{"source":"theorem helper : True := True.intro\ntheorem consumer : True := helper","declaration":"consumer","removed_source":"theorem consumer : True := helper","replacement_source":"theorem consumer : True := True.intro","timeout_secs":60}}
 ```
 
 1. 归因另做三项检查。删除必须仅破坏消费者所需的声明，常规替代不得改题，独立重做由新会话从冻结源码复跑并限时尝试旁路。保存每份源码与诊断。`replaceable_wrapper` 不计复用。缺替代、语法错、无关报错或超时不能证明不可替代，勿单凭 `verified_irreplaceable` 计分。

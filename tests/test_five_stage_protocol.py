@@ -134,6 +134,9 @@ class FiveStageProtocolTests(unittest.TestCase):
             action = by_stage[i]["pm1227_pm_review"]
             self.assertNotEqual(action["reviewer_id"], action["author_id"])
             self.assertTrue(action["entry_id"])
+        single = arguments(3, "pm1227_lean_verify")
+        self.assertNotIn("removed_source", single)
+        self.assertEqual(single["timeout_secs"], DEFAULT_LEAN_TIMEOUT_SECS)
         replay = by_stage[3]["pm1227_lean_verify"]
         self.assertTrue(replay["removed_source"] and replay["replacement_source"])
         self.assertEqual(replay["timeout_secs"], DEFAULT_LEAN_TIMEOUT_SECS)

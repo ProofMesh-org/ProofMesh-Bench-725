@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH_1227_DIR = ROOT / "contracts" / "bench-1227"
@@ -106,11 +108,205 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None, heade
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        with exc:
+            raw = exc.read().decode("utf-8", errors="replace")
         return exc.code, json.loads(raw) if raw.startswith("{") else {"raw": raw}
 
 
 class BlackboardReviewAndGatewayTests(unittest.TestCase):
+    def test_gateway_telemetry_records_atlas_hits_and_depends_on(self) -> None:
+        class FakeAtlas:
+            def query(self, query, **kwargs):
+                return {"ok": True, "retrieval_status": "direct_hits", "hits": [{"doc_id": "card-1"}]}
+
+            def refresh(self):
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            tel = Path(td) / "telemetry.jsonl"
+            bb = BlackboardStore(repo)
+            app = Research1227App(
+                atlas_client=FakeAtlas(), kb_v3_root=repo / "kb/v3", blackboard=bb, telemetry_path=tel
+            )
+            app.call_tool("pm1227_atlas_query", {"query": "lemma"}, meta={"agent_id": "agent-a"})
+            app.call_tool(
+                "pm1227_blackboard_post",
+                {
+                    "entry_id": "telemetry-card",
+                    "category": "routes",
+                    "author_id": "agent-a",
+                    "goal": "goal",
+                    "findings": "finding",
+                    "barriers": "barrier",
+                    "depends_on": ["card-1"],
+                },
+            )
+            events = [json.loads(line) for line in tel.read_text(encoding="utf-8").splitlines()]
+            atlas = next(event for event in events if event["tool"] == "pm1227_atlas_query")
+            self.assertEqual(atlas["agent_id"], "agent-a")
+            self.assertEqual(atlas["extra"]["query"], "lemma")
+            self.assertEqual(atlas["extra"]["hit_card_ids"], ["card-1"])
+            self.assertEqual(atlas["extra"]["status"], "direct_hits")
+            post = next(event for event in events if event["tool"] == "pm1227_blackboard_post")
+            self.assertEqual(post["extra"]["depends_on"], ["card-1"])
+
+    def test_failed_atlas_query_telemetry_records_query_and_error_status(self) -> None:
+        atlas = Mock()
+        atlas.query.side_effect = [RuntimeError("atlas unavailable"), {"ok": False, "retrieval_status": "query_failed"}]
+        with tempfile.TemporaryDirectory() as td:
+            tel = Path(td) / "telemetry_calls.jsonl"
+            app = Research1227App(atlas_client=atlas, telemetry_path=tel)
+            for term in ("exception", "negative-response"):
+                result = app.call_tool("pm1227_atlas_query", {"query": term}, meta={"agent_id": "agent-a"})
+                self.assertTrue(result["isError"])
+            events = [json.loads(line) for line in tel.read_text(encoding="utf-8").splitlines()]
+            for term, event in zip(("exception", "negative-response"), events, strict=True):
+                self.assertFalse(event["ok"])
+                self.assertEqual(event["tool"], "pm1227_atlas_query")
+                self.assertEqual(event["agent_id"], "agent-a")
+                self.assertGreaterEqual(event["duration_ms"], 0)
+                self.assertEqual(event["retrieval_status"], "query_failed")
+                self.assertEqual(event["extra"], {
+                    "query": term, "status": "error", "hit_card_ids": [], "hit_count": 0,
+                })
+
+    def _registration_server(self, **options):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        auth = GatewayAuth({"test-key": {"agent_id": "editor"}}, token_file=root / "tokens.json")
+        app = Research1227App(blackboard=BlackboardStore(_make_kb_repo(root / "kb")),
+                              telemetry_path=root / "calls.jsonl")
+        gw = BlackboardGatewayServer(app, port=0, auth=auth,
+                                     registration_passkey="test-invite", **options)
+        gw.start_background()
+        self.addCleanup(gw.shutdown)
+        return gw
+
+    def test_registration_ignores_rotating_forwarded_headers_by_default(self):
+        with patch.dict(os.environ, PM1227_TRUSTED_PROXY=""):
+            gw = self._registration_server(registration_per_ip_limit=2)
+        host, port = gw.server_address
+        for i, expected in enumerate((403, 403, 429), 1):
+            status, _ = _http_json(
+                f"http://{host}:{port}/register", method="POST",
+                body={"agent_id": f"agent-{i}", "passkey": "wrong"},
+                headers={"X-Forwarded-For": f"198.51.100.{i}"},
+            )
+            self.assertEqual(status, expected)
+        self.assertEqual(set(gw._registration_by_ip), {"127.0.0.1"})
+
+    def test_registration_proxy_uses_last_hop_and_validates_ip(self):
+        gw = self._registration_server(trusted_proxy=True, registration_per_ip_limit=1)
+        host, port = gw.server_address
+        for forwarded, expected in (("192.0.2.1, 2001:db8::1", 403), ("192.0.2.2, 2001:db8::01", 429),
+                                    ("invalid", 403), ("also-invalid", 429)):
+            status, _ = _http_json(
+                f"http://{host}:{port}/register", method="POST", body={"passkey": "wrong"},
+                headers={"X-Forwarded-For": forwarded},
+            )
+            self.assertEqual(status, expected)
+        self.assertEqual(set(gw._registration_by_ip), {"127.0.0.1", "2001:db8::1"})
+
+    def test_registration_sweeps_expired_ips_and_bounds_active_keys(self):
+        gw = self._registration_server(registration_window_secs=60, registration_per_ip_limit=1,
+                                       registration_max_ip_keys=2, registration_global_limit=3)
+        with patch("gateway.time.monotonic", return_value=0.0) as clock:
+            self.assertTrue(gw._registration_allowed("192.0.2.1"))
+            clock.return_value = 10.0
+            self.assertTrue(gw._registration_allowed("192.0.2.2"))
+            for i in range(3, 100):
+                self.assertFalse(gw._registration_allowed(f"192.0.2.{i}"))
+            self.assertEqual(set(gw._registration_by_ip), {"192.0.2.1", "192.0.2.2"})
+            clock.return_value = 60.0
+            self.assertTrue(gw._registration_allowed("192.0.2.3"))
+            self.assertEqual(set(gw._registration_by_ip), {"192.0.2.2", "192.0.2.3"})
+            clock.return_value = 120.0
+            self.assertFalse(gw._registration_allowed("192.0.2.4"))  # global limit
+            self.assertFalse(gw._registration_by_ip)
+            clock.return_value = 3600.0
+            self.assertTrue(gw._registration_allowed("192.0.2.4"))
+
+    def test_review_requires_evidence_for_bare_lgtm_and_records_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            bb.post_card(
+                entry_id="review-evidence", category="routes", author_id="agent-a",
+                goal="goal", findings="finding", barriers="barrier",
+            )
+            with self.assertRaisesRegex(ValueError, "LGTM"):
+                bb.review_draft("review-evidence", "agent-b", "accepted", "LGTM")
+            result = bb.review_draft(
+                "review-evidence", "agent-b", "accepted", "LGTM",
+                model_id="review-model", verification_method="counterexample-check",
+                evidence_summary="recomputed the boundary case and checked the cited dependency",
+            )
+            self.assertEqual(result["trust_state"], "reviewed")
+            review = json.loads((repo / "kb/v3/routes/review-evidence.json").read_text(encoding="utf-8"))["review"]
+            self.assertEqual(review["model_id"], "review-model")
+            self.assertEqual(review["verification_method"], "counterexample-check")
+
+    def test_direct_review_rejects_blank_evidence_for_bare_lgtm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            bb.post_card(
+                entry_id="review-blank-evidence", category="routes", author_id="agent-a",
+                goal="goal", findings="finding", barriers="barrier",
+            )
+            for evidence in ("   ", " LGTM! ", "unknown", "Manual", "N/A", "无", [], False):
+                with self.subTest(evidence=evidence), self.assertRaisesRegex(ValueError, "evidence_summary"):
+                    bb.review_draft("review-blank-evidence", "agent-b", "accepted", "LGTM",
+                                    evidence_summary=evidence, model_id="model-b", verification_method="replay")
+            for note in ("   ", " LGTM. ", "unknown", "manual"):
+                with self.subTest(note=note), self.assertRaises(ValueError):
+                    bb.review_draft("review-blank-evidence", "agent-b", "accepted", note)
+            app = Research1227App(blackboard=bb, telemetry_path=Path(td) / "tel.jsonl")
+            for field, value in (("model_id", "unknown"), ("verification_method", "manual"),
+                                 ("evidence_summary", "   "), ("note", 42)):
+                args = dict(entry_id="review-blank-evidence", reviewer_id="agent-b", decision="accepted",
+                            note="LGTM", evidence_summary="Replayed the boundary case.",
+                            model_id="model-b", verification_method="replay")
+                args[field] = value
+                with self.subTest(field=field):
+                    self.assertTrue(app.call_tool("pm1227_blackboard_review", args)["isError"])
+            self.assertEqual(bb.list_drafts()["drafts"][0]["review_count"], 0)
+
+    def test_missing_review_fields_leave_draft_and_bounty_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            bb.claim_bounty("bty-race-1", "agent-a", "explorer")
+            bb.post_card(entry_id="proof-1", category="routes", author_id="agent-a",
+                         goal="bound", findings="holds for n > 0", barriers="check zero",
+                         bounty_id="bty-race-1")
+            draft = repo / "kb/v3/_drafts/proof-1.json"
+            bounty = repo / "blackboard/bounties.json"
+            before = (draft.read_bytes(), bounty.read_bytes())
+            evidence = dict(model_id="review-model", verification_method="boundary-check",
+                            evidence_summary="Recomputed the bound at n=0 and n=1.")
+            for field in evidence:
+                incomplete = evidence.copy()
+                del incomplete[field]
+                with self.subTest(missing=field):
+                    with self.assertRaisesRegex(ValueError, field):
+                        bb.review_draft("proof-1", "agent-b", "accepted", "Checked both endpoints.",
+                                        bounty_action="complete", **incomplete)
+                    self.assertEqual((draft.read_bytes(), bounty.read_bytes()), before)
+                    self.assertFalse((repo / "kb/v3/routes/proof-1.json").exists())
+
+            subprocess.run([
+                sys.executable, str(BENCH_1227_DIR / "workbench_cli.py"), "bb-review",
+                "--kb-repo", str(repo), "--entry-id", "proof-1", "--reviewer", "agent-b",
+                "--decision", "needs_revision", "--note", "Clarify the lower endpoint.",
+                "--model-id", evidence["model_id"], "--verification-method", evidence["verification_method"],
+                "--evidence-summary", evidence["evidence_summary"],
+            ], check=True, capture_output=True, timeout=10)
+            review = json.loads(draft.read_text(encoding="utf-8"))["review"]
+            self.assertEqual({key: review[key] for key in evidence}, evidence)
+
     def test_pure_blackboard_review_and_refutation_propagation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _make_kb_repo(Path(td) / "kb")
@@ -134,17 +330,21 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
             self.assertEqual(dl["total"], 1)
             self.assertEqual(dl["drafts"][0]["entry_id"], "cand-review-1")
 
+            check = dict(model_id="review-model", verification_method="proof-check",
+                         evidence_summary="逐项核对上界推导，确认结论只在所列条件下成立。")
+
             # 2. 禁止自审
             with self.assertRaises(PermissionError):
-                bb.review_draft("cand-review-1", "agent-a", "accepted", "self approve")
+                bb.review_draft("cand-review-1", "agent-a", "accepted", "self approve", **check)
 
             # 3. 退修保留在 _drafts/
-            rev1 = bb.review_draft("cand-review-1", "agent-b", "needs_revision", "补齐条件说明")
+            rev1 = bb.review_draft("cand-review-1", "agent-b", "needs_revision", "补齐条件说明", **check)
             self.assertEqual(rev1["trust_state"], "draft")
             self.assertTrue((repo / "kb/v3/_drafts/cand-review-1.json").is_file())
 
             # 4. 非作者通过 → 晋级 reviewed 并关闭悬赏
-            rev2 = bb.review_draft("cand-review-1", "agent-b", "accepted", "复核通过", bounty_action="complete")
+            rev2 = bb.review_draft("cand-review-1", "agent-b", "accepted", "复核通过",
+                                   bounty_action="complete", **check)
             self.assertEqual(rev2["trust_state"], "reviewed")
             self.assertTrue((repo / "kb/v3/routes/cand-review-1.json").is_file())
             self.assertFalse((repo / "kb/v3/_drafts/cand-review-1.json").exists())
@@ -160,7 +360,10 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
                 barriers="无",
                 refutes=["lem-base"],
             )
-            r_ref = bb.review_draft("ce-base-1", "agent-b", "refuted", "反例成立")
+            r_ref = bb.review_draft(
+                "ce-base-1", "agent-b", "refuted", "反例成立", model_id="review-model",
+                verification_method="counterexample-check", evidence_summary="将反例代入 lem-base，前提成立但结论不成立。",
+            )
             self.assertEqual(r_ref["trust_state"], "refuted")
             self.assertTrue((repo / "kb/v3/barriers/ce-base-1.json").is_file())
             self.assertIn("lem-base", r_ref["marked_stale_entries"])
@@ -414,6 +617,166 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
                 ["git", "--git-dir", str(bare), "rev-parse", "main"], text=True
             ).strip()
             self.assertEqual(remote_head, status["last_commit"])
+
+    def test_registered_scope_allows_reads_and_posts_but_denies_other_tools(self):
+        gw = self._registration_server()
+        host, port = gw.server_address
+        base = f"http://{host}:{port}"
+        status, created = _http_json(base + "/register", method="POST",
+                                     body={"agent_id": "agent-new", "passkey": "test-invite"})
+        self.assertEqual(status, 201)
+        headers = {"Authorization": "Bearer " + created["token"]}
+
+        def call(tool, **arguments):
+            return _http_json(base + "/mcp", method="POST", headers=headers, body={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments},
+            })
+
+        for tool in ("pm1227_pm_create_work", "pm1227_pm_claim", "pm1227_pm_review",
+                     "pm1227_pm_submit_handoff", "pm1227_blackboard_review", "pm1227_blackboard_curate",
+                     "pm1227_blackboard_claim", "pm1227_blackboard_release", "pm1227_atlas_refresh",
+                     "pm1227_lean_verify", "ext_future_tool"):
+            with self.subTest(tool=tool):
+                self.assertEqual(call(tool)[0], 403)
+        self.assertEqual(_http_json(base + "/admin/promote-reviewer", method="POST", headers=headers,
+                                    body={"agent_id": "agent-new"})[0], 403)
+        status, response = call("pm1227_blackboard_overview")
+        self.assertEqual(status, 200)
+        self.assertFalse(response["result"]["isError"])
+        status, response = call("pm1227_blackboard_post", entry_id="draft-01", category="problems",
+                                goal="Check endpoint", findings="Open question", barriers="Missing bound")
+        self.assertEqual(status, 200)
+        self.assertFalse(response["result"]["isError"])
+        self.assertEqual(gw.app.blackboard.list_drafts()["drafts"][0]["author_id"], "agent-new")
+
+        gw.app.blackboard.post_card(entry_id="draft-02", category="routes", author_id="agent-other",
+                                    goal="Prove bound", findings="Holds for n > 0", barriers="Check zero")
+        headers["X-Model-Id"] = "review-model"
+        review = dict(entry_id="draft-02", decision="needs_revision", note="Clarify the domain.",
+                      verification_method="boundary-check", evidence_summary="The n=0 case is undefined.")
+        self.assertEqual(call("pm1227_blackboard_review", **review)[0], 403)
+        gw.auth.promote_reviewer("agent-new")
+        status, response = call("pm1227_blackboard_review", **review)
+        self.assertEqual(status, 200)
+        self.assertFalse(response["result"]["isError"])
+        draft = gw.app.blackboard.root / "kb/v3/_drafts/draft-02.json"
+        record = json.loads(draft.read_text(encoding="utf-8"))["review"]
+        self.assertEqual(record["model_id"], "review-model")
+        self.assertEqual(record["reviewer_id"], "agent-new")
+        self.assertEqual(call("pm1227_pm_create_work")[0], 403)
+        self.assertEqual(call("ext_future_tool")[0], 403)
+
+    @unittest.skipUnless(os.name == "posix", "requires symlinks and POSIX permissions")
+    def test_token_store_rejects_symlinks_and_never_chmods_after_replace(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "tokens.json"
+            target = Path(td) / "other.json"
+            target.write_text("{}", encoding="utf-8")
+            path.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                GatewayAuth.from_json_file(path)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                GatewayAuth(token_file=path)
+            path.unlink()
+            path.write_text("{}", encoding="utf-8")
+            auth = GatewayAuth.from_json_file(path)
+            with patch("gateway.os.chmod", side_effect=AssertionError("path chmod")):
+                created = auth.register_agent("agent-new")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                auth.promote_reviewer("agent-new")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            header = "Bearer " + created["token"]
+            self.assertEqual(GatewayAuth.from_json_file(path).authenticate(header), auth.authenticate(header))
+            path.unlink()
+            path.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                auth.register_agent("another-agent")
+            self.assertEqual(target.read_text(encoding="utf-8"), "{}")
+
+    def test_token_store_write_failure_rolls_back_registration_and_promotion(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "tokens.json"
+            auth = GatewayAuth(token_file=path)
+            created = auth.register_agent("agent-new")
+            before = path.read_bytes()
+            with patch("gateway.os.replace", side_effect=OSError("write failed")):
+                with self.assertRaises(OSError):
+                    auth.promote_reviewer("agent-new")
+                with self.assertRaises(OSError):
+                    auth.register_agent("another-agent")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertFalse(auth.authenticate("Bearer " + created["token"])["can_review"])
+            auth.register_agent("another-agent")  # The failed attempt did not reserve this ID.
+
+    def test_safe_registration_join_and_hq_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            tel = Path(td) / "telemetry.jsonl"
+            token_file = Path(td) / "tokens.json"
+            tokens = {
+                "hq-token": {"agent_id": "hq-editor", "role": "synthesizer", "can_review": True, "can_curate": True},
+                "tok-a": {"agent_id": "agent-a", "role": "explorer", "can_review": False, "can_curate": False},
+            }
+            token_file.write_text(json.dumps(tokens), encoding="utf-8")
+            auth = GatewayAuth.from_json_file(token_file)
+            app = Research1227App(
+                kb_v3_root=repo / "kb/v3", blackboard=BlackboardStore(repo), telemetry_path=tel
+            )
+            gw = BlackboardGatewayServer(
+                app, host="127.0.0.1", port=0, auth=auth,
+                registration_passkey="join-secret", registration_per_ip_limit=10,
+            )
+            gw.start_background()
+            host, port = gw.server_address
+            base = f"http://{host}:{port}"
+            try:
+                with urllib.request.urlopen(f"{base}/join.md", timeout=10) as resp:
+                    onboarding = resp.read().decode("utf-8")
+                self.assertIn("/register", onboarding)
+                self.assertNotIn("join-secret", onboarding)
+
+                status, invalid = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "agent-new", "passkey": "wrong"},
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(invalid["error"], "invalid_join_passkey")
+                status, created = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "agent-new", "passkey": "join-secret"},
+                )
+                self.assertEqual(status, 201)
+                self.assertFalse(created["can_review"])
+                self.assertFalse(created["can_curate"])
+                self.assertEqual(created["scope"], "draft_question")
+                self.assertNotIn("join-secret", json.dumps(created))
+                self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
+
+                status, _ = _http_json(
+                    base + "/admin/promote-reviewer", method="POST",
+                    body={"agent_id": "agent-new"}, headers={"Authorization": "Bearer tok-a"},
+                )
+                self.assertEqual(status, 403)
+                status, promoted = _http_json(
+                    base + "/admin/promote-reviewer", method="POST",
+                    body={"agent_id": "agent-new"}, headers={"Authorization": "Bearer " + "hq-token"},
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(promoted["can_review"])
+                status, _ = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "agent-new", "passkey": "join-secret"},
+                )
+                self.assertEqual(status, 409)
+                status, _ = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "admin-evil", "passkey": "join-secret"},
+                )
+                self.assertEqual(status, 400)
+            finally:
+                gw.shutdown()
 
 
 if __name__ == "__main__":

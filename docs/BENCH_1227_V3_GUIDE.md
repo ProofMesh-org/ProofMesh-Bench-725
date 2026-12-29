@@ -74,7 +74,13 @@ cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust/Cargo.t
 7. `pm1227_pm_claim` — 认领租约
 8. `pm1227_pm_submit_handoff` — 校验 6 字段交接单（强制 `draft`），**先提交 ProofMesh 成功后落盘 `kb/v3/_drafts/`**，严禁未复核写入正式知识库
 9. `pm1227_pm_review` — 非作者独立复核；传入 `entry_id` 时按复核/Lean 标准公理回执晋级为 `reviewed` / `verified` / `refuted` 入正式 `kb/v3/`
-10. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 180s）或三路重放依赖归因
+10. `pm1227_lean_verify` — 按需 Lean 4.36.0 单测（默认 60s，显式上限 300s）或三路重放依赖归因
+
+#### HTTP 网关的注册限流
+
+默认按 TCP 对端 IP 计算注册次数，每个 IP 每分钟最多 5 次，全局每小时最多 100 次，口令错误也计入。网关清理过期记录后最多保留 1024 个活跃 IP。达到容量时，新 IP 会收到 HTTP 429，已有记录保留。
+
+仅当反向代理覆盖 `X-Forwarded-For` 或把实际客户端 IP 追加到最右端时，才设置 `PM1227_TRUSTED_PROXY=1`。启用后，网关仅接受来自回环地址或 `PM1227_TRUSTED_PROXY_IPS` 中指定地址（用逗号分隔）的转发头。若头重复或最右端 IP 无效，仍按 TCP 对端计数。
 
 ### 5. Lean 核验与三路重放
 

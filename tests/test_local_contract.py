@@ -1,8 +1,12 @@
 import importlib.util
+import json
+import os
+import signal
 import tempfile
 import unittest
 from unittest.mock import patch
 import subprocess
+import sys
 from pathlib import Path
 
 MOD = Path(__file__).resolve().parents[1] / "contracts/pm-bridge/local_contract.py"
@@ -90,6 +94,89 @@ class LocalContractTests(unittest.TestCase):
                     result = m.lean_check("theorem smoke_true : True := trivial")
                 self.assertEqual(result["status"], expected_status)
                 self.assertEqual(result["axioms"], expected_axioms)
+
+    def _check_driver_packet(self, **data):
+        # Exercise both subprocess boundaries with a deterministic Lean stand-in.
+        packet = json.dumps({"noise": "", "data": data})
+        stub = (
+            "import json, sys; "
+            "args = sys.stdin.read().rsplit('run_cmd report ', 1)[1]; "
+            "tag, _ = json.JSONDecoder().raw_decode(args); "
+            "print(tag + sys.argv[1])"
+        )
+        return m.lean_check("theorem demo : True := by skip", declaration="demo",
+                            command=[sys.executable, "-c", stub, packet])
+
+    def test_ambiguous_axiom_output_fails_closed(self):
+        result = self._check_driver_packet(
+            output="'demo' does not depend on any axioms\n'demo' depends on axioms: [propext]",
+            target="demo", axioms=[], failed=False,
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["reason"], "ambiguous_axiom_output")
+        self.assertIsNone(result["axioms"])
+
+    def test_failed_lean_diagnostics_with_empty_stderr(self):
+        end = {"line": 1, "column": 8}
+        result = self._check_driver_packet(
+            output="unsolved", failed=True, errors=[[1, 0, "Tactic.unsolvedGoals", "unsolved"]],
+            errorEnds=[end],
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["reason"], "lean_compile_failed")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["stderr"], "")
+        self.assertTrue(result["diagnostics"]["single_unsolved"])
+        self.assertEqual(result["error_ranges"][0]["endPos"], end)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_timeout_kills_descendant_after_group_leader_exits(self):
+        # Reap the leader before the timeout. Its child inherits both output
+        # pipes, so EOF proves that cleanup reached the surviving group.
+        leader = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)']); "
+            "print('started')"
+        )
+        with subprocess.Popen([sys.executable, "-c", leader], start_new_session=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertEqual(proc.wait(timeout=5), 0)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    proc.communicate(timeout=0.05)
+                m._kill_process_group(proc)
+                self.assertEqual(proc.communicate(timeout=2), ("started\n", ""))
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_timeout_bounds_drain_when_group_is_gone_but_pipes_stay_open(self):
+        with patch.object(m.subprocess, "Popen") as launch, \
+                patch.object(os, "killpg", side_effect=ProcessLookupError) as killpg:
+            proc = launch.return_value
+            proc.pid = 123
+            proc.poll.return_value = proc.returncode = 0
+            proc.communicate.side_effect = subprocess.TimeoutExpired("lean", 0.1)
+            self.assertEqual(m._run_lean_command(["lean"], "source", 0.1), (0, "", "", True))
+            killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
+            self.assertEqual(proc.communicate.call_count, 2)
+            self.assertLess(proc.communicate.call_args.kwargs["timeout"], 5)
+            self.assertLess(proc.wait.call_args.kwargs["timeout"], 5)
+            proc.stdout.close.assert_called_once()
+            proc.stderr.close.assert_called_once()
+
+    def test_timeout_kills_the_lean_process_group_and_reports_timeout(self):
+        result = m.lean_check(
+            "theorem demo : True := trivial",
+            declaration="demo",
+            command=[sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=0.05,
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["reason"], "timeout")
 
     def test_replay_binding_review_and_dedup(self):
         with tempfile.TemporaryDirectory() as td:

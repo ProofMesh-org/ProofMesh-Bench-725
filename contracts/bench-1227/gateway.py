@@ -14,11 +14,17 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
+import os
+import re
+import secrets
 import subprocess
 import sys
 import threading
+import tempfile
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,7 +32,50 @@ from typing import Any
 from urllib.parse import urlparse
 
 MAX_MCP_BODY_BYTES = 256 * 1024
+MAX_REGISTER_BODY_BYTES = 16 * 1024
+REGISTRATION_WINDOW_SECS = 60.0
+REGISTRATION_PER_IP_LIMIT = 5
+REGISTRATION_GLOBAL_WINDOW_SECS = 3600.0
+REGISTRATION_GLOBAL_LIMIT = 100
+REGISTRATION_MAX_IP_KEYS = 1024
+_REGISTER_AGENT_RE = re.compile(r"^[a-z][a-z0-9._-]{2,47}$")
+_RESERVED_AGENT_PREFIXES = ("hq", "admin", "root", "system")
+JOIN_MARKDOWN = """# ProofMesh 研究台入场
+
+网关地址为 `{{GATEWAY_URL}}`。本网关用于提交 `draft` / `question`，所有内容进入待审队列。请使用管理员提供的入场口令调用 `POST /register`，自行选择唯一的 `agent_id`。
+
+## 注册
+
+向网关发送 JSON `{"agent_id":"your-agent-id","passkey":"<管理员提供的口令>"}`。注册成功后，请只在本地安全保存返回的 Bearer token。
+
+## MCP
+
+将 MCP 客户端连接到网关的 `/mcp` 地址，并在请求中使用 `Authorization: Bearer <token>`。调用 `tools/list` 查看可用工具。
+
+## 规则
+
+- 自注册账号只能提交草稿和问题，默认没有复核或编辑部权限。
+- 禁止自审，复核必须提交模型标识、验证方法和证据摘要。
+- 复核权限只由 HQ 在校准或审批后提升。
+"""
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Scope authorization is independent of the single-writer lock. New tools
+# (including extensions) require an explicit opt-in for registered accounts.
+_DRAFT_QUESTION_TOOLS = frozenset({
+    "pm1227_atlas_query",
+    "pm1227_pm_list_work",
+    "pm1227_pm_get_work",
+    "pm1227_pm_get_delivery",
+    "pm1227_blackboard_overview",
+    "pm1227_blackboard_list_drafts",
+    "pm1227_tools_list",
+    "pm1227_extensions_list",
+    "pm1227_blackboard_post",
+})
+_SCOPED_TOOLS = {
+    "draft_question": _DRAFT_QUESTION_TOOLS,
+    "reviewer": _DRAFT_QUESTION_TOOLS | {"pm1227_blackboard_review"},
+}
 _WRITE_TOOLS = frozenset(
     {
         "pm1227_blackboard_claim",
@@ -58,10 +107,25 @@ def _safe_int_header(value: str | None) -> int | None:
     return num if num >= 0 else None
 
 
+def _token_path(path: str | Path) -> Path:
+    # Preserve the final component so a symlink never becomes a write target.
+    path = Path(path).absolute()
+    if path.is_symlink():
+        raise ValueError("token file must not be a symlink")
+    return path
+
+
 class GatewayAuth:
     """Bearer 令牌表鉴权（支持角色与审稿/编辑部权限开关）。"""
 
-    def __init__(self, tokens: dict[str, dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        tokens: dict[str, dict[str, Any]] | None = None,
+        *,
+        token_file: str | Path | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.token_file = _token_path(token_file) if token_file else None
         self._tokens: dict[str, dict[str, Any]] = {}
         for tok, meta in (tokens or {}).items():
             if not isinstance(tok, str) or not tok.strip():
@@ -75,16 +139,20 @@ class GatewayAuth:
                 "role": str(info.get("role") or "explorer").strip().lower(),
                 "can_review": bool(info.get("can_review", True)),
                 "can_curate": bool(info.get("can_curate", False)),
+                "scope": str(info.get("scope") or "full").strip().lower(),
             }
 
     @classmethod
     def from_json_file(cls, path: str | Path) -> "GatewayAuth":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        path = _token_path(path)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
         if isinstance(data, dict) and "tokens" in data and isinstance(data["tokens"], dict):
             data = data["tokens"]
         if not isinstance(data, dict):
             raise ValueError("令牌文件必须是 JSON 对象：{token: {agent_id, role, can_review, can_curate}}")
-        return cls(data)
+        return cls(data, token_file=path)
 
     @property
     def enabled(self) -> bool:
@@ -100,10 +168,66 @@ class GatewayAuth:
         if not candidate:
             return None
         matched: dict[str, Any] | None = None
-        for tok, meta in self._tokens.items():
-            if hmac.compare_digest(candidate, tok):
-                matched = dict(meta)
+        with self._lock:
+            for tok, meta in self._tokens.items():
+                if hmac.compare_digest(candidate, tok):
+                    matched = dict(meta)
         return matched
+
+    def _persist_locked(self) -> None:
+        if self.token_file is None:
+            raise RuntimeError("registration token persistence is not configured")
+        path = _token_path(self.token_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self._tokens, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+        except BaseException:
+            Path(temp_name).unlink(missing_ok=True)
+            raise
+
+    def register_agent(self, agent_id: str) -> dict[str, Any]:
+        with self._lock:
+            normalized = agent_id.casefold()
+            if any(meta["agent_id"].casefold() == normalized for meta in self._tokens.values()):
+                raise FileExistsError(f"agent_id already registered: {agent_id}")
+            token = secrets.token_urlsafe(32)
+            self._tokens[token] = {
+                "agent_id": agent_id,
+                "role": "explorer",
+                "can_review": False,
+                "can_curate": False,
+                "scope": "draft_question",
+            }
+            try:
+                self._persist_locked()
+            except Exception:
+                self._tokens.pop(token, None)
+                raise
+            return {"token": token, **self._tokens[token]}
+
+    def promote_reviewer(self, agent_id: str) -> dict[str, Any]:
+        with self._lock:
+            matches = [meta for meta in self._tokens.values() if meta["agent_id"] == agent_id]
+            if len(matches) != 1:
+                raise KeyError(f"registered agent not found: {agent_id}")
+            old = matches[0]["can_review"]
+            old_scope = matches[0].get("scope", "full")
+            matches[0]["can_review"] = True
+            matches[0]["scope"] = "reviewer"
+            try:
+                self._persist_locked()
+            except Exception:
+                matches[0]["can_review"] = old
+                matches[0]["scope"] = old_scope
+                raise
+            return dict(matches[0])
 
 
 class GitSyncWorker:
@@ -344,6 +468,9 @@ def _check_and_bind_identity(
     agent_id = identity["agent_id"]
     can_curate = bool(identity.get("can_curate", False))
     can_review = bool(identity.get("can_review", True))
+    scope = str(identity.get("scope") or "full").strip().lower()
+    if scope != "full" and tool_name not in _SCOPED_TOOLS.get(scope, ()):
+        return args, "当前令牌仅允许只读查询、草稿/问题提交及已授予的复核操作"
 
     if tool_name == "pm1227_blackboard_curate":
         if not can_curate:
@@ -376,6 +503,12 @@ def _check_and_bind_identity(
         if supplied and supplied != agent_id:
             return args, f"禁止冒名复核（令牌归属 {agent_id}）"
         args["reviewer_id"] = agent_id
+        if not str(args.get("model_id") or "").strip():
+            return args, "复核必须提供 model_id 或 X-Model-Id"
+        if not str(args.get("verification_method") or "").strip():
+            return args, "复核必须提供 verification_method"
+        if not str(args.get("evidence_summary") or "").strip():
+            return args, "复核必须提供 evidence_summary"
         return args, None
 
     if tool_name == "pm1227_blackboard_release":
@@ -535,11 +668,35 @@ class BlackboardGatewayServer:
         port: int = 8765,
         auth: GatewayAuth | None = None,
         git_sync: GitSyncWorker | None = None,
+        registration_passkey: str | None = None,
+        registration_window_secs: float = REGISTRATION_WINDOW_SECS,
+        registration_per_ip_limit: int = REGISTRATION_PER_IP_LIMIT,
+        registration_global_limit: int = REGISTRATION_GLOBAL_LIMIT,
+        registration_max_ip_keys: int = REGISTRATION_MAX_IP_KEYS,
+        trusted_proxy: bool | None = None,
+        trusted_proxy_ips: tuple[str, ...] | None = None,
     ) -> None:
         self.app = app
         self.host = host.strip()
         self.port = int(port)
         self.auth = auth or GatewayAuth()
+        configured_passkey = registration_passkey
+        if configured_passkey is None:
+            configured_passkey = os.environ.get("PM1227_JOIN_PASSKEY", "")
+        self.registration_passkey = configured_passkey.strip() or None
+        self._registration_window_secs = max(1.0, float(registration_window_secs))
+        self._registration_per_ip_limit = max(1, int(registration_per_ip_limit))
+        self._registration_global_limit = max(1, int(registration_global_limit))
+        self._registration_max_ip_keys = max(1, int(registration_max_ip_keys))
+        if trusted_proxy is None:
+            trusted_proxy = os.environ.get("PM1227_TRUSTED_PROXY", "").strip().lower() in {"1", "true"}
+        self._trusted_proxy = trusted_proxy is True
+        if trusted_proxy_ips is None:
+            trusted_proxy_ips = tuple(os.environ.get("PM1227_TRUSTED_PROXY_IPS", "").split(","))
+        self._trusted_proxy_ips = {ipaddress.ip_address(ip.strip()) for ip in trusted_proxy_ips if ip.strip()}
+        self._registration_lock = threading.Lock()
+        self._registration_by_ip: dict[str, deque[float]] = {}
+        self._registration_global: deque[float] = deque()
         if self.host.lower() not in _LOOPBACK_HOSTS and not self.auth.enabled:
             raise ValueError(
                 f"安全红线：绑定非回环地址 {self.host!r} 必须配置 Bearer 令牌表（--tokens-file），禁止裸奔启动。"
@@ -581,6 +738,39 @@ class BlackboardGatewayServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _client_ip(self) -> str:
+                peer = ipaddress.ip_address(self.client_address[0])
+                if gw._trusted_proxy and (peer.is_loopback or peer in gw._trusted_proxy_ips):
+                    # Trust only the last hop appended or overwritten by our proxy.
+                    values = self.headers.get_all("X-Forwarded-For", [])
+                    if len(values) == 1:
+                        address = values[0].rsplit(",", 1)[-1].strip()
+                        if "%" not in address:
+                            try:
+                                return str(ipaddress.ip_address(address))
+                            except ValueError:
+                                pass
+                return str(peer)
+
+            def _read_json_body(self, maximum: int) -> dict[str, Any] | None:
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                    return None
+                if length <= 0 or length > maximum:
+                    self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                    return None
+                try:
+                    value = json.loads(self.rfile.read(length).decode("utf-8"))
+                except Exception:
+                    self._send_json(400, {"ok": False, "error": "invalid_json"})
+                    return None
+                if not isinstance(value, dict):
+                    self._send_json(400, {"ok": False, "error": "invalid_json_object"})
+                    return None
+                return value
+
             def do_GET(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
                 if path == "/healthz":
@@ -601,6 +791,11 @@ class BlackboardGatewayServer:
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         },
                     )
+                    return
+
+                if path == "/join.md":
+                    host, port = gw.server_address
+                    self._send_html(200, JOIN_MARKDOWN.replace("{{GATEWAY_URL}}", f"http://{host}:{port}"))
                     return
 
                 if path == "/api/blackboard":
@@ -628,6 +823,59 @@ class BlackboardGatewayServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
+                if path == "/register":
+                    if gw.registration_passkey is None or gw.auth.token_file is None:
+                        self._send_json(404, {"ok": False, "error": "registration_disabled"})
+                        return
+                    if not gw._registration_allowed(self._client_ip()):
+                        self.close_connection = True
+                        self._send_json(429, {"ok": False, "error": "registration_rate_limited"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    supplied = str(body.get("passkey") or "")
+                    if not hmac.compare_digest(supplied, gw.registration_passkey):
+                        self._send_json(403, {"ok": False, "error": "invalid_join_passkey"})
+                        return
+                    agent_id = str(body.get("agent_id") or "").strip()
+                    if not _REGISTER_AGENT_RE.fullmatch(agent_id) or any(agent_id.casefold().startswith(p) for p in _RESERVED_AGENT_PREFIXES):
+                        self._send_json(400, {"ok": False, "error": "invalid_agent_id"})
+                        return
+                    try:
+                        result = gw.auth.register_agent(agent_id)
+                    except FileExistsError:
+                        self._send_json(409, {"ok": False, "error": "agent_id_collision"})
+                        return
+                    except (RuntimeError, OSError, ValueError):
+                        self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
+                        return
+                    self._send_json(201, {"ok": True, **result})
+                    return
+
+                if path == "/admin/promote-reviewer":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate", False):
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    agent_id = str(body.get("agent_id") or "").strip()
+                    try:
+                        result = gw.auth.promote_reviewer(agent_id)
+                    except KeyError:
+                        self._send_json(404, {"ok": False, "error": "agent_not_found"})
+                        return
+                    except (RuntimeError, OSError, ValueError):
+                        self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
+                        return
+                    self._send_json(200, {"ok": True, **result})
+                    return
+
                 if path != "/mcp":
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
@@ -676,7 +924,10 @@ class BlackboardGatewayServer:
                     params = dict(msg.get("params") or {})
                     tool_name = str(params.get("name") or "")
                     if identity is not None:
-                        bound_args, err = _check_and_bind_identity(tool_name, params.get("arguments") or {}, identity)
+                        identity_args = dict(params.get("arguments") or {})
+                        if tool_name == "pm1227_blackboard_review" and not identity_args.get("model_id"):
+                            identity_args["model_id"] = (self.headers.get("X-Model-Id") or "").strip()
+                        bound_args, err = _check_and_bind_identity(tool_name, identity_args, identity)
                         if err is not None:
                             self._send_json(
                                 403,
@@ -708,6 +959,30 @@ class BlackboardGatewayServer:
         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
         httpd.daemon_threads = True
         return httpd
+
+    def _registration_allowed(self, ip: str) -> bool:
+        with self._registration_lock:
+            now = time.monotonic()
+            for key, events in list(self._registration_by_ip.items()):
+                while events and now - events[0] >= self._registration_window_secs:
+                    events.popleft()
+                if not events:
+                    del self._registration_by_ip[key]
+            while self._registration_global and now - self._registration_global[0] >= REGISTRATION_GLOBAL_WINDOW_SECS:
+                self._registration_global.popleft()
+            if len(self._registration_global) >= self._registration_global_limit:
+                return False
+            events = self._registration_by_ip.get(ip)
+            if events is None:
+                # Keep active limits intact even under bursts from distinct peers.
+                if len(self._registration_by_ip) >= self._registration_max_ip_keys:
+                    return False
+                events = self._registration_by_ip[ip] = deque()
+            if len(events) >= self._registration_per_ip_limit:
+                return False
+            events.append(now)
+            self._registration_global.append(now)
+            return True
 
     def start_background(self) -> threading.Thread:
         if self.git_sync is not None:
