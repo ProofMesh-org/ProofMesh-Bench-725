@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -91,6 +92,40 @@ class LocalContractTests(unittest.TestCase):
                     result = m.lean_check("theorem smoke_true : True := trivial")
                 self.assertEqual(result["status"], expected_status)
                 self.assertEqual(result["axioms"], expected_axioms)
+
+    def _check_driver_packet(self, **data):
+        # Exercise both subprocess boundaries with a deterministic Lean stand-in.
+        packet = json.dumps({"noise": "", "data": data})
+        stub = (
+            "import json, sys; "
+            "args = sys.stdin.read().rsplit('run_cmd report ', 1)[1]; "
+            "tag, _ = json.JSONDecoder().raw_decode(args); "
+            "print(tag + sys.argv[1])"
+        )
+        return m.lean_check("theorem demo : True := by skip", declaration="demo",
+                            command=[sys.executable, "-c", stub, packet])
+
+    def test_ambiguous_axiom_output_fails_closed(self):
+        result = self._check_driver_packet(
+            output="'demo' does not depend on any axioms\n'demo' depends on axioms: [propext]",
+            target="demo", axioms=[], failed=False,
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["reason"], "ambiguous_axiom_output")
+        self.assertIsNone(result["axioms"])
+
+    def test_failed_lean_diagnostics_with_empty_stderr(self):
+        end = {"line": 1, "column": 8}
+        result = self._check_driver_packet(
+            output="unsolved", failed=True, errors=[[1, 0, "Tactic.unsolvedGoals", "unsolved"]],
+            errorEnds=[end],
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["reason"], "lean_compile_failed")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["stderr"], "")
+        self.assertTrue(result["diagnostics"]["single_unsolved"])
+        self.assertEqual(result["error_ranges"][0]["endPos"], end)
 
     def test_timeout_kills_the_lean_process_group_and_reports_timeout(self):
         result = m.lean_check(

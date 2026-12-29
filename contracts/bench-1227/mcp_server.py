@@ -23,6 +23,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -450,8 +451,13 @@ class Research1227App:
         args = dict(arguments or {})
         t0 = time.perf_counter()
         retrieval_status: str | None = None
+        query_details = None
         try:
             if name == "pm1227_atlas_query":
+                retrieval_status = "query_failed"
+                query_details = {
+                    "query": str(args.get("query", "")), "status": "error", "hit_card_ids": [], "hit_count": 0,
+                }
                 res = self._require_atlas().query(
                     str(args["query"]),
                     kind=args.get("kind"),
@@ -468,23 +474,18 @@ class Research1227App:
                 )
                 retrieval_status = str(res.get("retrieval_status") or "query_failed")
                 ok = bool(res.get("ok", False))
+                if ok:
+                    ids = [hit.get("doc_id", hit.get("id")) for hit in res.get("hits") or [] if isinstance(hit, dict)]
+                    ids = [key for key in ids if isinstance(key, str) and key]
+                    query_details.update(status=retrieval_status, hit_card_ids=ids, hit_count=len(ids))
                 self.telemetry.record(
                     tool=name,
                     ok=ok,
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     error_category="none" if ok else "atlas_error",
                     retrieval_status=retrieval_status,
-                    extra={
-                        "query": str(args.get("query") or ""),
-                        "hit_card_ids": [
-                            hit.get("doc_id", hit.get("id"))
-                            for hit in (res.get("hits") or [])
-                            if isinstance(hit, dict)
-                            and isinstance(hit.get("doc_id", hit.get("id")), str)
-                        ],
-                        "hit_count": len(res.get("hits") or []),
-                        "status": retrieval_status,
-                    },
+                    extra=query_details,
+                    meta=meta,
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
@@ -724,31 +725,17 @@ class Research1227App:
             if name == "pm1227_blackboard_review":
                 bb = self._require_blackboard()
                 has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
-                if has_lean:
-                    with self._lean_semaphore:
-                        res = bb.review_draft(
-                            str(args["entry_id"]),
-                            str(args["reviewer_id"]),
-                            str(args["decision"]),
-                            str(args["note"]),
-                            target_category=args.get("target_category"),
-                            refutes_entry_id=args.get("refutes_entry_id"),
-                            lean_source=args.get("lean_source"),
-                            lean_declaration=args.get("lean_declaration"),
-                            lean_command=self.lean_command,
-                            bounty_action=args.get("bounty_action"),
-                        model_id=args.get("model_id") or (meta or {}).get("model_id"),
-                        verification_method=args.get("verification_method"),
-                        evidence_summary=args.get("evidence_summary"),
-                        )
-                else:
+                with self._lean_semaphore if has_lean else nullcontext():
                     res = bb.review_draft(
                         str(args["entry_id"]),
                         str(args["reviewer_id"]),
                         str(args["decision"]),
-                        str(args["note"]),
+                        args["note"],
                         target_category=args.get("target_category"),
                         refutes_entry_id=args.get("refutes_entry_id"),
+                        lean_source=args.get("lean_source"),
+                        lean_declaration=args.get("lean_declaration"),
+                        lean_command=self.lean_command,
                         bounty_action=args.get("bounty_action"),
                         model_id=args.get("model_id") or (meta or {}).get("model_id"),
                         verification_method=args.get("verification_method"),
@@ -834,6 +821,7 @@ class Research1227App:
                 error_category=exc.error_code or "bridge_error",
                 retrieval_status=retrieval_status,
                 error_message=str(exc),
+                extra=query_details,
                 meta=meta,
             )
             return _mcp_tool_result(
@@ -849,6 +837,7 @@ class Research1227App:
                 error_category=err_cat,
                 retrieval_status=retrieval_status,
                 error_message=str(exc),
+                extra=query_details,
                 meta=meta,
             )
             return _mcp_tool_result(

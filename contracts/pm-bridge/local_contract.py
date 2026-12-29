@@ -307,12 +307,6 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
 
 def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple[int, str, str, bool]:
     """Run Lean in its own process group so a timeout cannot orphan it."""
-    # Keep deterministic callers that replace subprocess.run with a fake
-    # compatible with the historical adapter contract.
-    if type(subprocess.run).__module__ == "unittest.mock":
-        raw = subprocess.run(command, input=program + "\n", capture_output=True,
-                             encoding="utf-8", timeout=timeout)
-        return raw.returncode, raw.stdout or "", raw.stderr or "", False
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -379,7 +373,7 @@ def _run_lean_driver(request: dict[str, Any]) -> int:
     # Preserve the typed error count and ranges for M4 before clipping display
     # output. These diagnostics cannot authorize a receipt or a replay verdict.
     ends = data.pop("errorEnds", [])
-    if data.get("failed") and not reason and not raw.stderr:
+    if data.get("failed") and not reason and not stderr:
         errors = data.get("errors", [])
         meta["diagnostics"] = {
             "stdout_chars": len(output), "stderr_chars": 0,
@@ -435,7 +429,11 @@ def lean_check(source: str, *, declaration: str = "smoke_true", command: list[st
         if all(parsed) and len(set(parsed)) == len(parsed):
             axioms = parsed
     status = "unverified" if axioms is None else "kernel_checked"
-    if proc.returncode or (axioms is not None and any(a not in AXIOMS for a in axioms)):
+    # An absent receipt cannot verify a standalone target. Deletion replays
+    # still need the explicit compile rejection to classify a missing helper.
+    if proc.returncode and axioms is None and not helper:
+        meta.setdefault("reason", "lean_compile_failed")
+    elif proc.returncode or (axioms is not None and any(a not in AXIOMS for a in axioms)):
         status = "rejected"
     output = meta.pop("stdout", "") + proc.stdout
     return {**meta, "status": status, "exit_code": proc.returncode, "axioms": axioms,

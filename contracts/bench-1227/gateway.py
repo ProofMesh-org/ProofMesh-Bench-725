@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -36,6 +37,7 @@ REGISTRATION_WINDOW_SECS = 60.0
 REGISTRATION_PER_IP_LIMIT = 5
 REGISTRATION_GLOBAL_WINDOW_SECS = 3600.0
 REGISTRATION_GLOBAL_LIMIT = 100
+REGISTRATION_MAX_IP_KEYS = 1024
 _REGISTER_AGENT_RE = re.compile(r"^[a-z][a-z0-9._-]{2,47}$")
 _RESERVED_AGENT_PREFIXES = ("hq", "admin", "root", "system")
 JOIN_MARKDOWN = """# ProofMesh 研究台入场
@@ -171,7 +173,7 @@ class GatewayAuth:
             normalized = agent_id.casefold()
             if any(meta["agent_id"].casefold() == normalized for meta in self._tokens.values()):
                 raise FileExistsError(f"agent_id already registered: {agent_id}")
-            token = getattr(secrets, "token_urlsafe")(32)
+            token = secrets.token_urlsafe(32)
             self._tokens[token] = {
                 "agent_id": agent_id,
                 "role": "explorer",
@@ -650,6 +652,9 @@ class BlackboardGatewayServer:
         registration_window_secs: float = REGISTRATION_WINDOW_SECS,
         registration_per_ip_limit: int = REGISTRATION_PER_IP_LIMIT,
         registration_global_limit: int = REGISTRATION_GLOBAL_LIMIT,
+        registration_max_ip_keys: int = REGISTRATION_MAX_IP_KEYS,
+        trusted_proxy: bool | None = None,
+        trusted_proxy_ips: tuple[str, ...] | None = None,
     ) -> None:
         self.app = app
         self.host = host.strip()
@@ -662,6 +667,13 @@ class BlackboardGatewayServer:
         self._registration_window_secs = max(1.0, float(registration_window_secs))
         self._registration_per_ip_limit = max(1, int(registration_per_ip_limit))
         self._registration_global_limit = max(1, int(registration_global_limit))
+        self._registration_max_ip_keys = max(1, int(registration_max_ip_keys))
+        if trusted_proxy is None:
+            trusted_proxy = os.environ.get("PM1227_TRUSTED_PROXY", "").strip().lower() in {"1", "true"}
+        self._trusted_proxy = trusted_proxy is True
+        if trusted_proxy_ips is None:
+            trusted_proxy_ips = tuple(os.environ.get("PM1227_TRUSTED_PROXY_IPS", "").split(","))
+        self._trusted_proxy_ips = {ipaddress.ip_address(ip.strip()) for ip in trusted_proxy_ips if ip.strip()}
         self._registration_lock = threading.Lock()
         self._registration_by_ip: dict[str, deque[float]] = {}
         self._registration_global: deque[float] = deque()
@@ -707,23 +719,18 @@ class BlackboardGatewayServer:
                 self.wfile.write(raw)
 
             def _client_ip(self) -> str:
-                forwarded = (self.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
-                return forwarded or str(self.client_address[0])
-
-            def _registration_allowed(self) -> bool:
-                now = time.monotonic()
-                ip = self._client_ip()
-                with gw._registration_lock:
-                    ip_events = gw._registration_by_ip.setdefault(ip, deque())
-                    while ip_events and now - ip_events[0] >= gw._registration_window_secs:
-                        ip_events.popleft()
-                    while gw._registration_global and now - gw._registration_global[0] >= REGISTRATION_GLOBAL_WINDOW_SECS:
-                        gw._registration_global.popleft()
-                    if len(ip_events) >= gw._registration_per_ip_limit or len(gw._registration_global) >= gw._registration_global_limit:
-                        return False
-                    ip_events.append(now)
-                    gw._registration_global.append(now)
-                    return True
+                peer = ipaddress.ip_address(self.client_address[0])
+                if gw._trusted_proxy and (peer.is_loopback or peer in gw._trusted_proxy_ips):
+                    # Trust only the last hop appended or overwritten by our proxy.
+                    values = self.headers.get_all("X-Forwarded-For", [])
+                    if len(values) == 1:
+                        address = values[0].rsplit(",", 1)[-1].strip()
+                        if "%" not in address:
+                            try:
+                                return str(ipaddress.ip_address(address))
+                            except ValueError:
+                                pass
+                return str(peer)
 
             def _read_json_body(self, maximum: int) -> dict[str, Any] | None:
                 try:
@@ -800,7 +807,8 @@ class BlackboardGatewayServer:
                     if gw.registration_passkey is None or gw.auth.token_file is None:
                         self._send_json(404, {"ok": False, "error": "registration_disabled"})
                         return
-                    if not self._registration_allowed():
+                    if not gw._registration_allowed(self._client_ip()):
+                        self.close_connection = True
                         self._send_json(429, {"ok": False, "error": "registration_rate_limited"})
                         return
                     body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
@@ -928,6 +936,30 @@ class BlackboardGatewayServer:
         httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
         httpd.daemon_threads = True
         return httpd
+
+    def _registration_allowed(self, ip: str) -> bool:
+        with self._registration_lock:
+            now = time.monotonic()
+            for key, events in list(self._registration_by_ip.items()):
+                while events and now - events[0] >= self._registration_window_secs:
+                    events.popleft()
+                if not events:
+                    del self._registration_by_ip[key]
+            while self._registration_global and now - self._registration_global[0] >= REGISTRATION_GLOBAL_WINDOW_SECS:
+                self._registration_global.popleft()
+            if len(self._registration_global) >= self._registration_global_limit:
+                return False
+            events = self._registration_by_ip.get(ip)
+            if events is None:
+                # Keep active limits intact even under bursts from distinct peers.
+                if len(self._registration_by_ip) >= self._registration_max_ip_keys:
+                    return False
+                events = self._registration_by_ip[ip] = deque()
+            if len(events) >= self._registration_per_ip_limit:
+                return False
+            events.append(now)
+            self._registration_global.append(now)
+            return True
 
     def start_background(self) -> threading.Thread:
         if self.git_sync is not None:

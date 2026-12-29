@@ -115,6 +115,12 @@ def _safe_id(value: str, label: str = "id") -> str:
     return text
 
 
+def _review_placeholder(text: str) -> bool:
+    compact = re.sub(r"[\W_]+", "", text.casefold())
+    return compact in {"", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none",
+                       "null", "todo", "tbd", "未提供", "无"}
+
+
 def _is_bounty_expired(bounty: dict[str, Any], now_dt: datetime) -> bool:
     if bounty.get("status") != "claimed":
         return False
@@ -566,8 +572,17 @@ class BlackboardStore:
             raise ValueError(f"非法复核决定：{dec!r}，可选 {VALID_REVIEW_DECISIONS}")
         if not isinstance(note, str) or not note.strip():
             raise ValueError("复核说明 note 不能为空")
-        if note.strip().casefold() in {"lgtm", "approved", "looks good"} and not evidence_summary:
-            raise ValueError("裸 LGTM 缺少验证证据摘要")
+        note = note.strip()
+        # Legacy CLI reviews may carry evidence in a substantive note. An
+        # explicitly supplied summary must stand on its own, even over stdio.
+        summary = note if evidence_summary is None else evidence_summary
+        if not isinstance(summary, str) or _review_placeholder(summary):
+            raise ValueError("evidence_summary 必须包含可复核证据，禁止裸 LGTM")
+        for field, value in (("model_id", model_id), ("verification_method", verification_method)):
+            if value is None and not _review_placeholder(note):
+                continue
+            if not isinstance(value, str) or _review_placeholder(value):
+                raise ValueError(f"{field} 必须提供有效值")
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -594,11 +609,11 @@ class BlackboardStore:
                 "reviewer_id": rid,
                 "author_id": author_id,
                 "decision": dec,
-                "note": note.strip(),
+                "note": note,
                 "reviewed_at": now,
-                "model_id": (str(model_id or "unknown").strip() or "unknown"),
-                "verification_method": (str(verification_method or "manual").strip() or "manual"),
-                "evidence_summary": (str(evidence_summary or note).strip() or note.strip()),
+                "model_id": model_id.strip() if model_id else None,
+                "verification_method": verification_method.strip() if verification_method else None,
+                "evidence_summary": summary.strip(),
             }
 
             if dec == "needs_revision":
