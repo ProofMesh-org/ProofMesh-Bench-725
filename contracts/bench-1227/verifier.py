@@ -16,6 +16,7 @@ import shlex
 import shutil
 import sys
 import time
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,195 @@ import client as pm_bridge
 import local_contract  # noqa: E402
 
 DEFAULT_LEAN_TIMEOUT_SECS = 180.0
+_LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
+_DECLARATION = re.compile(
+    rf"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:protected|noncomputable|public)\s+)*"
+    rf"(?:theorem|lemma|def|opaque|abbrev)\s+({_LEAN_NAME.pattern})"
+)
+_NAMESPACE = re.compile(rf"^\s*namespace\s+({_LEAN_NAME.pattern})\s*$")
+_SECTION = re.compile(rf"^\s*(?:noncomputable\s+)?section(?:\s+({_LEAN_NAME.pattern}))?\s*$")
+_END = re.compile(rf"^\s*end(?:\s+({_LEAN_NAME.pattern}))?\s*$")
+_PRINT_AXIOMS = re.compile(rf"^[ \t]*#print[ \t]+axioms[ \t]+{_LEAN_NAME.pattern}[ \t]*(?=\r?$)", re.M)
+_UNSAFE = re.compile(r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|native_decide|run_cmd|"
+                     r"run_tac|elab|elab_rules|macro|macro_rules|syntax|unsafe|initialize|builtin_initialize|"
+                     r"implemented_by|m4KernelWitness)\b|#(?:eval|exit|run|guard_msgs)\b")
+_PLACEHOLDER = re.compile(r"\b(?:sorry|sorryAx|admit)\b")
+_RAW = re.compile(r"(?<![\w'])r(#*)\"")
+_CHAR = re.compile(r"(?<![\w'])'(?:\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|[^'\\\n])'")
+
+
+def _noncode(source: str) -> Iterator[tuple[int, int, str]]:
+    """Yield half-open comment and literal spans, keeping interpolated expressions visible."""
+    i, n = 0, len(source)
+    holes: list[int] = []  # Brace depth for each open interpolation.
+    while i < n:
+        start = i
+        if source.startswith("--", i):
+            i = source.find("\n", i + 2)
+            if i < 0:
+                i = n
+            yield start, i, "comment"
+        elif source.startswith("/-", i):
+            depth = 1
+            i += 2
+            while depth and i < n:
+                if source.startswith("/-", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("-/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth:
+                raise ValueError("unterminated Lean block comment")
+            yield start, i, "comment"
+        elif source[i] == "«":
+            # Quoted identifiers can contain comment delimiters and quotes.
+            i = source.find("»", i + 1)
+            if i < 0:
+                raise ValueError("unterminated Lean identifier")
+            i += 1
+        elif source[i] == "'" and (char := _CHAR.match(source, i)):
+            i = char.end()
+            yield start, i, "char"
+        elif source[i] == "r" and (raw := _RAW.match(source, i)):
+            closer = '"' + raw[1]
+            end = source.find(closer, raw.end())
+            if end < 0:
+                raise ValueError("unterminated Lean raw string")
+            i = end + len(closer)
+            yield start, i, "raw"
+        elif source[i] == '"' or (holes and source[i] == "}" and holes[-1] == 1):
+            prev = i - 1
+            while prev >= 0 and source[prev].isspace():
+                prev -= 1
+            interpolated = source[i] == "}" or (prev >= 0 and source[prev] == "!")
+            if source[i] == "}":
+                holes.pop()
+            i += 1
+            while i < n:
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                elif interpolated and source[i] == "{":
+                    holes.append(1)
+                    i += 1
+                    break
+                else:
+                    i += 1
+            else:
+                raise ValueError("unterminated Lean string")
+            yield start, i, "string"
+        else:
+            if holes and source[i] in "{}":
+                holes[-1] += 1 if source[i] == "{" else -1
+            i += 1
+    if holes:
+        raise ValueError("unterminated Lean interpolation")
+
+
+def _strip_comments_and_strings(source: str) -> str:
+    """Preserve character positions and line endings in the lexical view only."""
+    masked = list(source)
+    for start, end, _ in _noncode(source):
+        masked[start:end] = re.sub(r"[^\r\n]", " ", source[start:end])
+    return "".join(masked)
+
+
+def _prohibited(source: str) -> bool:
+    try:
+        return bool(_UNSAFE.search(_strip_comments_and_strings(source)))
+    except ValueError:
+        return True
+
+
+def _verifier_source(source: str) -> str:
+    """The frozen bridge also greps raw text for sorry/admit. Adapt only inert occurrences."""
+    if not _PLACEHOLDER.search(source):
+        return source
+    parts = []
+    last = 0
+    for start, end, kind in _noncode(source):
+        token = source[start:end]
+        if not _PLACEHOLDER.search(token):
+            continue
+        parts.append(source[last:start])
+        if kind == "comment":
+            token = _PLACEHOLDER.sub(lambda m: " " * len(m[0]), token)
+        else:
+            # Preserve the literal's value, including the exact submitted UTF-8
+            # source passed as a quoted argument to ProofProbe for byte ranges.
+            if kind == "raw":
+                token = json.dumps(token[token.index('"') + 1:token.rindex('"')], ensure_ascii=False)
+            token = _PLACEHOLDER.sub(lambda m: (r"\x61" if m[0] == "admit" else r"\x73") + m[0][1:], token)
+        parts.append(token)
+        last = end
+    parts.append(source[last:])
+    return "".join(parts)
+
+
+def _strip_user_axiom_prints(source: str) -> str:
+    """Blank only print commands, retaining surrounding comment delimiters."""
+    if "#print" not in source:
+        return source
+    masked = _strip_comments_and_strings(source)
+    result = list(source)
+    for match in _PRINT_AXIOMS.finditer(masked):
+        for index in range(match.start(), match.end()):
+            if not masked[index].isspace():
+                result[index] = " "
+    return "".join(result)
+
+
+def extract_lean_declarations(source: str) -> list[str]:
+    """Track named scopes in order. Only namespaces qualify public names."""
+    stack: list[tuple[str, str | None]] = []
+    names: list[str] = []
+    # A private modifier can be on its own line, separated by documentation.
+    code = re.sub(r"\bprivate\s+", "private ", _strip_comments_and_strings(source))
+    for line in code.splitlines():
+        if namespace := _NAMESPACE.match(line):
+            # Lean permits both 'end A.B' and 'end B' followed by 'end A'.
+            stack.extend(("namespace", part) for part in namespace[1].split("."))
+        elif section := _SECTION.match(line):
+            stack.append(("section", section[1]))
+        elif end := _END.match(line):
+            if not end[1]:
+                if stack:
+                    stack.pop()
+            else:
+                parts = end[1].split(".")
+                if [name for _, name in stack[-len(parts):]] == parts:
+                    del stack[-len(parts):]
+        elif declaration := _DECLARATION.match(line):
+            name = declaration[1]
+            prefix = [part for kind, part in stack if kind == "namespace" and part]
+            names.append(name.removeprefix("_root_.") if name.startswith("_root_.")
+                         else ".".join([*prefix, name]))
+    return names
+
+
+def _resolve_declaration(source: str, declaration: str | Sequence[str] | None,
+                         declarations: Sequence[str] | None) -> tuple[str | None, list[str]]:
+    found = extract_lean_declarations(source)
+    requested = list(declarations) if declarations is not None else (
+        [declaration] if isinstance(declaration, str) else list(declaration or ()))
+    for candidate in requested:
+        if candidate in found:
+            return candidate, found
+        matches = [name for name in found if name.endswith("." + candidate)]
+        if len(matches) == 1:
+            return matches[0], found
+    return (requested[0] if requested else (found[-1] if found else None)), found
+
+
+def _ensure_reason(result: dict[str, Any]) -> dict[str, Any]:
+    if result.get("status") != "kernel_checked" and not result.get("reason"):
+        result["reason"] = "lean_compile_failed" if result.get("exit_code") else "lean_verification_failed"
+    return result
 
 
 def _resolve_lean_command(explicit: list[str] | None) -> list[str] | None:
@@ -64,7 +254,8 @@ def detect_lean_command(explicit_command: list[str] | None = None) -> list[str] 
 def verify_lean_source(
     source: str,
     *,
-    declaration: str,
+    declaration: str | Sequence[str] | None = None,
+    declarations: Sequence[str] | None = None,
     command: list[str] | None = None,
     timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
     helper: str = "",
@@ -72,21 +263,33 @@ def verify_lean_source(
 ) -> dict[str, Any]:
     """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
     start = time.monotonic()
+    try:
+        checked_source = _strip_user_axiom_prints(source)
+        if _prohibited(checked_source) or (original and _prohibited(original)):
+            raise ValueError("prohibited_lean_construct")
+        target, found = _resolve_declaration(checked_source, declaration, declarations)
+    except ValueError as exc:
+        return {"status": "rejected", "reason": str(exc),
+                "declaration": declaration, "duration_ms": int((time.monotonic() - start) * 1000)}
+    if not target:
+        return {"status": "unverified", "reason": "declaration_not_found", "declarations": found,
+                "declaration": None, "duration_ms": int((time.monotonic() - start) * 1000)}
     cmd = detect_lean_command(command)
     if cmd is None:
         configured = command or any(os.environ.get(k, "").strip() for k in ("LEAN_COMMAND", "PM_LEAN_BIN"))
         return {
             "status": "unverified", "reason": "lean_config_error" if configured else "lean_missing",
-            "command": None, "declaration": declaration,
+            "command": None, "declaration": target, "declarations": found,
             "duration_ms": None, "detection_ms": (time.monotonic() - start) * 1000,
         }
     res = local_contract.lean_check(
-        source, declaration=declaration, command=cmd, timeout=timeout,
-        helper=helper, original=original,
+        _verifier_source(checked_source), declaration=target, command=cmd, timeout=timeout,
+        helper=helper, original=_verifier_source(original),
     )
     res["command"] = cmd
-    res["declaration"] = declaration
-    return res
+    res["declaration"] = target
+    res["declarations"] = found
+    return _ensure_reason(res)
 
 
 def verify_host_leaf(
@@ -258,7 +461,8 @@ def _deletion(original: str, removed: str) -> tuple[str, list[int], int]:
 
 def _consumer_errors(result: dict[str, Any], span: list[int] | None) -> list[list[Any]]:
     """使用 Lean 的原始位置而非打印文本。行从 1 起，列从 0 起，右端点不含。"""
-    if (result["status"] != "rejected" or result.get("exit_code") != 1 or result.get("reason")
+    if (result["status"] != "rejected" or result.get("exit_code") != 1
+            or result.get("reason") not in (None, "lean_compile_failed")
             or result.get("stdout_truncated") or result.get("stderr")):
         return []
     errors = result.get("replay", {}).get("errors", [])

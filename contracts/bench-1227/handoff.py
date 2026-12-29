@@ -16,6 +16,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
 _BRIDGE = str(Path(__file__).resolve().parents[1] / "pm-bridge")
@@ -701,7 +702,7 @@ def promote_draft_to_kb_v3(
     lean_receipt: dict[str, Any] | None = None,
     review_receipt: dict[str, Any] | None = None,
     expected_draft: dict[str, Any] | None = None,
-    lean_artifact: tuple[str, bytes, str] | None = None,
+    lean_artifact: tuple[str, bytes, str | Sequence[str]] | None = None,
     lean_command: list[str] | None = None,
 ) -> Path:
     """Offline custodian review. Recheck the bound file, never trust reviewer JSON."""

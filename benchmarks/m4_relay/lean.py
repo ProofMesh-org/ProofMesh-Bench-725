@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -23,124 +23,12 @@ _ROUTINE = """by
   | solve | grind
   | done
 """
-_UNSAFE = re.compile(r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|native_decide|run_cmd|"
-                     r"run_tac|elab|macro|unsafe|initialize|implemented_by|m4KernelWitness)\b|#eval")
-_PLACEHOLDER = re.compile(r"\b(?:sorry|admit)\b")
-_RAW = re.compile(r"(?<![\w'])r(#*)\"")
-_CHAR = re.compile(r"(?<![\w'])'(?:\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|[^'\\\n])'")
-
-
-def _noncode(source: str) -> Iterator[tuple[int, int, str]]:
-    """Yield half-open comment and literal spans, keeping interpolated expressions visible."""
-    i, n = 0, len(source)
-    holes: list[int] = []  # Brace depth for each open interpolation.
-    while i < n:
-        start = i
-        if source.startswith("--", i):
-            i = source.find("\n", i + 2)
-            if i < 0:
-                i = n
-            yield start, i, "comment"
-        elif source.startswith("/-", i):
-            depth = 1
-            i += 2
-            while depth and i < n:
-                if source.startswith("/-", i):
-                    depth += 1
-                    i += 2
-                elif source.startswith("-/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            if depth:
-                raise ValueError("unterminated Lean block comment")
-            yield start, i, "comment"
-        elif source[i] == "«":
-            # Quoted identifiers can contain comment delimiters and quotes.
-            i = source.find("»", i + 1)
-            if i < 0:
-                raise ValueError("unterminated Lean identifier")
-            i += 1
-        elif source[i] == "'" and (char := _CHAR.match(source, i)):
-            i = char.end()
-            yield start, i, "char"
-        elif source[i] == "r" and (raw := _RAW.match(source, i)):
-            closer = '"' + raw[1]
-            end = source.find(closer, raw.end())
-            if end < 0:
-                raise ValueError("unterminated Lean raw string")
-            i = end + len(closer)
-            yield start, i, "raw"
-        elif source[i] == '"' or (holes and source[i] == "}" and holes[-1] == 1):
-            prev = i - 1
-            while prev >= 0 and source[prev].isspace():
-                prev -= 1
-            interpolated = source[i] == "}" or (prev >= 0 and source[prev] == "!")
-            if source[i] == "}":
-                holes.pop()
-            i += 1
-            while i < n:
-                if source[i] == "\\":
-                    i += 2
-                elif source[i] == '"':
-                    i += 1
-                    break
-                elif interpolated and source[i] == "{":
-                    holes.append(1)
-                    i += 1
-                    break
-                else:
-                    i += 1
-            else:
-                raise ValueError("unterminated Lean string")
-            yield start, i, "string"
-        else:
-            if holes and source[i] in "{}":
-                holes[-1] += 1 if source[i] == "{" else -1
-            i += 1
-    if holes:
-        raise ValueError("unterminated Lean interpolation")
-
-
-def _strip_comments_and_strings(source: str) -> str:
-    """Preserve character positions and line endings in the lexical view only."""
-    masked = list(source)
-    for start, end, _ in _noncode(source):
-        masked[start:end] = re.sub(r"[^\r\n]", " ", source[start:end])
-    return "".join(masked)
-
-
-def _prohibited(source: str) -> bool:
-    try:
-        return bool(_UNSAFE.search(_strip_comments_and_strings(source)))
-    except ValueError:
-        return True
-
-
-def _verifier_source(source: str) -> str:
-    """The frozen bridge also greps raw text for sorry/admit. Adapt only inert occurrences."""
-    if not _PLACEHOLDER.search(source):
-        return source
-    parts = []
-    last = 0
-    for start, end, kind in _noncode(source):
-        token = source[start:end]
-        if not _PLACEHOLDER.search(token):
-            continue
-        parts.append(source[last:start])
-        if kind == "comment":
-            token = _PLACEHOLDER.sub(lambda m: " " * len(m[0]), token)
-        else:
-            # Preserve the literal's value, including the exact submitted UTF-8
-            # source passed as a quoted argument to ProofProbe for byte ranges.
-            if kind == "raw":
-                token = json.dumps(token[token.index('"') + 1:token.rindex('"')], ensure_ascii=False)
-            token = _PLACEHOLDER.sub(lambda m: r"\x73orry" if m[0] == "sorry" else r"\x61dmit", token)
-        parts.append(token)
-        last = end
-    parts.append(source[last:])
-    return "".join(parts)
+# Keep admission and literal handling identical for M4 and direct verification.
+_strip_comments_and_strings = verifier._strip_comments_and_strings
+_prohibited = verifier._prohibited
+_verifier_source = verifier._verifier_source
+DEFAULT_AUDIT_TIMEOUT_SECS = 60.0
+MAX_AUDIT_TARGETS = 64
 
 
 def checked_lean(result: dict | None) -> bool:
@@ -154,18 +42,30 @@ def _receipt(result: dict) -> dict:
             if k in result}
 
 
-def verify(source: str, declaration: str) -> dict:
-    result = verifier.verify_lean_source(_verifier_source(source), declaration=declaration,
-                                         command=lean_command())
+def verify(source: str, declaration: str, *, timeout: float | None = None) -> dict:
+    result = verifier.verify_lean_source(source, declaration=declaration,
+                                         command=lean_command(),
+                                         timeout=verifier.DEFAULT_LEAN_TIMEOUT_SECS if timeout is None else timeout)
     return lean_diagnostics.unpack(result)
 
 
+def _check_witness(program: str, timeout: float) -> dict:
+    """Only for M4's own witness appended after checking the submitted code."""
+    result = verifier.local_contract.lean_check(_verifier_source(program + _SENTINEL),
+                                               declaration="m4KernelWitness", command=lean_command(),
+                                               timeout=timeout)
+    return lean_diagnostics.unpack(verifier._ensure_reason(result))
+
+
 @lru_cache(maxsize=64)
-def _inspect(source: str, name: str = "", statement: str = "True", dependency: str = "") -> dict:
+def _inspect(source: str, name: str = "", statement: str = "True", dependency: str = "",
+             timeout: float = DEFAULT_AUDIT_TIMEOUT_SECS) -> dict:
     # Pass the submitted text as data to a trusted Lean driver. A worker cannot
     # change how the target or any of the probe commands are parsed.
+    if _prohibited(source) or _prohibited(statement):
+        return {"status": "rejected", "reason": "prohibited_lean_construct"}
     args = " ".join(json.dumps(s, ensure_ascii=False) for s in (source, name, statement, dependency))
-    result = verify(f"{_PROBE}\nrun_cmd m4Inspect {args}\n{_SENTINEL}", "m4KernelWitness")
+    result = _check_witness(f"{_PROBE}\nrun_cmd m4Inspect {args}\n", timeout)
     receipt = _receipt(result)
     if checked_lean(result):
         markers = [line[8:] for line in result["stdout"].splitlines() if line.startswith("M4CHECK ")]
@@ -176,13 +76,42 @@ def _inspect(source: str, name: str = "", statement: str = "True", dependency: s
 
 
 @lru_cache(maxsize=64)
-def audit_source(source: str) -> dict:
+def audit_source(source: str, declarations: tuple[str, ...] = (),
+                 timeout: float = DEFAULT_AUDIT_TIMEOUT_SECS,
+                 max_targets: int = MAX_AUDIT_TARGETS) -> dict:
+    """Audit a whole file with a bounded pair of batch Lean processes."""
     if _prohibited(source):
         return {"status": "rejected", "reason": "placeholder, axiom or unsupported metaprogram"}
-    raw = verify(source + _SENTINEL, "m4KernelWitness")
+    if len(declarations) > max_targets:
+        return {"status": "unverified", "reason": "audit_target_budget_exceeded",
+                "declaration_count": len(declarations)}
+    started = time.monotonic()
+    checked = verifier._strip_user_axiom_prints(source)
+    remaining = max(0.01, timeout - (time.monotonic() - started))
+    raw = _check_witness(checked, remaining)
     if not checked_lean(raw):
-        return _receipt(raw)
-    return dict(_inspect(source), original=_receipt(raw))
+        result = _receipt(raw)
+        result.setdefault("reason", "audit_budget_exceeded" if raw.get("reason") == "timeout"
+                          else "lean_audit_failed")
+        return result
+    remaining = max(0.01, timeout - (time.monotonic() - started))
+    result = _inspect(checked, timeout=remaining)
+    elapsed = time.monotonic() - started
+    if elapsed > timeout:
+        return {"status": "unverified", "reason": "audit_budget_exceeded",
+                "duration_ms": int(elapsed * 1000)}
+    if not checked_lean(result):
+        result = _receipt(result)
+        result.setdefault("reason", "lean_audit_failed")
+        return result
+    names = verifier.extract_lean_declarations(source)
+    missing = [name for name in declarations
+               if name not in names and not any(item.endswith("." + name) for item in names)]
+    if missing:
+        return {"status": "unverified", "reason": "explicit_declaration_not_found",
+                "missing_declarations": missing, "declarations": names}
+    return dict(result, declaration_names=names, declarations=list(declarations),
+                duration_ms=int(elapsed * 1000), original=_receipt(raw))
 
 
 def theorem_header(name: str, statement: str) -> str:
@@ -190,8 +119,13 @@ def theorem_header(name: str, statement: str) -> str:
 
 
 def check_claim(source: str, name: str, statement: str) -> bool:
-    return bool(name and not _prohibited(statement) and checked_lean(audit_source(source))
-                and checked_lean(_inspect(source, name, statement)))
+    target = name
+    names = verifier.extract_lean_declarations(source)
+    matches = [item for item in names if item.endswith("." + name)]
+    if name not in names and len(matches) == 1:
+        target = matches[0]
+    return bool(name and not _prohibited(statement) and checked_lean(audit_source(source, (target,)))
+                and checked_lean(_inspect(source, target, statement)))
 
 
 def _routine_failed(result: dict) -> bool:
