@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 10 个中立核心工具，零重型决策引擎依赖：
+只暴露 15 个中立核心工具（10 个工作台/检索/验真接口 + 5 个大黑板/工具库接口），零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`

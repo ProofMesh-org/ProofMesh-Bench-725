@@ -65,7 +65,7 @@ def seed_snapshot(root: Path, docs: dict[str, dict]) -> None:
     paths = [MANIFEST, KB / "README.md"]
     for key, d in docs.items():
         paths.append(KB / d["category"] / (key + ".json"))
-        paths.extend(ROOT / name for name in d.get("artifact_paths", []))
+        paths.extend(KB_REPO_ROOT / name for name in d.get("artifact_paths", []))
     for path in paths:
         target = root / path.resolve().relative_to(KB)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -73,7 +73,13 @@ def seed_snapshot(root: Path, docs: dict[str, dict]) -> None:
 
 
 def run_audit(root: Path, *flags: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-I", "-B", str(AUDIT), "--root", str(root), *flags],
+    bootstrap = (
+        "import runpy, sys; "
+        f"sys.path.insert(0, {str(ROOT / 'contracts' / 'bench-1227')!r}); "
+        f"sys.argv = [{str(AUDIT)!r}, '--root', {str(root)!r}, *{list(flags)!r}]; "
+        f"runpy.run_path({str(AUDIT)!r}, run_name='__main__')"
+    )
+    return subprocess.run([sys.executable, "-I", "-B", "-c", bootstrap],
                           capture_output=True, text=True, encoding="utf-8", timeout=20)
 
 
@@ -255,7 +261,7 @@ class CorpusTests(unittest.TestCase):
                 self.assertEqual((r["status"], r["exit_code"]), ("kernel_checked", 0))
                 self.assertTrue(set(r["axioms"]) <= handoff.STANDARD_LEAN_AXIOMS)
                 name = r["source_path"]
-                path = ROOT / name
+                path = KB_REPO_ROOT / name
                 self.assertEqual(path.parent, KB / "lemmas" / "lean")
                 self.assertNotIn(path, sources)
                 sources.add(path)
@@ -280,7 +286,7 @@ class CorpusTests(unittest.TestCase):
             with self.subTest(entry=key):
                 r = d["lean_verification"]
                 self.assertIn(r["lean_commit"], version)
-                path = ROOT / r["source_path"]
+                path = KB_REPO_ROOT / r["source_path"]
                 direct = subprocess.run([*cli, str(path)], text=True, capture_output=True, timeout=180)
                 self.assertEqual(direct.returncode, 0, direct.stdout + direct.stderr)
                 result = verifier.verify_lean_source(path.read_text(encoding="utf-8"),
@@ -296,7 +302,7 @@ class CorpusTests(unittest.TestCase):
                 continue
             with self.subTest(entry=key):
                 name, = d["artifact_paths"]
-                path = ROOT / name
+                path = KB_REPO_ROOT / name
                 self.assertEqual(path.parent, KB / d["category"])
                 self.assertNotIn(path, sources)
                 sources.add(path)
@@ -304,7 +310,7 @@ class CorpusTests(unittest.TestCase):
                 run = d["execution"]
                 flags = ["--seed-only"] if path == AUDIT else []
                 self.assertEqual(run["command"], ["python3", "-I", "-B", name, *flags])
-                result = subprocess.run([sys.executable, "-I", "-B", name, *flags], cwd=ROOT,
+                result = subprocess.run([sys.executable, "-I", "-B", name, *flags], cwd=KB_REPO_ROOT,
                                         capture_output=True, timeout=60)
                 self.assertEqual((result.returncode, result.stderr), (0, b""))
                 self.assertEqual(run["exit_code"], 0)
