@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 19 个中立核心工具（10 个工作台/检索/验真接口 + 8 个大黑板/审稿/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
+只暴露 24 个中立核心工具（10 个工作台/检索/验真接口 + 13 个综合大黑板/审稿/指挥部路线评级/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
@@ -332,6 +332,82 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "name": "pm1227_extensions_list",
         "description": "查看当前已加载的拓展模块、动态注册的 `ext_*` 工具、加载错误及启用说明。",
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pm1227_board_post",
+        "description": "向多频道综合大黑板发帖（交换证明思路 idea、数学洞察 insight、路线评估 assessment、卡点求助 question、阶段交接 handoff）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["channel", "author_id", "title", "content"],
+            "properties": {
+                "channel": {"type": "string", "enum": ["idea", "insight", "assessment", "question", "handoff"]},
+                "author_id": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "route_id": {"type": "string"},
+                "refs": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "pm1227_board_list",
+        "description": "按频道或路线倒序查询多频道大黑板交流记录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {"type": "string", "enum": ["idea", "insight", "assessment", "question", "handoff"]},
+                "route_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "pm1227_route_assess",
+        "description": "对某条数学路线提交独立评估（support / concern / unreasonable）；按 agent_id 去重防刷票，不合理达到阈值自动降权或预警。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["route_id", "agent_id", "stance", "rationale"],
+            "properties": {
+                "route_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "stance": {"type": "string", "enum": ["support", "concern", "unreasonable"]},
+                "rationale": {"type": "string"},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "pm1227_hq_route_manage",
+        "description": "指挥部权限：创建/更新数学路线（upsert）或人工校准权重、冻结、恢复路线（set_weight）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "route_id", "hq_id"],
+            "properties": {
+                "action": {"type": "string", "enum": ["upsert", "set_weight"]},
+                "route_id": {"type": "string"},
+                "hq_id": {"type": "string"},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "initial_weight": {"type": "integer", "minimum": 0, "maximum": 100},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "weight": {"type": "integer", "minimum": 0, "maximum": 100},
+                "status": {"type": "string", "enum": ["active", "downgraded", "pending_freeze", "frozen"]},
+                "reason": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_hq_evaluate",
+        "description": "指挥部权限：周期性全局评估所有数学路线（reviewed +8 / verified +15 幂等加权，停滞且存疑路线衰减 -10）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["hq_id"],
+            "properties": {
+                "hq_id": {"type": "string"},
+                "stale_days": {"type": "integer", "minimum": 1, "maximum": 60},
+                "note": {"type": "string"},
+            },
+        },
     },
 ]
 
@@ -762,6 +838,72 @@ class Research1227App:
 
             if name == "pm1227_extensions_list":
                 res = self.extension_registry.describe()
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_board_post":
+                res = self._require_blackboard().post_board_message(
+                    channel=str(args["channel"]),
+                    author_id=str(args["author_id"]),
+                    title=str(args["title"]),
+                    content=str(args["content"]),
+                    route_id=args.get("route_id"),
+                    refs=args.get("refs"),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_board_list":
+                res = self._require_blackboard().list_board_messages(
+                    channel=args.get("channel"),
+                    route_id=args.get("route_id"),
+                    limit=int(args.get("limit", 20)),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_route_assess":
+                res = self._require_blackboard().assess_route(
+                    route_id=str(args["route_id"]),
+                    agent_id=str(args["agent_id"]),
+                    stance=str(args["stance"]),
+                    rationale=str(args["rationale"]),
+                    evidence=args.get("evidence"),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_hq_route_manage":
+                bb = self._require_blackboard()
+                act = str(args["action"]).strip().lower()
+                if act == "upsert":
+                    res = bb.upsert_route(
+                        route_id=str(args["route_id"]),
+                        title=str(args.get("title") or args["route_id"]),
+                        summary=str(args.get("summary") or ""),
+                        actor_id=str(args["hq_id"]),
+                        initial_weight=int(args.get("initial_weight", 50)),
+                        tags=args.get("tags"),
+                    )
+                elif act == "set_weight":
+                    res = bb.hq_set_route_weight(
+                        route_id=str(args["route_id"]),
+                        hq_id=str(args["hq_id"]),
+                        weight=int(args["weight"]) if args.get("weight") is not None else None,
+                        status=args.get("status"),
+                        reason=str(args.get("reason") or ""),
+                    )
+                else:
+                    raise ValueError(f"未知 action：{act!r}，可选 ('upsert', 'set_weight')")
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_hq_evaluate":
+                res = self._require_blackboard().hq_evaluate_routes(
+                    hq_id=str(args["hq_id"]),
+                    stale_days=int(args.get("stale_days", 3)),
+                    note=str(args.get("note") or ""),
+                )
                 self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
                 return _mcp_tool_result(res)
 

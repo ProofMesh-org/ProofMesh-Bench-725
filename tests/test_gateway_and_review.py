@@ -116,7 +116,7 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
             repo = _make_kb_repo(Path(td) / "kb")
             bb = BlackboardStore(repo)
             app = Research1227App(kb_v3_root=repo / "kb/v3", blackboard=bb, telemetry_path=Path(td) / "tel.jsonl")
-            self.assertEqual(len(TOOL_SPECS), 19)
+            self.assertEqual(len(TOOL_SPECS), 24)
 
             # 1. 认领 + 投递草稿 + 列表（认领时已顺带回收过期的 bty-exp-1）
             c1 = bb.claim_bounty("bty-race-1", "agent-a", "explorer", ttl_minutes=60)

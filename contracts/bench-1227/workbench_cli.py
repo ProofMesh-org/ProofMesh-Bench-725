@@ -172,6 +172,10 @@ def main(argv: list[str] | None = None) -> int:
     p_gw.add_argument("--host", default="127.0.0.1")
     p_gw.add_argument("--port", type=int, default=8765)
     p_gw.add_argument("--tokens-file", default="")
+    p_gw.add_argument("--allow-self-register", action="store_true")
+    p_gw.add_argument("--invite-code", default="")
+    p_gw.add_argument("--sessions-file", default="")
+    p_gw.add_argument("--public-url", default="")
     p_gw.add_argument("--git-sync", action="store_true")
     p_gw.add_argument("--auto-push", action="store_true")
     p_gw.add_argument("--git-branch", default="main")
@@ -315,8 +319,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "gateway":
         app = build_app_from_env()
-        auth = GatewayAuth.from_json_file(args.tokens_file) if args.tokens_file else GatewayAuth()
-        gw = BlackboardGatewayServer(app, host=args.host, port=args.port, auth=auth)
+        invite = args.invite_code.strip() or os.environ.get("PM1227_INVITE_CODE", "").strip() or None
+        sess_file = args.sessions_file.strip() or None
+        if args.tokens_file:
+            auth = GatewayAuth.from_json_file(
+                args.tokens_file,
+                allow_self_register=args.allow_self_register,
+                invite_code=invite,
+                sessions_file=sess_file,
+            )
+        else:
+            auth = GatewayAuth(
+                allow_self_register=args.allow_self_register,
+                invite_code=invite,
+                sessions_file=sess_file,
+            )
+        gw = BlackboardGatewayServer(
+            app,
+            host=args.host,
+            port=args.port,
+            auth=auth,
+            public_url=args.public_url or None,
+        )
         if args.git_sync and app.blackboard is not None:
             gw.git_sync = GitSyncWorker(
                 app.blackboard.root,
@@ -325,7 +349,16 @@ def main(argv: list[str] | None = None) -> int:
                 auto_push=args.auto_push,
                 interval_secs=args.git_interval,
             )
-        _print_json({"ok": True, "host": args.host, "port": args.port, "auth_enabled": auth.enabled, "git_sync": bool(gw.git_sync)})
+        _print_json(
+            {
+                "ok": True,
+                "host": args.host,
+                "port": args.port,
+                "auth_enabled": auth.enabled,
+                "allow_self_register": auth.allow_self_register,
+                "git_sync": bool(gw.git_sync),
+            }
+        )
         gw.serve_forever()
         return 0
 
