@@ -565,13 +565,19 @@ class Bench1227V3Tests(unittest.TestCase):
                 self.assertIn("_drafts", sub_res["draft_path"])
                 del1_id = sub_res["receipt"]["delivery_id"]
 
-                # 未复核草稿绝不可被 pm-atlas 检索到（即使 include_drafts=True）。
+                # 未复核草稿不进常驻索引，只有显式选择后才在独立水印列表里可见。
                 app.call_tool("pm1227_atlas_refresh", {})
+                default = app.call_tool("pm1227_atlas_query", {"query": "zqx_draft_tok_9182"})
+                self.assertFalse(default["isError"])
+                self.assertNotIn("handoff-div-weight-1", default["content"][0]["text"])
                 q_draft = json.loads(app.call_tool("pm1227_atlas_query", {
                     "query": "zqx_draft_tok_9182",
                     "include_drafts": True,
                 })["content"][0]["text"])
                 self.assertEqual(q_draft["retrieval_status"], "zero_direct_hits")
+                self.assertEqual(q_draft["hits"], [])
+                self.assertEqual(q_draft["draft_hits"][0]["doc_id"], "handoff-div-weight-1")
+                self.assertEqual(q_draft["draft_hits"][0]["trust_level"], "unverified_draft")
 
                 # 独立复核（禁自审校验 + 非作者接受并晋级入正式 kb/v3/ 与 /knowledge）
                 self_rev = app.call_tool("pm1227_pm_review", {

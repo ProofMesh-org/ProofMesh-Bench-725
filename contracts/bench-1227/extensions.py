@@ -19,7 +19,13 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from atlas_client import query_atlas
+
 EXT_TOOL_PREFIX = "ext_"
+# Only the bundled implementations have gateway permissions for registered agents.
+CHANNEL_POST = "ext_blackboard_post_channel"
+CHANNEL_LIST = "ext_blackboard_list_channel_posts"
+_CHANNEL_PLUGIN = Path(__file__).resolve().parents[2] / "extensions" / "blackboard_channels.py"
 _EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _EXT_TOOL_RE = re.compile(r"^ext_[a-z0-9][a-z0-9_]{1,63}$")
 _REQUIRED_MANIFEST_KEYS = ("id", "name", "version", "description")
@@ -83,17 +89,26 @@ class ExtensionContext:
         *,
         limit: int = 8,
         unconditional_only: bool = False,
+        include_drafts: bool = False,
     ) -> dict[str, Any]:
         """只读调用常驻 `pm-atlas` 检索（若已配置）。"""
         if self._atlas_client is None:
             return {"ok": False, "error": "atlas_not_configured"}
-        return dict(
-            self._atlas_client.query(
-                str(query),
-                unconditional_only=bool(unconditional_only),
-                limit=max(1, min(int(limit), 30)),
-            )
+        return query_atlas(
+            self._atlas_client, self.kb_v3_root, str(query),
+            unconditional_only=bool(unconditional_only), include_drafts=include_drafts,
+            limit=max(1, min(int(limit), 30)),
         )
+
+    def post_channel(self, *, channel: str, author_id: str, fields: dict[str, str]) -> dict[str, Any]:
+        if self._blackboard is None:
+            return {"ok": False, "error": "blackboard_not_configured"}
+        return self._blackboard.post_channel(channel=channel, author_id=author_id, fields=fields)
+
+    def list_channel_posts(self, *, channel: str | None = None, limit: int = 20) -> dict[str, Any]:
+        if self._blackboard is None:
+            return {"ok": False, "error": "blackboard_not_configured"}
+        return self._blackboard.list_channel_posts(channel=channel, limit=limit)
 
     def post_draft(
         self,
@@ -201,6 +216,8 @@ class ExtensionRegistry:
             for item in raw_tools:
                 tool_spec, handler = _validate_tool_entry(item)
                 tname = tool_spec["name"]
+                if tname in (CHANNEL_POST, CHANNEL_LIST) and fpath != _CHANNEL_PLUGIN:
+                    raise ValueError(f"仅内置频道插件可以注册 {tname}")
                 if tname in self.tools or tname in seen_local:
                     raise ValueError(f"重复的扩展工具名：{tname}")
                 seen_local.add(tname)

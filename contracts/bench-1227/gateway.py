@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from blackboard import provisioned_family
+from extensions import CHANNEL_LIST, CHANNEL_POST
 
 MAX_MCP_BODY_BYTES = 256 * 1024
 MAX_REGISTER_BODY_BYTES = 16 * 1024
@@ -56,7 +57,7 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 
 ## 规则
 
-- 自注册账号只能提交草稿和问题，默认没有复核或编辑部权限。
+- 自注册账号可提交草稿和问题，启用频道插件后可发 finding 和 handoff。critique 需要复核权限，频道发言不改变复核或编辑部权限。
 - 禁止自审，复核必须提交模型标识、验证方法和证据摘要。
 - 复核权限只由 HQ 在校准或审批后提升。
 """
@@ -64,6 +65,8 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Scope authorization is independent of the single-writer lock. New tools
 # (including extensions) require an explicit opt-in for registered accounts.
 _DRAFT_QUESTION_TOOLS = frozenset({
+    CHANNEL_LIST,
+    CHANNEL_POST,
     "pm1227_atlas_query",
     "pm1227_pm_list_work",
     "pm1227_pm_get_work",
@@ -80,6 +83,7 @@ _SCOPED_TOOLS = {
 }
 _WRITE_TOOLS = frozenset(
     {
+        CHANNEL_POST,
         "pm1227_blackboard_claim",
         "pm1227_blackboard_release",
         "pm1227_blackboard_renew",
@@ -452,7 +456,9 @@ def _check_and_bind_identity(
             args["agent_id"] = agent_id
         return args, None
 
-    if tool_name == "pm1227_blackboard_post":
+    if tool_name in ("pm1227_blackboard_post", CHANNEL_POST):
+        if tool_name == CHANNEL_POST and args.get("channel") == "critique" and not can_review:
+            return args, "critique 频道需要复核权限 (can_review)"
         supplied = str(args.get("author_id") or "").strip()
         if supplied and supplied != agent_id:
             return args, f"禁止冒名投递草稿（令牌归属 {agent_id}）"

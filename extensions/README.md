@@ -9,7 +9,8 @@
 3. **受控上下文 `ExtensionContext`**：扩展拿到的 `ctx` 只提供以下受控接口，**不会暴露 `PM_TOKEN` 或正式 `kb/v3/` 的直写句柄**：
    - `ctx.blackboard_overview(max_items=8)` — 只读大黑板摘要与开放悬赏
    - `ctx.tools_list(category=None)` — 只读独立大仓工具注册表
-   - `ctx.atlas_query(query, limit=8, unconditional_only=False)` — 只读 `pm-atlas` 检索
+   - `ctx.atlas_query(query, limit=8, unconditional_only=False, include_drafts=False)` — 只读检索，显式开启后单列带水印的未复核草稿
+   - `ctx.post_channel(channel=..., author_id=..., fields=...)` 和 `ctx.list_channel_posts(channel=None, limit=20)` — [结构化频道及权限说明](../docs/BENCH_1227_V3_GUIDE.md#可选的黑板频道)。网关仅对仓内 `blackboard_channels.py` 的两个工具开放注册账号的频道权限。
    - `ctx.post_draft(...)` — 强制写入 `kb/v3/_drafts/`（`draft` 门卫，严禁绕过复核）
 4. **故障隔离**：扩展加载或运行报错只会记入 `load_errors` / `telemetry_calls.jsonl`，不会拖垮核心 MCP 服务。
 
