@@ -135,6 +135,18 @@ class CalibrationTests(unittest.TestCase):
                        challenge["draft"]):
             self.assertNotIn(secret, self.log.read_text())
 
+    def test_copied_draft_charges_attempt_without_promotion(self):
+        challenge = self.rpc(GET)
+        fields = self.submission()
+        copied = "Placeholder " + challenge["instructions"] + " " + challenge["draft"]
+        result = self.rpc(SUBMIT, dict(fields, evidence_summary=copied + " " + fields["evidence_summary"]))
+        self.assertEqual(result, {"ok": False, "error": "calibration_failed", "attempts_remaining": 2})
+        self.server.auth = GatewayAuth.from_json_file(self.path)
+        self.assertFalse(self.identity()["can_review"])
+        self.assertEqual(self.rpc(GET)["attempts_remaining"], 2)
+        self.assertNotIn("reviewer_promoted", self.log.read_text())
+        self.assertTrue(self.rpc(SUBMIT, fields)["can_review"])
+
     def test_foreign_replay_lockout_restart_and_hq_override(self):
         self.assertEqual(self.rpc(SUBMIT, {"challenge_id": "invented"})["error"], "challenge_required")
         own = self.rpc(GET)
@@ -229,6 +241,57 @@ class GateTests(unittest.TestCase):
                 self.assertFalse(calibration.passes(state, fields | bad))
         self.assertEqual(len(seen), 4)
 
+    def test_copied_or_placeholder_reason_cannot_earn_credit_for_a_correct_integer(self):
+        for i in range(4):
+            state = {"seed": f"{i:064x}", "challenge_id": "opaque", "issued_at": "test", "attempts": 0}
+            challenge = calibration.challenge_view(state)
+            case = calibration._assigned(state["seed"])
+            review = _server_review(state)
+            witness = f"check={case.check}"
+            draft = challenge["draft"]
+            copied = " ".join([challenge["instructions"], draft])
+            for evidence in (
+                f"Placeholder {draft} {witness}",
+                f"LGTM: {copied} {witness}",
+                f"{draft} {case.tag} {witness}",
+                f"{case.tag} {case.tag} {witness}",
+                f"{copied.upper()} {witness}",
+                f"{draft.split('. Check')[0]} {review['evidence_summary']}",
+                "TODO: " + review["evidence_summary"],
+                witness + " Placeholder " + review["evidence_summary"].split("check=")[0],
+                f"{('factor', 'twice', 'exclusive', 'pair')[i]} {witness}",
+            ):
+                with self.subTest(tag=case.tag, evidence=evidence):
+                    self.assertFalse(calibration.passes(state, dict(review, evidence_summary=evidence)))
+            self.assertTrue(calibration.passes(state, review))
+
+        # A short quotation must not supply the missing mathematical subject,
+        # even if most of the submission is original filler.
+        state = {"seed": f"{2:064x}", "challenge_id": "opaque"}
+        review = _server_review(state)
+        case = calibration._assigned(state["seed"])
+        quote = case.draft.split(" as ")[0]
+        review["evidence_summary"] = (
+            f"{quote}. I read the full claim very carefully and did my own computation. "
+            f"My only other comment is exclusive. check={case.check}"
+        )
+        self.assertFalse(calibration.passes(state, review))
+
+    def test_independent_explanations_may_quote_short_mathematical_terms(self):
+        explanations = (
+            "The square 13² survives because trial division omits 13.",
+            "Multiples of 6 are double counted in the two exclusions.",
+            "Finset.range 101 stops at 100, so the draft adds an extra 101.",
+            "Consecutive terms pair as -(2k-1)+2k, a net +1.",
+        )
+        for i, explanation in enumerate(explanations):
+            state = {"seed": f"{i:064x}", "challenge_id": "opaque"}
+            review = _server_review(state)
+            check = calibration._assigned(state["seed"]).check
+            with self.subTest(i=i):
+                review["evidence_summary"] = f"{explanation} check={check}"
+                self.assertTrue(calibration.passes(state, review))
+
     def test_v1_domains_criteria_and_answer_commitments_are_frozen(self):
         snapshot = [matrix.list_variant_subgoals(), [v.held_out_canary_fingerprints for v in matrix.VARIANTS]]
         digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
@@ -292,6 +355,39 @@ class GateTests(unittest.TestCase):
             self.assertFalse(matrix.contains_held_out(json.dumps(res)))
             (root / "link").symlink_to(path)
             self.assertFalse(matrix.check_kb_leakage(root)["ok"])
+
+    def test_preflight_checks_decoded_multiline_findings_and_markers(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "card.json"
+            for variant in matrix.VARIANTS:
+                marker, digest = variant.held_out_canary_fingerprints
+                for value in (json.dumps(variant._compute(), indent="\t"),
+                              marker[:10] + "\r\n" + marker[10:], digest[:15] + "\t" + digest[15:]):
+                    with self.subTest(variant=variant.variant_id, value=value):
+                        doc = {"history": [{"findings": "Table follows\n" + value + "\nend"}]}
+                        path.write_text(json.dumps(doc))
+                        self.assertFalse(matrix.check_kb_leakage(root)["ok"])
+            path.write_text(json.dumps({"findings": "ordinary\n[1,\t2,\n3]"}))
+            self.assertTrue(matrix.check_kb_leakage(root)["ok"])
+
+    def test_atlas_blocks_multiline_strings_in_nested_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            atlas = Mock()
+            app = Research1227App(atlas_client=atlas, telemetry_path=Path(td) / "calls.jsonl")
+            for variant in matrix.VARIANTS:
+                pretty = json.dumps(variant._compute(), indent=2)
+                marker = variant.held_out_canary_fingerprints[0]
+                for value in (pretty, marker[:8] + "\n\t" + marker[8:]):
+                    with self.subTest(variant=variant.variant_id, value=value):
+                        atlas.query.return_value = {"ok": True, "hits": [{"details": [{"findings": value}]}]}
+                        res = app.call_tool("pm1227_atlas_query", {"query": "parity"})
+                        self.assertTrue(res["isError"])
+                        payload = json.loads(res["content"][0]["text"])
+                        self.assertEqual(payload["error"], "held_out_content")
+                        self.assertNotIn("hits", payload)
+            atlas.query.return_value = {"ok": True, "hits": [{"snippet": "ordinary\n[1,\t2,\n3]"}]}
+            self.assertFalse(app.call_tool("pm1227_atlas_query", {"query": "parity"})["isError"])
 
     def test_cli_safe_list_verify_and_failure_exit(self):
         cmd = [sys.executable, str(BENCH / "variant_matrix.py")]

@@ -134,6 +134,12 @@ def _review_placeholder(text: str) -> bool:
                        "待定", "待补充", "暂无"}
 
 
+def starts_with_review_placeholder(text: str) -> bool:
+    """Use the same vocabulary for leading labels such as 'N/A:' or 'Looks good!'."""
+    words = re.findall(r"[^\W_]+", text.casefold())
+    return any(_review_placeholder("".join(words[:n])) for n in range(1, min(3, len(words)) + 1))
+
+
 def validate_review_evidence(model_id: str, verification_method: str, evidence_summary: str) -> None:
     if not isinstance(evidence_summary, str) or _review_placeholder(evidence_summary):
         raise ValueError("evidence_summary 必须包含可复核证据，禁止裸 LGTM")

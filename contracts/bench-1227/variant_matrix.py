@@ -92,12 +92,27 @@ def _canonical(values: tuple[int, ...]) -> str:
 
 # Match both the seals and the actual JSON answer arrays, including nested snippets.
 _FINGERPRINTS = tuple(mark for v in VARIANTS for mark in v.held_out_canary_fingerprints)
-_ANSWERS = tuple(_canonical(v._compute()) for v in VARIANTS)
+_VECTORS = tuple(v._compute() for v in VARIANTS)
+_ANSWERS = tuple(_canonical(vector) for vector in _VECTORS)
 
 
-def contains_held_out(text: str) -> bool:
-    compact = "".join(text.casefold().split())
-    return any(term in compact for term in _FINGERPRINTS + _ANSWERS)
+def contains_held_out(value: Any) -> bool:
+    """Inspect decoded JSON directly so escaping never hides whitespace in strings."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            compact = "".join(item.casefold().split())
+            if any(term in compact for term in _FINGERPRINTS + _ANSWERS):
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            if tuple(item) in _VECTORS:
+                return True
+            pending.extend(item)
+    return False
 
 
 def _scan_tree(root: Path) -> int:
@@ -115,7 +130,7 @@ def _scan_tree(root: Path) -> int:
                 raise ValueError("held-out content")
             if path.suffix.lower() == ".json":
                 # Decode escaped characters exactly as retrieval would.
-                if contains_held_out(json.dumps(json.loads(text), ensure_ascii=False)):
+                if contains_held_out(json.loads(text)):
                     raise ValueError("held-out content")
             count += 1
         else:

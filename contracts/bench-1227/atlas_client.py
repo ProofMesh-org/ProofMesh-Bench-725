@@ -129,7 +129,7 @@ def query_atlas(atlas: ResidentAtlasClient, root: Path | None, query: str, *,
         drafts = _draft_hits(root, query, remaining, filters) if root is not None else []
         result = {**result, "draft_hits": drafts}
     # A stale index or an opt-in excerpt may differ from the preflight snapshot.
-    if contains_held_out(json.dumps(result, ensure_ascii=False)):
+    if contains_held_out(result):
         return {"ok": False, "error": "held_out_content", "retrieval_status": "query_failed"}
     return result
 
