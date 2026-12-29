@@ -200,6 +200,13 @@ def scrub(value: str, identities: re.Pattern | None = None) -> str:
     return _drop_joined_fingerprints("\n".join(output))
 
 
+def _join_sections(sections: list[str], identities: re.Pattern) -> str:
+    """Recheck cross-section metadata, retaining separators only if all lines survived."""
+    joined = "\n\n".join(sections)
+    cleaned = scrub(joined, identities)
+    return joined if cleaned == "\n".join(sections) else cleaned
+
+
 def _project(root: Path, rows: list[dict], identities: re.Pattern) -> tuple[dict, str]:
     """Build a private acronym-only view before joining Lean and prose sections."""
     work, views = [], []
@@ -217,8 +224,8 @@ def _project(root: Path, rows: list[dict], identities: re.Pattern) -> tuple[dict
         # Scrub once more after joining.  Metadata can be split across JSON
         # values or Markdown/Lean file boundaries, and the rendered packet is
         # the security boundary checked by _audit_rendered.
-        body = scrub("\n\n".join(sections), identities)
-        masked_body = scrub("\n\n".join(masked), identities)
+        body = _join_sections(sections, identities)
+        masked_body = _join_sections(masked, identities)
         require(body or row["truncated"], "projection empty after scrubbing")
         work.append(body)
         views.append(masked_body)

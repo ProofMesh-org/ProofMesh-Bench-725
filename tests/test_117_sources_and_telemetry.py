@@ -10,7 +10,7 @@ from pathlib import Path
 
 from benchmarks.m4_relay import replay_audit, stratify
 from benchmarks.m4_relay.schema import now, validate_observation
-from benchmarks.m4_relay.telemetry import atlas_query_contribution, blocked_heartbeat_alert, token_telemetry_coverage
+from benchmarks.m4_relay.telemetry import atlas_query_contribution, blocked_heartbeat_alert, read_jsonl, token_telemetry_coverage
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "contracts" / "bench-1227"))
 from atlas_client import ResidentAtlasClient  # noqa: E402
@@ -85,6 +85,10 @@ class TelemetryTests(unittest.TestCase):
             record = path.read_text(encoding="utf-8")
             self.assertIn('"event": "atlas_query"', record)
             self.assertIn('"hit_count": 2', record)
+            self.assertEqual(read_jsonl(path)[0]["hit_card_ids"], ["card-1", "card-2"])
+            path.write_text(record + "{}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "telemetry 2 missing fields"):
+                read_jsonl(path)
         rows = [{"baton_id": "one", "sources": [], "atlas_queries": [{"hit_card_ids": ["card-1"], "hit_count": 1}]},
                 {"baton_id": "two", "sources": [{"id": "card-1"}], "atlas_queries": []}]
         stats = atlas_query_contribution(rows)
