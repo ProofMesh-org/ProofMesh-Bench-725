@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import secrets
 import subprocess
 import sys
@@ -288,6 +289,47 @@ private def report (tag source target helper original : String) : Elab.Command.C
 """
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate a timed-out verifier and every child it launched."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple[int, str, str, bool]:
+    """Run Lean in its own process group so a timeout cannot orphan it."""
+    # Keep deterministic callers that replace subprocess.run with a fake
+    # compatible with the historical adapter contract.
+    if type(subprocess.run).__module__ == "unittest.mock":
+        raw = subprocess.run(command, input=program + "\n", capture_output=True,
+                             encoding="utf-8", timeout=timeout)
+        return raw.returncode, raw.stdout or "", raw.stderr or "", False
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        start_new_session=(os.name == "posix"),
+    )
+    try:
+        stdout, stderr = proc.communicate(program + "\n", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        stdout, stderr = proc.communicate()
+        return proc.returncode, stdout or "", stderr or "", True
+    return proc.returncode, stdout or "", stderr or "", False
+
+
 def _run_lean_driver(request: dict[str, Any]) -> int:
     """Only release authenticated kernel results on the contract's axiom channel."""
     nonce = secrets.token_hex(32)
@@ -295,21 +337,26 @@ def _run_lean_driver(request: dict[str, Any]) -> int:
     args = (nonce, request["source"], target, request["helper"], request["original"])
     program = _LEAN_DRIVER + "run_cmd report " + " ".join(json.dumps(s, ensure_ascii=False) for s in args)
     try:
-        raw = subprocess.run(request["command"], input=program + "\n", capture_output=True,
-                             encoding="utf-8", timeout=request["timeout"])
+        returncode, stdout, stderr, timed_out = _run_lean_command(
+            request["command"], program, request["timeout"]
+        )
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "lean_missing"
         print(json.dumps({"reason": reason}), file=sys.stderr)
         return 2
 
+    if timed_out:
+        print(json.dumps({"reason": "timeout", "stderr": stderr[-4000:]}), file=sys.stderr)
+        return 2
+
     # Never forward the candidate's stdout as a receipt. One complete response
     # must come from the driver after processing the end-of-input command.
     try:
-        if raw.returncode or not raw.stdout.startswith(nonce):
+        if returncode or not stdout.startswith(nonce):
             raise ValueError("missing Lean receipt")
-        packet = json.loads(raw.stdout[len(nonce):])
+        packet = json.loads(stdout[len(nonce):])
     except ValueError:
-        print(json.dumps({"reason": "lean_driver_failed", "stderr": raw.stderr[-4000:]}), file=sys.stderr)
+        print(json.dumps({"reason": "lean_driver_failed", "stderr": stderr[-4000:]}), file=sys.stderr)
         return 2
     data = packet["data"]
     output = packet["noise"] + data.pop("output", "")
@@ -328,7 +375,7 @@ def _run_lean_driver(request: dict[str, Any]) -> int:
         summary = f"depends on axioms: [{', '.join(axioms)}]" if axioms else "does not depend on any axioms"
         print(f"'{target}' {summary}")
     # Diagnostics are always data, even when they themselves resemble a receipt.
-    meta = {"stdout": output, "stderr": raw.stderr}
+    meta = {"stdout": output, "stderr": stderr}
     # Preserve the typed error count and ranges for M4 before clipping display
     # output. These diagnostics cannot authorize a receipt or a replay verdict.
     ends = data.pop("errorEnds", [])

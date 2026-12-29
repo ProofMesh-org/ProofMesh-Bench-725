@@ -190,6 +190,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "note": {"type": "string"},
                 "reviewer_id": {"type": "string"},
                 "author_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "verification_method": {"type": "string"},
+                "evidence_summary": {"type": "string"},
                 "statement_false": {"type": "boolean"},
                 "entry_id": {"type": "string"},
                 "lean_receipt": {"type": "object", "description": "仅兼容旧调用。不会采用调用方自报的核验结果。"},
@@ -272,6 +275,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "reviewer_id": {"type": "string"},
                 "decision": {"type": "string", "enum": ["accepted", "needs_revision", "refuted"]},
                 "note": {"type": "string"},
+                "model_id": {"type": "string"},
+                "verification_method": {"type": "string"},
+                "evidence_summary": {"type": "string"},
                 "target_category": {"type": "string"},
                 "refutes_entry_id": {"type": "string"},
                 "lean_source": {"type": "string"},
@@ -468,6 +474,17 @@ class Research1227App:
                     duration_ms=(time.perf_counter() - t0) * 1000.0,
                     error_category="none" if ok else "atlas_error",
                     retrieval_status=retrieval_status,
+                    extra={
+                        "query": str(args.get("query") or ""),
+                        "hit_card_ids": [
+                            hit.get("doc_id", hit.get("id"))
+                            for hit in (res.get("hits") or [])
+                            if isinstance(hit, dict)
+                            and isinstance(hit.get("doc_id", hit.get("id")), str)
+                        ],
+                        "hit_count": len(res.get("hits") or []),
+                        "status": retrieval_status,
+                    },
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
@@ -666,7 +683,12 @@ class Research1227App:
 
             if name == "pm1227_blackboard_overview":
                 res = self._require_blackboard().overview(max_items=int(args.get("max_items", 8)))
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                self.telemetry.record(
+                    tool=name,
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
+                )
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_claim":
@@ -676,7 +698,12 @@ class Research1227App:
                     str(args["role"]),
                     ttl_minutes=int(args.get("ttl_minutes", 90)),
                 )
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                self.telemetry.record(
+                    tool=name,
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    meta=meta,
+                )
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_release":
@@ -710,6 +737,9 @@ class Research1227App:
                             lean_declaration=args.get("lean_declaration"),
                             lean_command=self.lean_command,
                             bounty_action=args.get("bounty_action"),
+                        model_id=args.get("model_id") or (meta or {}).get("model_id"),
+                        verification_method=args.get("verification_method"),
+                        evidence_summary=args.get("evidence_summary"),
                         )
                 else:
                     res = bb.review_draft(
@@ -720,6 +750,9 @@ class Research1227App:
                         target_category=args.get("target_category"),
                         refutes_entry_id=args.get("refutes_entry_id"),
                         bounty_action=args.get("bounty_action"),
+                        model_id=args.get("model_id") or (meta or {}).get("model_id"),
+                        verification_method=args.get("verification_method"),
+                        evidence_summary=args.get("evidence_summary"),
                     )
                 if args.get("refresh_atlas", True) and res.get("trust_state") != "draft" and self.atlas_client is not None:
                     res["atlas_stats"] = self.atlas_client.refresh()
@@ -742,7 +775,13 @@ class Research1227App:
                     refutes=args.get("refutes"),
                     bounty_id=args.get("bounty_id"),
                 )
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+                self.telemetry.record(
+                    tool=name,
+                    ok=True,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    extra={"entry_id": str(args.get("entry_id") or ""), "depends_on": list(args.get("depends_on") or [])},
+                    meta=meta,
+                )
                 return _mcp_tool_result(res)
 
             if name == "pm1227_blackboard_curate":

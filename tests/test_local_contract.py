@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import subprocess
+import sys
 from pathlib import Path
 
 MOD = Path(__file__).resolve().parents[1] / "contracts/pm-bridge/local_contract.py"
@@ -90,6 +91,16 @@ class LocalContractTests(unittest.TestCase):
                     result = m.lean_check("theorem smoke_true : True := trivial")
                 self.assertEqual(result["status"], expected_status)
                 self.assertEqual(result["axioms"], expected_axioms)
+
+    def test_timeout_kills_the_lean_process_group_and_reports_timeout(self):
+        result = m.lean_check(
+            "theorem demo : True := trivial",
+            declaration="demo",
+            command=[sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=0.05,
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertEqual(result["reason"], "timeout")
 
     def test_replay_binding_review_and_dedup(self):
         with tempfile.TemporaryDirectory() as td:

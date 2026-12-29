@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -111,6 +112,62 @@ def _http_json(url: str, *, method: str = "GET", body: dict | None = None, heade
 
 
 class BlackboardReviewAndGatewayTests(unittest.TestCase):
+    def test_gateway_telemetry_records_atlas_hits_and_depends_on(self) -> None:
+        class FakeAtlas:
+            def query(self, query, **kwargs):
+                return {"ok": True, "retrieval_status": "direct_hits", "hits": [{"doc_id": "card-1"}]}
+
+            def refresh(self):
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            tel = Path(td) / "telemetry.jsonl"
+            bb = BlackboardStore(repo)
+            app = Research1227App(
+                atlas_client=FakeAtlas(), kb_v3_root=repo / "kb/v3", blackboard=bb, telemetry_path=tel
+            )
+            app.call_tool("pm1227_atlas_query", {"query": "lemma"}, meta={"agent_id": "agent-a"})
+            app.call_tool(
+                "pm1227_blackboard_post",
+                {
+                    "entry_id": "telemetry-card",
+                    "category": "routes",
+                    "author_id": "agent-a",
+                    "goal": "goal",
+                    "findings": "finding",
+                    "barriers": "barrier",
+                    "depends_on": ["card-1"],
+                },
+            )
+            events = [json.loads(line) for line in tel.read_text(encoding="utf-8").splitlines()]
+            atlas = next(event for event in events if event["tool"] == "pm1227_atlas_query")
+            self.assertEqual(atlas["extra"]["query"], "lemma")
+            self.assertEqual(atlas["extra"]["hit_card_ids"], ["card-1"])
+            self.assertEqual(atlas["extra"]["status"], "direct_hits")
+            post = next(event for event in events if event["tool"] == "pm1227_blackboard_post")
+            self.assertEqual(post["extra"]["depends_on"], ["card-1"])
+
+    def test_review_requires_evidence_for_bare_lgtm_and_records_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            bb.post_card(
+                entry_id="review-evidence", category="routes", author_id="agent-a",
+                goal="goal", findings="finding", barriers="barrier",
+            )
+            with self.assertRaisesRegex(ValueError, "LGTM"):
+                bb.review_draft("review-evidence", "agent-b", "accepted", "LGTM")
+            result = bb.review_draft(
+                "review-evidence", "agent-b", "accepted", "LGTM",
+                model_id="review-model", verification_method="counterexample-check",
+                evidence_summary="recomputed the boundary case and checked the cited dependency",
+            )
+            self.assertEqual(result["trust_state"], "reviewed")
+            review = json.loads((repo / "kb/v3/routes/review-evidence.json").read_text(encoding="utf-8"))["review"]
+            self.assertEqual(review["model_id"], "review-model")
+            self.assertEqual(review["verification_method"], "counterexample-check")
+
     def test_pure_blackboard_review_and_refutation_propagation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _make_kb_repo(Path(td) / "kb")
@@ -414,6 +471,74 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
                 ["git", "--git-dir", str(bare), "rev-parse", "main"], text=True
             ).strip()
             self.assertEqual(remote_head, status["last_commit"])
+
+    def test_safe_registration_join_and_hq_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            tel = Path(td) / "telemetry.jsonl"
+            token_file = Path(td) / "tokens.json"
+            tokens = {
+                "hq-token": {"agent_id": "hq-editor", "role": "synthesizer", "can_review": True, "can_curate": True},
+                "tok-a": {"agent_id": "agent-a", "role": "explorer", "can_review": False, "can_curate": False},
+            }
+            token_file.write_text(json.dumps(tokens), encoding="utf-8")
+            auth = GatewayAuth.from_json_file(token_file)
+            app = Research1227App(
+                kb_v3_root=repo / "kb/v3", blackboard=BlackboardStore(repo), telemetry_path=tel
+            )
+            gw = BlackboardGatewayServer(
+                app, host="127.0.0.1", port=0, auth=auth,
+                registration_passkey="join-secret", registration_per_ip_limit=10,
+            )
+            gw.start_background()
+            host, port = gw.server_address
+            base = f"http://{host}:{port}"
+            try:
+                with urllib.request.urlopen(f"{base}/join.md", timeout=10) as resp:
+                    onboarding = resp.read().decode("utf-8")
+                self.assertIn("/register", onboarding)
+                self.assertNotIn("join-secret", onboarding)
+
+                status, invalid = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "agent-new", "passkey": "wrong"},
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(invalid["error"], "invalid_join_passkey")
+                status, created = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "agent-new", "passkey": "join-secret"},
+                )
+                self.assertEqual(status, 201)
+                self.assertFalse(created["can_review"])
+                self.assertFalse(created["can_curate"])
+                self.assertEqual(created["scope"], "draft_question")
+                self.assertNotIn("join-secret", json.dumps(created))
+                self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
+
+                status, _ = _http_json(
+                    base + "/admin/promote-reviewer", method="POST",
+                    body={"agent_id": "agent-new"}, headers={"Authorization": "Bearer tok-a"},
+                )
+                self.assertEqual(status, 403)
+                status, promoted = _http_json(
+                    base + "/admin/promote-reviewer", method="POST",
+                    body={"agent_id": "agent-new"}, headers={"Authorization": "Bearer " + "hq-token"},
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(promoted["can_review"])
+                status, _ = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "agent-new", "passkey": "join-secret"},
+                )
+                self.assertEqual(status, 409)
+                status, _ = _http_json(
+                    base + "/register", method="POST",
+                    body={"agent_id": "admin-evil", "passkey": "join-secret"},
+                )
+                self.assertEqual(status, 400)
+            finally:
+                gw.shutdown()
 
 
 if __name__ == "__main__":

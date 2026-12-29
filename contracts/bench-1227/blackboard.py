@@ -554,6 +554,9 @@ class BlackboardStore:
         lean_declaration: str | None = None,
         lean_command: list[str] | None = None,
         bounty_action: str | None = None,
+        model_id: str | None = None,
+        verification_method: str | None = None,
+        evidence_summary: str | None = None,
     ) -> dict[str, Any]:
         """脱离完整 ProofMesh 主服务的纯黑板非作者独立复核与晋级/立墓碑。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -563,6 +566,8 @@ class BlackboardStore:
             raise ValueError(f"非法复核决定：{dec!r}，可选 {VALID_REVIEW_DECISIONS}")
         if not isinstance(note, str) or not note.strip():
             raise ValueError("复核说明 note 不能为空")
+        if note.strip().casefold() in {"lgtm", "approved", "looks good"} and not evidence_summary:
+            raise ValueError("裸 LGTM 缺少验证证据摘要")
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -591,6 +596,9 @@ class BlackboardStore:
                 "decision": dec,
                 "note": note.strip(),
                 "reviewed_at": now,
+                "model_id": (str(model_id or "unknown").strip() or "unknown"),
+                "verification_method": (str(verification_method or "manual").strip() or "manual"),
+                "evidence_summary": (str(evidence_summary or note).strip() or note.strip()),
             }
 
             if dec == "needs_revision":
