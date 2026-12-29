@@ -31,7 +31,8 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
-from blackboard import resolve_kb_repo_dir  # noqa: E402
+from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
+from gateway import BlackboardGatewayServer, GatewayAuth, GitSyncWorker  # noqa: E402
 from handoff import handoff_from_dict  # noqa: E402
 from mcp_server import build_app_from_env, serve_stdio  # noqa: E402
 
@@ -144,6 +145,38 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("mcp", help="启动 stdio MCP 服务")
 
+    p_bbo = sub.add_parser("bb-overview", help="查看大黑板精简总览")
+    p_bbo.add_argument("--kb-repo", default="")
+    p_bbo.add_argument("--max-items", type=int, default=8)
+
+    p_bbd = sub.add_parser("bb-drafts", help="查看待审草稿队列")
+    p_bbd.add_argument("--kb-repo", default="")
+    p_bbd.add_argument("--limit", type=int, default=30)
+
+    p_bbr = sub.add_parser("bb-review", help="纯黑板非作者复核晋级/证伪")
+    p_bbr.add_argument("--kb-repo", default="")
+    p_bbr.add_argument("--entry-id", required=True)
+    p_bbr.add_argument("--reviewer", required=True)
+    p_bbr.add_argument("--decision", choices=("accepted", "needs_revision", "refuted"), required=True)
+    p_bbr.add_argument("--note", required=True)
+    p_bbr.add_argument("--target-category")
+    p_bbr.add_argument("--refutes-entry-id")
+    p_bbr.add_argument("--bounty-action", choices=("complete", "reopen"))
+
+    p_bbc = sub.add_parser("bb-curate", help="编辑部擦黑板刷新 BLACKBOARD.md")
+    p_bbc.add_argument("--kb-repo", default="")
+    p_bbc.add_argument("--editor", required=True)
+    p_bbc.add_argument("--note", default="")
+
+    p_gw = sub.add_parser("gateway", help="启动单写入者 HTTP/MCP 网关与 /monitor 实时监工台")
+    p_gw.add_argument("--host", default="127.0.0.1")
+    p_gw.add_argument("--port", type=int, default=8765)
+    p_gw.add_argument("--tokens-file", default="")
+    p_gw.add_argument("--git-sync", action="store_true")
+    p_gw.add_argument("--auto-push", action="store_true")
+    p_gw.add_argument("--git-branch", default="main")
+    p_gw.add_argument("--git-interval", type=float, default=30.0)
+
     args = parser.parse_args(argv)
 
     if args.cmd == "validate-manifest":
@@ -247,6 +280,54 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "mcp":
         return serve_stdio(build_app_from_env())
+
+    def _open_bb(explicit: str) -> BlackboardStore:
+        kb_dir = Path(explicit) if explicit else resolve_kb_repo_dir(_THIS_DIR.parents[1])
+        if kb_dir is None:
+            raise SystemExit("错误：请通过 --kb-repo 或 PM1227_KB_REPO_DIR 指定独立知识大仓目录")
+        return BlackboardStore(kb_dir)
+
+    if args.cmd == "bb-overview":
+        _print_json(_open_bb(args.kb_repo).overview(max_items=args.max_items))
+        return 0
+
+    if args.cmd == "bb-drafts":
+        _print_json(_open_bb(args.kb_repo).list_drafts(limit=args.limit))
+        return 0
+
+    if args.cmd == "bb-review":
+        _print_json(
+            _open_bb(args.kb_repo).review_draft(
+                args.entry_id,
+                args.reviewer,
+                args.decision,
+                args.note,
+                target_category=args.target_category,
+                refutes_entry_id=args.refutes_entry_id,
+                bounty_action=args.bounty_action,
+            )
+        )
+        return 0
+
+    if args.cmd == "bb-curate":
+        _print_json(_open_bb(args.kb_repo).curate_digest(editor_id=args.editor, note=args.note))
+        return 0
+
+    if args.cmd == "gateway":
+        app = build_app_from_env()
+        auth = GatewayAuth.from_json_file(args.tokens_file) if args.tokens_file else GatewayAuth()
+        gw = BlackboardGatewayServer(app, host=args.host, port=args.port, auth=auth)
+        if args.git_sync and app.blackboard is not None:
+            gw.git_sync = GitSyncWorker(
+                app.blackboard.root,
+                writer_lock=gw.writer_lock,
+                branch=args.git_branch,
+                auto_push=args.auto_push,
+                interval_secs=args.git_interval,
+            )
+        _print_json({"ok": True, "host": args.host, "port": args.port, "auth_enabled": auth.enabled, "git_sync": bool(gw.git_sync)})
+        gw.serve_forever()
+        return 0
 
     return 2
 

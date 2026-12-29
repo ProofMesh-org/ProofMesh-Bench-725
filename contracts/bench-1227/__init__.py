@@ -2,6 +2,7 @@
 
 from .blackboard import BlackboardStore, DEFAULT_KB_GITHUB_URL, resolve_kb_repo_dir
 from .extensions import ExtensionContext, ExtensionRegistry
+from .gateway import BlackboardGatewayServer, GatewayAuth, GitSyncWorker
 from .handoff import (
     CONDITIONALITY_VALUES,
     DELIVERY_KINDS,
@@ -18,6 +19,7 @@ from .verifier import (
 )
 
 __all__ = [
+    "BlackboardGatewayServer",
     "BlackboardStore",
     "CONDITIONALITY_VALUES",
     "DEFAULT_KB_GITHUB_URL",
@@ -25,6 +27,8 @@ __all__ = [
     "DELIVERY_KINDS",
     "ExtensionContext",
     "ExtensionRegistry",
+    "GatewayAuth",
+    "GitSyncWorker",
     "TRUST_STATES",
     "ResearchHandoff",
     "detect_lean_command",
