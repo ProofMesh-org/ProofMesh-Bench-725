@@ -169,6 +169,7 @@ class BlackboardReviewAndGatewayTests(unittest.TestCase):
                 self.assertEqual(event["retrieval_status"], "query_failed")
                 self.assertEqual(event["extra"], {
                     "query": term, "status": "error", "hit_card_ids": [], "hit_count": 0,
+                    "include_drafts": False,
                 })
 
     def _registration_server(self, **options):

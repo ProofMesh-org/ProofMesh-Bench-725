@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +36,14 @@ STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 VALID_ROLES = ("explorer", "refuter", "formalizer", "synthesizer")
 VALID_PRIORITIES = ("P0", "P1", "P2")
 VALID_REVIEW_DECISIONS = ("accepted", "needs_revision", "refuted")
+CHANNEL_FIELDS = {
+    "finding": ("claim", "evidence", "confidence"),
+    "critique": ("target_id", "objection", "evidence"),
+    "handoff": ("current_state", "blocker", "next_step"),
+}
+CHANNEL_FIELD_LIMIT = 512
+CHANNEL_LIST_LIMIT = 50
+_CHANNEL_RECORD_BYTES = 8192
 VALID_CATEGORIES = (
     "problems",
     "routes",
@@ -121,6 +131,22 @@ def _review_placeholder(text: str) -> bool:
     compact = re.sub(r"[\W_]+", "", text.casefold())
     return compact in {"", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none",
                        "null", "todo", "tbd", "未提供", "无"}
+
+
+def _channel_fields(channel: str, fields: dict[str, str]) -> dict[str, str]:
+    required = CHANNEL_FIELDS[channel]
+    if not isinstance(fields, dict) or set(fields) != set(required):
+        raise ValueError(f"{channel} 仅接受以下必填字段：{', '.join(required)}")
+    clean = {}
+    for key in required:
+        value = fields[key]
+        if not isinstance(value, str) or len(value) > CHANNEL_FIELD_LIMIT or _review_placeholder(value):
+            raise ValueError(f"{key} 必须提供实际内容，最多 {CHANNEL_FIELD_LIMIT} 字符")
+        value = value.strip()
+        if re.sub(r"[\W_]+", "", value.casefold()) in {"placeholder", "fixme", "xxx", "待定", "待补充", "暂无"}:
+            raise ValueError(f"{key} 不接受占位符")
+        clean[key] = _safe_id(value, key) if key == "target_id" else value
+    return clean
 
 
 def _model_family(model_id: str, explicit: str | None = None) -> str:
@@ -628,6 +654,68 @@ class BlackboardStore:
             "bounty": target,
             "bounties_url": self.github_blob("blackboard/bounties.json"),
         }
+
+    def _channel_path(self, channel: str) -> Path:
+        if not isinstance(channel, str) or channel not in CHANNEL_FIELDS:
+            raise ValueError("channel 必须是 finding、critique 或 handoff")
+        path = self.root / "blackboard" / "channels" / f"{channel}.jsonl"
+        if path.resolve() != path or path.is_symlink():
+            raise ValueError("频道路径禁止使用符号链接")
+        return path
+
+    def post_channel(self, *, channel: str, author_id: str, fields: dict[str, str]) -> dict[str, Any]:
+        """仅追加讨论记录，不修改知识卡、复核或悬赏状态。"""
+        path = self._channel_path(channel)
+        if not isinstance(author_id, str):
+            raise ValueError("author_id 必须为字符串")
+        post = {
+            "post_id": f"{channel}-{secrets.token_hex(12)}",
+            "channel": channel,
+            "author_id": _safe_id(author_id, "author_id"),
+            "fields": _channel_fields(channel, fields),
+            "created_at": _now_utc().isoformat(timespec="microseconds"),
+        }
+        raw = (json.dumps(post, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(raw) > _CHANNEL_RECORD_BYTES:
+            raise ValueError("频道消息过长")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_APPEND | os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags, 0o600), "ab") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("频道必须写入独立的普通文件")
+            stream.write(raw)
+        return {"ok": True, "post": post}
+
+    def list_channel_posts(self, *, channel: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """每个频道只读末尾的有限字节，再合并为最新消息列表。"""
+        if type(limit) is not int or not 1 <= limit <= CHANNEL_LIST_LIMIT:
+            raise ValueError(f"limit 必须是 1–{CHANNEL_LIST_LIMIT} 的整数")
+        posts = []
+        for name in CHANNEL_FIELDS if channel is None else (channel,):
+            path = self._channel_path(name)
+            if not path.is_file():
+                continue
+            with path.open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - limit * _CHANNEL_RECORD_BYTES))
+                lines = stream.read(limit * _CHANNEL_RECORD_BYTES).split(b"\n")
+            # Ignore an incomplete final append and never return arbitrary imported metadata.
+            for line in lines[:-1][-limit:]:
+                try:
+                    row = json.loads(line)
+                    if row["channel"] != name or not isinstance(row["created_at"], str):
+                        continue
+                    posts.append({
+                        "post_id": _safe_id(row["post_id"]), "channel": name,
+                        "author_id": _safe_id(row["author_id"]),
+                        "fields": _channel_fields(name, row["fields"]),
+                        "created_at": row["created_at"],
+                    })
+                except (KeyError, TypeError, ValueError, RecursionError):
+                    continue
+        posts.sort(key=lambda row: row["created_at"], reverse=True)
+        return {"ok": True, "posts": posts[:limit]}
 
     def post_card(
         self,

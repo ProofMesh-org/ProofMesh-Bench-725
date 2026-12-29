@@ -3,15 +3,126 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+DRAFT_WARNING = "[UNVERIFIED DRAFT — NOT CURATED OR VERIFIED]"
+_MAX_DRAFT_BYTES = 128 * 1024
+_MAX_DRAFT_ENTRIES = 512
+_DRAFT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.json")
+
+
+def _draft_documents(root: Path) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Read only flat, bounded JSON cards. Neither queries nor card metadata select paths."""
+    directory = root.absolute() / "_drafts"
+    try:
+        if directory.resolve(strict=True) != directory:
+            return
+        with contextlib.ExitStack() as stack:
+            # Pin the directory across concurrent renames on POSIX.
+            fd = None
+            if os.name == "posix":
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+            entries = stack.enter_context(os.scandir(directory if fd is None else fd))
+            for entry in itertools.islice(entries, _MAX_DRAFT_ENTRIES):
+                if not _DRAFT_NAME.fullmatch(entry.name) or ".." in entry.name:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_DRAFT_BYTES or info.st_nlink != 1:
+                        continue
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    path = directory / entry.name if fd is None else entry.name
+                    with os.fdopen(os.open(path, flags, dir_fd=fd), "rb") as stream:
+                        if not os.path.samestat(info, os.fstat(stream.fileno())):
+                            continue
+                        raw = stream.read(_MAX_DRAFT_BYTES + 1)
+                    if len(raw) > _MAX_DRAFT_BYTES:
+                        continue
+                    doc = json.loads(raw.decode("utf-8"))
+                    key = entry.name[:-5]
+                    if isinstance(doc, dict) and all(doc.get(k, key) == key for k in ("entry_id", "id")):
+                        yield key, doc
+                except (OSError, ValueError, RecursionError):
+                    continue
+    except (OSError, RuntimeError):
+        return
+
+
+def _draft_strings(doc: dict[str, Any], key: str) -> list[str]:
+    value = doc.get(key)
+    if isinstance(value, str):
+        return [value]
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _draft_hits(root: Path, query: str, limit: int, filters: dict[str, Any]) -> list[dict[str, Any]]:
+    # Unreviewed claims cannot satisfy a strict trust, primitive or unconditional request.
+    if (limit <= 0 or filters.get("min_trust") not in (None, "", "draft")
+            or filters.get("unconditional_only") or filters.get("primitive_only")):
+        return []
+    needle = query.strip().casefold()
+    hits = []
+    for key, doc in _draft_documents(root):
+        kind = doc.get("kind") or str(doc.get("category", "")).removesuffix("s")
+        if not filters.get("include_barriers", True) and (
+            kind in ("barrier", "counterexample", "ledger_failure")
+            or doc.get("conditionality") in ("refuted", "barrier")
+        ):
+            continue
+        if any(filters.get(k) and str(filters[k]).casefold() != str(v).casefold() for k, v in (
+            ("kind", kind), ("conditionality", doc.get("conditionality")), ("slot", doc.get("slot_id")),
+        )):
+            continue
+        tags = _draft_strings(doc, "tags")
+        assumptions = _draft_strings(doc, "assumptions")
+        if filters.get("tag") and str(filters["tag"]).casefold() not in (t.casefold() for t in tags):
+            continue
+        if filters.get("assumption") and not any(
+            str(filters["assumption"]).casefold() in a.casefold() for a in assumptions
+        ):
+            continue
+        fields = ("title", "goal", "findings", "statement", "evidence", "barriers", "next_steps")
+        body = " ".join([key, *(s for field in fields for s in _draft_strings(doc, field)), *tags, *assumptions])
+        match = body.casefold().find(needle)
+        if match < 0:
+            continue
+        start = max(0, match - 60)
+        excerpt = " ".join(body[start:start + 240].split())
+        hits.append({
+            "doc_id": key, "source_path": f"kb/v3/_drafts/{key}.json",
+            "trust_level": "unverified_draft", "watermarked_warning": DRAFT_WARNING,
+            "snippet": f"{DRAFT_WARNING} {excerpt}",
+        })
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+def query_atlas(atlas: ResidentAtlasClient, root: Path | None, query: str, *,
+                include_drafts: bool = False, limit: int = 10, **filters: Any) -> dict[str, Any]:
+    """Keep resident rankings and telemetry isolated from opt-in local draft excerpts."""
+    if not isinstance(include_drafts, bool):
+        raise ValueError("include_drafts must be a boolean")
+    limit = max(1, min(50, int(limit)))
+    result = atlas.query(query, include_drafts=False, limit=limit, **filters)
+    if not include_drafts or not result.get("ok"):
+        return result
+    remaining = limit - len(result.get("hits") or [])
+    drafts = _draft_hits(root, query, remaining, filters) if root is not None else []
+    return {**result, "draft_hits": drafts}
 
 
 def detect_pm_atlas_bin(explicit: str | Path | None = None) -> Path | None:

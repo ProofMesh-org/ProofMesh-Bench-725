@@ -38,7 +38,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
         sys.path.insert(0, _p)
 
 import client as pm_bridge  # noqa: E402
-from atlas_client import ResidentAtlasClient  # noqa: E402
+from atlas_client import ResidentAtlasClient, query_atlas  # noqa: E402
 from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
 from extensions import ExtensionContext, ExtensionRegistry, resolve_extension_dirs  # noqa: E402
 from handoff import handoff_from_dict, review_pm_handoff  # noqa: E402
@@ -64,7 +64,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "primitive_only": {"type": "boolean"},
                 "unconditional_only": {"type": "boolean"},
                 "include_barriers": {"type": "boolean"},
-                "include_drafts": {"type": "boolean"},
+                "include_drafts": {
+                    "type": "boolean", "default": False,
+                    "description": "仅显式 true 时用剩余名额单列未复核 draft_hits，不计入正式 hits 或检索状态。",
+                },
                 "min_trust": {"type": "string", "enum": ["draft", "reviewed", "verified"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50},
             },
@@ -586,7 +589,7 @@ class Research1227App:
         self._lean_semaphore = threading.Semaphore(self.lean_max_concurrency)
         self.extension_ctx = ExtensionContext(
             repo_root=self.repo_root,
-            kb_v3_root=self.kb_v3_root or (self.repo_root / "kb" / "v3"),
+            kb_v3_root=self.kb_v3_root or (blackboard.root if blackboard else self.repo_root) / "kb" / "v3",
             blackboard=self.blackboard,
             atlas_client=self.atlas_client,
         )
@@ -627,8 +630,13 @@ class Research1227App:
                 retrieval_status = "query_failed"
                 query_details = {
                     "query": str(args.get("query", "")), "status": "error", "hit_card_ids": [], "hit_count": 0,
+                    "include_drafts": args.get("include_drafts") is True,
                 }
-                res = self._require_atlas().query(
+                root = self.kb_v3_root
+                if root is None and self.blackboard is not None:
+                    root = self.blackboard.root / "kb" / "v3"
+                res = query_atlas(
+                    self._require_atlas(), root,
                     str(args["query"]),
                     kind=args.get("kind"),
                     conditionality=args.get("conditionality"),
@@ -638,7 +646,7 @@ class Research1227App:
                     primitive_only=bool(args.get("primitive_only", False)),
                     unconditional_only=bool(args.get("unconditional_only", False)),
                     include_barriers=bool(args.get("include_barriers", True)),
-                    include_drafts=bool(args.get("include_drafts", False)),
+                    include_drafts=args.get("include_drafts", False),
                     min_trust=args.get("min_trust"),
                     limit=int(args.get("limit", 10)),
                 )
