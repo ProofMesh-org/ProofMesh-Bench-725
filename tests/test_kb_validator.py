@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT / "kb" / "scripts"))
+_EXT_KB = (
+    Path(os.environ["PM1227_KB_REPO_DIR"]) / "kb"
+    if os.environ.get("PM1227_KB_REPO_DIR", "").strip()
+    else (REPO_ROOT / "external_kb" / "kb" if (REPO_ROOT / "external_kb" / "kb").is_dir() else REPO_ROOT / "kb")
+)
+KB_DIR = _EXT_KB
+sys.path.insert(0, str(KB_DIR / "scripts"))
 import validate_kb  # noqa: E402
 
 
@@ -47,7 +54,7 @@ def _base_entry(**overrides: object) -> dict:
 
 class KbValidatorTests(unittest.TestCase):
     def test_repo_kb_is_valid(self) -> None:
-        errs = validate_kb.validate_kb(REPO_ROOT / "kb")
+        errs = validate_kb.validate_kb(KB_DIR)
         self.assertEqual(errs, [], "\n".join(errs))
 
     def _make_minimal_kb(self, td: str) -> Path:

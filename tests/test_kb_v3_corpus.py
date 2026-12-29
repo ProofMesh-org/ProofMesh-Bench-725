@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -19,7 +20,15 @@ from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-KB = ROOT / "kb" / "v3"
+if os.environ.get("PM1227_KB_V3_ROOT", "").strip():
+    KB = Path(os.environ["PM1227_KB_V3_ROOT"])
+elif os.environ.get("PM1227_KB_REPO_DIR", "").strip():
+    KB = Path(os.environ["PM1227_KB_REPO_DIR"]) / "kb" / "v3"
+elif (ROOT / "external_kb" / "kb" / "v3").is_dir():
+    KB = ROOT / "external_kb" / "kb" / "v3"
+else:
+    KB = ROOT / "kb" / "v3"
+KB_REPO_ROOT = KB.parents[1] if len(KB.parents) >= 2 and (KB.parents[1] / ".git").exists() else ROOT
 MANIFEST = KB / "seed-v1.txt"
 AUDIT = KB / "tools" / "audit_corpus.py"
 sys.path.insert(0, str(ROOT / "contracts" / "bench-1227"))
@@ -166,10 +175,10 @@ class CorpusTests(unittest.TestCase):
                 self.assertEqual(d["trust_state"] == "verified", d["kind"] == "lemma")
                 self.assertEqual(d["trust_state"] == "refuted", key == ROUTE)
 
-    @unittest.skipUnless((ROOT / ".git").exists(), "source archive has no Git index")
+    @unittest.skipUnless((KB_REPO_ROOT / ".git").exists(), "source archive has no Git index")
     def test_no_git_tracked_drafts(self):
         tracked = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", "kb/v3/_drafts"], cwd=ROOT, timeout=20
+            ["git", "ls-files", "-z", "--", "kb/v3/_drafts"], cwd=KB_REPO_ROOT, timeout=20
         )
         self.assertEqual(tracked, b"")
 

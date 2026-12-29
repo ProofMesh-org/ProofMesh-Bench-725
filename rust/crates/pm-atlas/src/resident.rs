@@ -2421,8 +2421,20 @@ mod tests {
 
     #[test]
     fn short_math_queries_keep_topic_and_reject_incidental_overlap() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let kb_root = std::env::var_os("PM1227_KB_V3_ROOT")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let ext = base.join("../../../external_kb/kb/v3");
+                ext.is_dir().then_some(ext)
+            })
+            .unwrap_or_else(|| base.join("../../../kb/v3"));
+        if !kb_root.join("references").is_dir() {
+            return;
+        }
         let engine = ResidentEngine::open(ResidentConfig {
-            kb_v3_roots: vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../kb/v3")],
+            kb_v3_roots: vec![kb_root],
             ..Default::default()
         })
         .unwrap();

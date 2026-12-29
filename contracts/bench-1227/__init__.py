@@ -1,5 +1,6 @@
 """1227 数学研究台（V3.0）轻量化接入包（零第三方依赖）。"""
 
+from .blackboard import BlackboardStore, DEFAULT_KB_GITHUB_URL, resolve_kb_repo_dir
 from .handoff import (
     CONDITIONALITY_VALUES,
     DELIVERY_KINDS,
@@ -16,7 +17,9 @@ from .verifier import (
 )
 
 __all__ = [
+    "BlackboardStore",
     "CONDITIONALITY_VALUES",
+    "DEFAULT_KB_GITHUB_URL",
     "DEFAULT_LEAN_TIMEOUT_SECS",
     "DELIVERY_KINDS",
     "TRUST_STATES",
@@ -24,6 +27,7 @@ __all__ = [
     "detect_lean_command",
     "handoff_from_dict",
     "promote_draft_to_kb_v3",
+    "resolve_kb_repo_dir",
     "three_way_replay",
     "verify_lean_source",
 ]

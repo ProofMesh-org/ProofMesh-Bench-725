@@ -35,6 +35,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
+from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
 from handoff import handoff_from_dict, review_pm_handoff  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
@@ -211,6 +212,72 @@ TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "pm1227_blackboard_overview",
+        "description": "读取大黑板置顶核心视图（状态统计、开放悬赏、已核验基石、活跃路线、死路墓碑与精确 GitHub 索引链接），不返回长正文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_claim",
+        "description": "按 explorer/refuter/formalizer/synthesizer 四种生态位异步认领大黑板悬赏任务（带锁防撞单）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["bounty_id", "agent_id", "role"],
+            "properties": {
+                "bounty_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "role": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_post",
+        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "category": {"type": "string"},
+                "author_id": {"type": "string"},
+                "title": {"type": "string"},
+                "goal": {"type": "string"},
+                "findings": {"type": "string"},
+                "barriers": {"type": "string"},
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "bounty_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_curate",
+        "description": "轻量编辑部周期性“擦黑板”：汇总最新正式卡片与悬赏状态，刷新置顶 `BLACKBOARD.md`。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["editor_id"],
+            "properties": {
+                "editor_id": {"type": "string"},
+                "note": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_tools_list",
+        "description": "列出独立大仓第三方风格工具注册表（`tools/registry.json`）及 GitHub 源码索引链接。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string"},
+            },
+        },
+    },
 ]
 
 
@@ -268,14 +335,21 @@ class Research1227App:
         pm_client: pm_bridge.PMBridgeClient | None = None,
         atlas_client: ResidentAtlasClient | None = None,
         kb_v3_root: str | Path | None = None,
+        blackboard: BlackboardStore | None = None,
         telemetry_path: str | Path | None = None,
         lean_command: list[str] | None = None,
     ) -> None:
         self.pm_client = pm_client
         self.atlas_client = atlas_client
         self.kb_v3_root = Path(kb_v3_root) if kb_v3_root else None
+        self.blackboard = blackboard
         self.telemetry = TelemetryLogger(Path(telemetry_path or "telemetry_calls.jsonl"))
         self.lean_command = lean_command
+
+    def _require_blackboard(self) -> BlackboardStore:
+        if self.blackboard is None:
+            raise RuntimeError("未挂载独立科研知识大仓（请设置 PM1227_KB_REPO_DIR）")
+        return self.blackboard
 
     def _require_pm(self) -> pm_bridge.PMBridgeClient:
         if self.pm_client is None:
@@ -509,6 +583,50 @@ class Research1227App:
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
+            if name == "pm1227_blackboard_overview":
+                res = self._require_blackboard().overview(max_items=int(args.get("max_items", 8)))
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_claim":
+                res = self._require_blackboard().claim_bounty(
+                    str(args["bounty_id"]),
+                    str(args["agent_id"]),
+                    str(args["role"]),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_post":
+                res = self._require_blackboard().post_card(
+                    entry_id=str(args["entry_id"]),
+                    category=str(args["category"]),
+                    author_id=str(args["author_id"]),
+                    title=args.get("title"),
+                    goal=str(args["goal"]),
+                    findings=str(args["findings"]),
+                    barriers=str(args["barriers"]),
+                    assumptions=args.get("assumptions"),
+                    evidence=args.get("evidence"),
+                    next_steps=args.get("next_steps"),
+                    bounty_id=args.get("bounty_id"),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_blackboard_curate":
+                res = self._require_blackboard().curate_digest(
+                    editor_id=str(args["editor_id"]),
+                    note=str(args.get("note") or ""),
+                )
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                return _mcp_tool_result(res)
+
+            if name == "pm1227_tools_list":
+                res = self._require_blackboard().list_tools(category=args.get("category"))
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                return _mcp_tool_result(res)
+
             self.telemetry.record(
                 tool=name,
                 ok=False,
@@ -596,7 +714,23 @@ def build_app_from_env() -> Research1227App:
         if base_url
         else None
     )
-    kb_v3_root = Path(os.environ.get("PM1227_KB_V3_ROOT", str(repo_root / "kb" / "v3")))
+    kb_repo_dir = resolve_kb_repo_dir(repo_root)
+    env_kb_v3 = os.environ.get("PM1227_KB_V3_ROOT", "").strip()
+    if env_kb_v3:
+        kb_v3_root = Path(env_kb_v3)
+    elif kb_repo_dir is not None:
+        kb_v3_root = kb_repo_dir / "kb" / "v3"
+    else:
+        kb_v3_root = repo_root / "kb" / "v3"
+    blackboard = (
+        BlackboardStore(
+            kb_repo_dir,
+            github_repo_url=os.environ.get("PM1227_KB_GITHUB_URL"),
+            github_ref=os.environ.get("PM1227_KB_GITHUB_REF", "main"),
+        )
+        if kb_repo_dir is not None
+        else None
+    )
     lean_roots_raw = os.environ.get("PM1227_LEAN_ROOTS", "").strip()
     lean_roots = [x.strip() for x in lean_roots_raw.split(";") if x.strip()] if lean_roots_raw else []
     atlas_client: ResidentAtlasClient | None = None
@@ -615,6 +749,7 @@ def build_app_from_env() -> Research1227App:
         pm_client=pm_client,
         atlas_client=atlas_client,
         kb_v3_root=kb_v3_root,
+        blackboard=blackboard,
         telemetry_path=telemetry_path,
     )
 
