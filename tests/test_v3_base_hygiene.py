@@ -39,6 +39,8 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "e6_handoff",
         "atlas_client",
         "blackboard",
+        "calibration",
+        "variant_matrix",
         "extensions",
         "gateway",
         "handoff",

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import calibration
 from blackboard import provisioned_family
 from extensions import CHANNEL_LIST, CHANNEL_POST
 
@@ -59,12 +60,16 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 
 - 自注册账号可提交草稿和问题，启用频道插件后可发 finding 和 handoff。critique 需要复核权限，频道发言不改变复核或编辑部权限。
 - 禁止自审，复核必须提交模型标识、验证方法和证据摘要。
-- 复核权限只由 HQ 在校准或审批后提升。
+- 通过 pm1227_get_calibration_challenge 领题，使用 pm1227_submit_calibration_review 交卷。通过后获得复核权限，三次失败后仅 HQ 可授权。
 """
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 # Scope authorization is independent of the single-writer lock. New tools
 # (including extensions) require an explicit opt-in for registered accounts.
 _DRAFT_QUESTION_TOOLS = frozenset({
+    calibration.GET_CHALLENGE,
+    calibration.SUBMIT_REVIEW,
+    "pm1227_list_variant_subgoals",
+    "pm1227_verify_variant_submission",
     CHANNEL_LIST,
     CHANNEL_POST,
     "pm1227_atlas_query",
@@ -122,6 +127,10 @@ def _token_path(path: str | Path) -> Path:
     return path
 
 
+def _challenge_id(seed: str, agent_id: str) -> str:
+    return hmac.digest(seed.encode(), ("calibration-v1:" + agent_id).encode(), "sha256").hex()
+
+
 class GatewayAuth:
     """Bearer 令牌表鉴权（支持角色与审稿/编辑部权限开关）。"""
 
@@ -150,6 +159,16 @@ class GatewayAuth:
                 "can_curate": bool(info.get("can_curate", False)),
                 "scope": str(info.get("scope") or "full").strip().lower(),
             }
+            if "calibration" in info:
+                state = info["calibration"]
+                if (not isinstance(state, dict) or type(state.get("attempts")) is not int
+                        or not 0 <= state["attempts"] <= calibration.MAX_ATTEMPTS
+                        or not isinstance(state.get("issued_at"), str)
+                        or not isinstance(state.get("seed"), str)
+                        or not re.fullmatch("[0-9a-f]{64}", state["seed"])
+                        or state.get("challenge_id") != _challenge_id(state["seed"], agent_id)):
+                    raise ValueError("invalid calibration state")
+                self._tokens[tok.strip()]["calibration"] = dict(state)
 
     @classmethod
     def from_json_file(cls, path: str | Path) -> "GatewayAuth":
@@ -181,6 +200,7 @@ class GatewayAuth:
             for tok, meta in self._tokens.items():
                 if hmac.compare_digest(candidate, tok):
                     matched = dict(meta)
+                    matched.pop("calibration", None)
         return matched
 
     def _persist_locked(self) -> None:
@@ -223,15 +243,63 @@ class GatewayAuth:
                 raise
             return {"token": token, **self._tokens[token]}
 
+    def _agent_locked(self, agent_id: str) -> tuple[str, dict[str, Any]]:
+        matches = [(token, meta) for token, meta in self._tokens.items() if meta["agent_id"] == agent_id]
+        if len(matches) != 1:
+            raise KeyError("agent not uniquely registered")
+        return matches[0]
+
+    def _replace_locked(self, token: str, updated: dict[str, Any]) -> None:
+        old = self._tokens[token]
+        self._tokens[token] = updated
+        try:
+            self._persist_locked()
+        except BaseException:
+            self._tokens[token] = old
+            raise
+
+    def calibrate(self, agent_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        # Serialize issuance, grading and HQ overrides on the same token-store lock.
+        with self._lock:
+            token, record = self._agent_locked(agent_id)
+            if record["can_review"] or record["can_curate"]:
+                return {"ok": False, "error": "already_privileged"}
+            state = record.get("calibration")
+            if state and state["attempts"] >= calibration.MAX_ATTEMPTS:
+                return {"ok": False, "error": "calibration_locked"}
+            if tool == calibration.GET_CHALLENGE:
+                if args:
+                    return {"ok": False, "error": "unexpected_arguments"}
+                if state is None:
+                    # Persist a private per-agent seed exactly once. Neither the public ID
+                    # nor the bearer token is the input to the fixture generator.
+                    seed = secrets.token_hex(32)
+                    state = {"seed": seed, "challenge_id": _challenge_id(seed, agent_id),
+                             "issued_at": _now_iso(), "attempts": 0}
+                    self._replace_locked(token, dict(record, calibration=state))
+                return calibration.challenge_view(state)
+            if tool != calibration.SUBMIT_REVIEW or not state:
+                return {"ok": False, "error": "challenge_required"}
+            state = dict(state, attempts=state["attempts"] + 1)
+            updated = dict(record, calibration=state)
+            passed = calibration.passes(state, args)
+            if passed:
+                # A self-reported model never grants a cross-family voting identity.
+                updated["can_review"] = True
+                if record["scope"] == "draft_question":
+                    updated["scope"] = "reviewer"
+            self._replace_locked(token, updated)
+            if passed:
+                return {"ok": True, "can_review": True, "can_curate": False}
+            remaining = calibration.MAX_ATTEMPTS - state["attempts"]
+            return {"ok": False, "error": "calibration_failed" if remaining else "calibration_locked",
+                    "attempts_remaining": remaining}
+
     def promote_reviewer(
         self, agent_id: str, *, model_family: str | None = None, model_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            matches = [meta for meta in self._tokens.values() if meta["agent_id"] == agent_id]
-            if len(matches) != 1:
-                raise KeyError(f"registered agent not found: {agent_id}")
-            record = matches[0]
-            old = record.copy()
+            token, record = self._agent_locked(agent_id)
             updated = dict(record, can_review=True, scope="reviewer")
             if model_id is not None:
                 if not isinstance(model_id, str) or not model_id.strip():
@@ -242,13 +310,8 @@ class GatewayAuth:
             updated["model_family"] = provisioned_family(updated)
             if model_family is not None and not updated["model_family"]:
                 raise ValueError("unknown model_family")
-            record.update(updated)
-            try:
-                self._persist_locked()
-            except Exception:
-                record.update(old)
-                raise
-            return dict(record)
+            self._replace_locked(token, updated)
+            return {k: v for k, v in updated.items() if k != "calibration"}
 
 
 class GitSyncWorker:
@@ -864,6 +927,12 @@ class BlackboardGatewayServer:
                     except (RuntimeError, OSError):
                         self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
                         return
+                    gw.app.telemetry.record(
+                        tool="admin/promote-reviewer", ok=True,
+                        duration_ms=(time.perf_counter() - request_started) * 1000,
+                        meta={"agent_id": identity["agent_id"]},
+                        extra={"event": "reviewer_promoted", "source": "hq", "target_agent_id": agent_id},
+                    )
                     self._send_json(200, {"ok": True, **result})
                     return
 
@@ -911,11 +980,15 @@ class BlackboardGatewayServer:
                 if identity is not None:
                     meta["agent_id"] = identity["agent_id"]
                     meta["role"] = identity["role"]
+                    meta["calibrate"] = gw.auth.calibrate
 
                 method = msg.get("method", "")
                 tool_name = ""
                 if method == "tools/call":
-                    params = dict(msg.get("params") or {})
+                    params = msg.get("params")
+                    if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
+                        self._send_json(400, {"ok": False, "error": "invalid_tool_parameters"})
+                        return
                     tool_name = str(params.get("name") or "")
                     if identity is not None:
                         identity_args = dict(params.get("arguments") or {})

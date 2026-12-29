@@ -130,7 +130,17 @@ def _safe_id(value: str, label: str = "id") -> str:
 def _review_placeholder(text: str) -> bool:
     compact = re.sub(r"[\W_]+", "", text.casefold())
     return compact in {"", "lgtm", "approved", "looksgood", "unknown", "manual", "na", "none",
-                       "null", "todo", "tbd", "未提供", "无"}
+                       "null", "todo", "tbd", "未提供", "无", "placeholder", "fixme", "xxx",
+                       "待定", "待补充", "暂无"}
+
+
+def validate_review_evidence(model_id: str, verification_method: str, evidence_summary: str) -> None:
+    if not isinstance(evidence_summary, str) or _review_placeholder(evidence_summary):
+        raise ValueError("evidence_summary 必须包含可复核证据，禁止裸 LGTM")
+    if not isinstance(model_id, str) or _review_placeholder(model_id):
+        raise ValueError("model_id 必须提供有效值")
+    if not isinstance(verification_method, str) or _review_placeholder(verification_method):
+        raise ValueError("verification_method 必须提供有效值")
 
 
 def _channel_fields(channel: str, fields: dict[str, str]) -> dict[str, str]:
@@ -143,8 +153,6 @@ def _channel_fields(channel: str, fields: dict[str, str]) -> dict[str, str]:
         if not isinstance(value, str) or len(value) > CHANNEL_FIELD_LIMIT or _review_placeholder(value):
             raise ValueError(f"{key} 必须提供实际内容，最多 {CHANNEL_FIELD_LIMIT} 字符")
         value = value.strip()
-        if re.sub(r"[\W_]+", "", value.casefold()) in {"placeholder", "fixme", "xxx", "待定", "待补充", "暂无"}:
-            raise ValueError(f"{key} 不接受占位符")
         clean[key] = _safe_id(value, key) if key == "target_id" else value
     return clean
 
@@ -872,12 +880,7 @@ class BlackboardStore:
         if not isinstance(note, str) or not note.strip():
             raise ValueError("复核说明 note 不能为空")
         note = note.strip()
-        if not isinstance(evidence_summary, str) or _review_placeholder(evidence_summary):
-            raise ValueError("evidence_summary 必须包含可复核证据，禁止裸 LGTM")
-        if not isinstance(model_id, str) or _review_placeholder(model_id):
-            raise ValueError("model_id 必须提供有效值")
-        if not isinstance(verification_method, str) or _review_placeholder(verification_method):
-            raise ValueError("verification_method 必须提供有效值")
+        validate_review_evidence(model_id, verification_method, evidence_summary)
         if not isinstance(core_route, bool):
             raise ValueError("core_route 必须为布尔值")
         identity = reviewer_identity or {}
