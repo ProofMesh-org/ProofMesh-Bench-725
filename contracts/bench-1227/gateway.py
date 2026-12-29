@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from blackboard import provisioned_family
+
 MAX_MCP_BODY_BYTES = 256 * 1024
 MAX_REGISTER_BODY_BYTES = 16 * 1024
 REGISTRATION_WINDOW_SECS = 60.0
@@ -137,6 +139,8 @@ class GatewayAuth:
                 raise ValueError("令牌配置缺少 agent_id")
             self._tokens[tok.strip()] = {
                 "agent_id": agent_id,
+                "model_id": info.get("model_id"),
+                "model_family": provisioned_family(info),
                 "role": str(info.get("role") or "explorer").strip().lower(),
                 "can_review": bool(info.get("can_review", True)),
                 "can_curate": bool(info.get("can_curate", False)),
@@ -201,6 +205,8 @@ class GatewayAuth:
             token = secrets.token_urlsafe(32)
             self._tokens[token] = {
                 "agent_id": agent_id,
+                "model_id": None,
+                "model_family": None,
                 "role": "explorer",
                 "can_review": False,
                 "can_curate": False,
@@ -213,22 +219,32 @@ class GatewayAuth:
                 raise
             return {"token": token, **self._tokens[token]}
 
-    def promote_reviewer(self, agent_id: str) -> dict[str, Any]:
+    def promote_reviewer(
+        self, agent_id: str, *, model_family: str | None = None, model_id: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             matches = [meta for meta in self._tokens.values() if meta["agent_id"] == agent_id]
             if len(matches) != 1:
                 raise KeyError(f"registered agent not found: {agent_id}")
-            old = matches[0]["can_review"]
-            old_scope = matches[0].get("scope", "full")
-            matches[0]["can_review"] = True
-            matches[0]["scope"] = "reviewer"
+            record = matches[0]
+            old = record.copy()
+            updated = dict(record, can_review=True, scope="reviewer")
+            if model_id is not None:
+                if not isinstance(model_id, str) or not model_id.strip():
+                    raise ValueError("invalid model_id")
+                updated["model_id"] = model_id.strip()
+            if model_family is not None:
+                updated["model_family"] = model_family
+            updated["model_family"] = provisioned_family(updated)
+            if model_family is not None and not updated["model_family"]:
+                raise ValueError("unknown model_family")
+            record.update(updated)
             try:
                 self._persist_locked()
             except Exception:
-                matches[0]["can_review"] = old
-                matches[0]["scope"] = old_scope
+                record.update(old)
                 raise
-            return dict(matches[0])
+            return dict(record)
 
 
 class GitSyncWorker:
@@ -398,89 +414,6 @@ class GitSyncWorker:
             self._enabled = False
 
 
-def _aggregate_telemetry(path: Path, max_lines: int = 2000) -> dict[str, Any]:
-    total_calls = missing = total_retries = timed_calls = 0
-    duration_sum = 0.0
-    error_calls = 0
-    in_tokens = 0
-    out_tokens = 0
-    by_tool: dict[str, int] = {}
-    by_model: dict[str, dict[str, int]] = {}
-    by_agent: dict[str, int] = {}
-    recent: list[dict[str, Any]] = []
-
-    if path.is_file():
-        # 全量分母只统计可解析的调用，模型/工具明细沿用最近 max_lines 条的窗口。
-        window: deque[dict[str, Any]] = deque(maxlen=max_lines)
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for raw in stream:
-                try:
-                    ev = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict) or not ev.get("tool"):
-                    continue
-                total_calls += 1
-                present = ev.get("token_headers_present")
-                if present is None:  # 兼容旧版 JSONL
-                    present = ev.get("input_tokens") is not None and ev.get("output_tokens") is not None
-                if not present:
-                    missing += 1
-                duration = ev.get("duration_ms")
-                if isinstance(duration, (int, float)) and duration >= 0:
-                    duration_sum += duration
-                    timed_calls += 1
-                retries = ev.get("retry_count")
-                if type(retries) is int and retries >= 0:
-                    total_retries += retries
-                window.append(ev)
-        for ev in window:
-            tool = str(ev.get("tool") or "unknown")
-            by_tool[tool] = by_tool.get(tool, 0) + 1
-            if not ev.get("ok", True):
-                error_calls += 1
-            ti = int(ev.get("input_tokens") or 0)
-            to = int(ev.get("output_tokens") or 0)
-            in_tokens += ti
-            out_tokens += to
-            model = str(ev.get("model_id") or "").strip()
-            if model:
-                ms = by_model.setdefault(model, {"calls": 0, "input_tokens": 0, "output_tokens": 0})
-                ms["calls"] += 1
-                ms["input_tokens"] += ti
-                ms["output_tokens"] += to
-            agent = str(ev.get("agent_id") or "").strip()
-            if agent:
-                by_agent[agent] = by_agent.get(agent, 0) + 1
-            recent.append(
-                {
-                    "ts": ev.get("ts"),
-                    "tool": tool,
-                    "ok": bool(ev.get("ok", True)),
-                    "duration_ms": ev.get("duration_ms"),
-                    "retry_count": ev.get("retry_count", 0),
-                    "agent_id": agent or None,
-                    "model_id": model or None,
-                }
-            )
-
-    return {
-        "total_calls": total_calls,
-        "token_telemetry_mode": "reference_only",
-        "token_header_missing_rate": missing / total_calls if total_calls else 0.0,
-        "avg_duration_ms": round(duration_sum / timed_calls, 3) if timed_calls else 0.0,
-        "total_retries": total_retries,
-        "error_calls": error_calls,
-        "input_tokens": in_tokens,
-        "output_tokens": out_tokens,
-        "total_tokens": in_tokens + out_tokens,
-        "by_tool": dict(sorted(by_tool.items(), key=lambda kv: -kv[1])[:12]),
-        "by_model": by_model,
-        "by_agent": dict(sorted(by_agent.items(), key=lambda kv: -kv[1])[:20]),
-        "recent": recent[-15:][::-1],
-    }
-
-
 def _check_and_bind_identity(
     tool_name: str,
     arguments: dict[str, Any],
@@ -533,8 +466,11 @@ def _check_and_bind_identity(
         if supplied and supplied != agent_id:
             return args, f"禁止冒名复核（令牌归属 {agent_id}）"
         args["reviewer_id"] = agent_id
+        args.pop("model_family", None)
+        if identity.get("model_id"):
+            args["model_id"] = identity["model_id"]
         if not str(args.get("model_id") or "").strip():
-            return args, "复核必须提供 model_id 或 X-Model-Id"
+            return args, "复核必须提供 model_id"
         if not str(args.get("verification_method") or "").strip():
             return args, "复核必须提供 verification_method"
         if not str(args.get("evidence_summary") or "").strip():
@@ -655,6 +591,7 @@ async function tick() {
       ['Token 头缺失率', ((tel.token_header_missing_rate || 0) * 100).toFixed(1) + '%'],
       ['平均耗时 (ms)', tel.avg_duration_ms || 0],
       ['累计重试', tel.total_retries || 0],
+      ['遥测写入失败', tel.telemetry_write_errors || 0],
     ];
     document.getElementById('kpis').innerHTML = kpis.map(([l,v]) =>
       `<div class="card"><div class="label">${esc(l)}</div><div class="kpi">${esc(v)}</div></div>`
@@ -814,7 +751,7 @@ class BlackboardGatewayServer:
                 path = urlparse(self.path).path
                 if path == "/healthz":
                     ov = gw.app.blackboard.overview(max_items=5) if gw.app.blackboard is not None else {}
-                    tel = _aggregate_telemetry(gw.app.telemetry.path)
+                    tel = gw.app.telemetry.summary(health_only=True)
                     self._send_json(
                         200,
                         {
@@ -827,6 +764,7 @@ class BlackboardGatewayServer:
                             "claimed_bounties_count": ov.get("claimed_bounties_count", 0),
                             "expired_reclaimable_count": ov.get("expired_reclaimable_count", 0),
                             "total_calls": tel["total_calls"],
+                            "telemetry_write_errors": tel["telemetry_write_errors"],
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         },
                     )
@@ -842,7 +780,7 @@ class BlackboardGatewayServer:
                 ):
                     ov = gw.app.blackboard.overview(max_items=20) if gw.app.blackboard is not None else {"ok": False}
                     dr = gw.app.blackboard.list_drafts(limit=30) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
-                    tel = _aggregate_telemetry(gw.app.telemetry.path)
+                    tel = gw.app.telemetry.summary()
                     self._send_json(
                         200,
                         {
@@ -863,6 +801,7 @@ class BlackboardGatewayServer:
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
             def do_POST(self) -> None:  # noqa: N802
+                request_started = time.perf_counter()
                 path = urlparse(self.path).path
                 if path == "/register":
                     if gw.registration_passkey is None or gw.auth.token_file is None:
@@ -907,11 +846,16 @@ class BlackboardGatewayServer:
                         return
                     agent_id = str(body.get("agent_id") or "").strip()
                     try:
-                        result = gw.auth.promote_reviewer(agent_id)
+                        result = gw.auth.promote_reviewer(
+                            agent_id, model_family=body.get("model_family"), model_id=body.get("model_id"),
+                        )
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "invalid_reviewer_model"})
+                        return
                     except KeyError:
                         self._send_json(404, {"ok": False, "error": "agent_not_found"})
                         return
-                    except (RuntimeError, OSError, ValueError):
+                    except (RuntimeError, OSError):
                         self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
                         return
                     self._send_json(200, {"ok": True, **result})
@@ -921,7 +865,6 @@ class BlackboardGatewayServer:
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
 
-                request_started = time.monotonic()
                 identity: dict[str, Any] | None = None
                 if gw.auth.enabled:
                     identity = gw.auth.authenticate(self.headers.get("Authorization"))
@@ -951,6 +894,8 @@ class BlackboardGatewayServer:
                     return
 
                 meta: dict[str, Any] = {
+                    "request_started": request_started,
+                    "identity": identity,
                     "model_id": (self.headers.get("X-Model-Id") or "").strip() or None,
                     "retry_count": _safe_int_header(self.headers.get("X-Retry-Count")) or 0,
                     "input_tokens": _safe_int_header(self.headers.get("X-Input-Tokens")),
@@ -968,13 +913,11 @@ class BlackboardGatewayServer:
                     tool_name = str(params.get("name") or "")
                     if identity is not None:
                         identity_args = dict(params.get("arguments") or {})
-                        if tool_name == "pm1227_blackboard_review" and not identity_args.get("model_id"):
-                            identity_args["model_id"] = (self.headers.get("X-Model-Id") or "").strip()
                         bound_args, err = _check_and_bind_identity(tool_name, identity_args, identity)
                         if err is not None:
                             gw.app.telemetry.record(
                                 tool=tool_name, ok=False, error_category="forbidden", meta=meta,
-                                duration_ms=(time.monotonic() - request_started) * 1000,
+                                duration_ms=(time.perf_counter() - request_started) * 1000,
                             )
                             self._send_json(
                                 403,

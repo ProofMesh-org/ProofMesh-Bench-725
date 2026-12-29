@@ -143,6 +143,26 @@ def _model_family(model_id: str, explicit: str | None = None) -> str:
     return known or re.split(r"[-_.:\s]+", name, maxsplit=1)[0]
 
 
+KNOWN_FAMILIES = frozenset({"openai", "anthropic", "google", "deepseek", "qwen", "moonshot", "minimax"})
+
+
+def provisioned_family(identity: dict[str, Any]) -> str | None:
+    """Only server-provisioned information can supply a voting family."""
+    model = str(identity.get("model_id") or "")
+    explicit = identity.get("model_family")
+    if explicit is not None and (not isinstance(explicit, str) or _review_placeholder(explicit)):
+        return None
+    family = _model_family(model, explicit)
+    return family if family in KNOWN_FAMILIES else None
+
+
+def _verified_family(review: dict[str, Any]) -> str | None:
+    family = review.get("model_family")
+    if review.get("model_family_verified") is True and isinstance(family, str) and family in KNOWN_FAMILIES:
+        return family
+    return None
+
+
 def _is_core(doc: dict[str, Any]) -> bool:
     tags = doc.get("tags") or []
     if isinstance(tags, str):
@@ -153,24 +173,32 @@ def _is_core(doc: dict[str, Any]) -> bool:
 def _review_gate(doc: dict[str, Any], record: dict[str, Any]) -> str | None:
     """在写入前判定是否留在草稿队列。异源分歧交由 HQ，后续投票不能覆盖。"""
     history = doc.get("review_history") or []
-    core = _is_core(doc)
+    core = _is_core(doc) or doc.get("verification_status") in ("needs_second_review", "disputed")
+    family = _verified_family(record)
     if doc.get("verification_status") == "disputed" and doc.get("hq_reason") == "cross_family_dispute":
         raise RuntimeError("异源复核存在分歧，等待 HQ 处理")
     independent = False
     disputed = False
     for prior in history:
         if prior.get("reviewer_id") == record["reviewer_id"]:
-            if core or doc.get("verification_status") == "disputed":
+            if core and _verified_family(prior):
                 raise PermissionError("双审必须由不同复核者完成")
             continue
         if not prior.get("reviewer_id") or prior["reviewer_id"] == doc["author_id"]:
+            continue
+        if prior.get("decision") not in VALID_REVIEW_DECISIONS:
             continue
         # 旧的裸批注不计入独立复核。
         if any(not isinstance(prior.get(k), str) or _review_placeholder(prior[k])
                for k in ("model_id", "verification_method", "evidence_summary")):
             continue
-        family = _model_family(prior["model_id"], prior.get("model_family"))
-        different = family != record["model_family"]
+        previous_family = _verified_family(prior)
+        if not previous_family or not family:
+            # Legacy/unbound votes can flag a routine disagreement, never establish a quorum or HQ dispute.
+            if not core and prior.get("decision") != record["decision"]:
+                disputed = True
+            continue
+        different = previous_family != family
         independent = independent or different
         if prior["decision"] != record["decision"]:
             disputed = True
@@ -179,7 +207,7 @@ def _review_gate(doc: dict[str, Any], record: dict[str, Any]) -> str | None:
     if disputed:
         return "disputed"
     if core and not independent:
-        return "needs_second_review"
+        return "disputed" if doc.get("verification_status") == "disputed" else "needs_second_review"
     if record["decision"] == "needs_revision":
         return "needs_revision"
     return None
@@ -188,6 +216,10 @@ def _review_gate(doc: dict[str, Any], record: dict[str, Any]) -> str | None:
 def _task_type(bounty: dict[str, Any]) -> str:
     task = bounty.get("task_type") or bounty.get("kind") or bounty.get("type") or bounty.get("role")
     return str(task or "").strip().casefold()
+
+
+def _requires_double_review(bounty: dict[str, Any]) -> bool:
+    return _task_type(bounty) == "analytic" or _is_core(bounty) or bool(bounty.get("requires_double_review"))
 
 
 def _lease_minutes(bounty: dict[str, Any], override: int | None = None) -> int:
@@ -366,7 +398,16 @@ class BlackboardStore:
                     marked.append(eid)
         return marked
 
-    def _update_bounty_after_review(self, bounty_id: str, action: str, actor_id: str) -> dict[str, Any] | None:
+    def _linked_bounty(self, bounty_id: str | None) -> dict[str, Any] | None:
+        if not bounty_id:
+            return None
+        # The file is atomically replaced. Recheck the generation under lock before any transition.
+        doc = self._read_json(self._bounties_path(), {})
+        return next((b for b in doc.get("bounties", []) if b.get("id") == bounty_id), None)
+
+    def _update_bounty_after_review(
+        self, bounty_id: str, action: str, actor_id: str, generation: int | None,
+    ) -> dict[str, Any] | None:
         if action not in ("complete", "reopen"):
             raise ValueError(f"非法 bounty_action：{action!r}，可选 ('complete', 'reopen')")
         bp = self._bounties_path()
@@ -374,7 +415,9 @@ class BlackboardStore:
             doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
             bounties = list(doc.get("bounties") or [])
             target = next((b for b in bounties if b.get("id") == bounty_id), None)
-            if target is None:
+            if target is None or generation is None or target.get("claim_generation", 0) != generation:
+                return None
+            if target.get("status") not in ("claimed", "open") or _is_bounty_expired(target, _now_utc()):
                 return None
             now = _now_iso()
             if action == "complete":
@@ -445,6 +488,7 @@ class BlackboardStore:
         role: str,
         *,
         ttl_minutes: int | None = None,
+        can_curate: bool = False,
     ) -> dict[str, Any]:
         """按 4 种生态位异步认领悬赏（带锁防撞单 + 自动回收过期租约）。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -474,8 +518,13 @@ class BlackboardStore:
                     f"悬赏 {bid} 已被认领或关闭（status={target.get('status')}, claimed_by={target.get('claimed_by')}）"
                 )
             now_str = _format_iso(now_dt)
-            ttl = _lease_minutes(target, ttl_minutes)
+            tier = _lease_minutes(target)
+            ttl = _lease_minutes(target, ttl_minutes) if ttl_minutes is not None else tier
+            if not can_curate:
+                ttl = min(ttl, tier)
+            target["claim_generation"] = target.get("claim_generation", 0) + 1
             target["lease_ttl_minutes"] = ttl
+            target["lease_max_until"] = _format_iso(now_dt + timedelta(minutes=max(3 * tier, ttl)))
             target.pop("last_heartbeat", None)
             exp_str = _format_iso(now_dt + timedelta(minutes=ttl))
             target["status"] = "claimed"
@@ -520,8 +569,16 @@ class BlackboardStore:
                 raise RuntimeError(f"悬赏 {bid} 无有效租约")
             if target.get("claimed_by") != aid:
                 raise PermissionError(f"仅当前认领者可续租悬赏 {bid}")
+            horizon = _parse_iso(target.get("lease_max_until"))
+            if horizon is None:  # Pre-upgrade claims did not persist the tier ceiling.
+                start = _parse_iso(target.get("claimed_at"))
+                if start is None:
+                    raise RuntimeError("缺少租约起始时间")
+                horizon = start + timedelta(minutes=3 * _lease_minutes(target))
+            if now >= horizon:
+                raise RuntimeError("已达到累计租期上限")
             ttl = _lease_minutes(target, target.get("lease_ttl_minutes"))
-            target["lease_expires_at"] = _format_iso(max(expiry, now + timedelta(minutes=ttl)))
+            target["lease_expires_at"] = _format_iso(min(horizon, max(expiry, now + timedelta(minutes=ttl))))
             target["last_heartbeat"] = {
                 "at": _format_iso(now),
                 "progress_note": progress_note.strip()[:500],
@@ -634,6 +691,14 @@ class BlackboardStore:
         with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
             if draft_path.is_file():
                 raise FileExistsError(f"草稿已存在：{eid}，请换新 entry_id 或先完成复核")
+            linked = self._linked_bounty(card["bounty_id"])
+            if linked:
+                card["core_route"] = core_route or _requires_double_review(linked)
+                if linked.get("status") == "open" or (
+                    linked.get("status") == "claimed" and linked.get("claimed_by") == aid
+                    and not _is_bounty_expired(linked, _now_utc())
+                ):
+                    card["claim_generation"] = linked.get("claim_generation", 0)
             _atomic_write_json(draft_path, card)
 
         rel = f"kb/v3/_drafts/{eid}.json"
@@ -705,7 +770,7 @@ class BlackboardStore:
         model_id: str | None = None,
         verification_method: str | None = None,
         evidence_summary: str | None = None,
-        model_family: str | None = None,
+        reviewer_identity: dict[str, Any] | None = None,
         core_route: bool = False,
         counterexample_ref: str | None = None,
         lemma_gap: str | None = None,
@@ -727,9 +792,10 @@ class BlackboardStore:
             raise ValueError("verification_method 必须提供有效值")
         if not isinstance(core_route, bool):
             raise ValueError("core_route 必须为布尔值")
-        family = _model_family(model_id, model_family)
-        if not family:
-            raise ValueError("无法识别模型族，请提供 model_family")
+        identity = reviewer_identity or {}
+        if identity and identity.get("agent_id") != rid:
+            raise PermissionError("复核身份与 reviewer_id 不符")
+        family = provisioned_family(identity)
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -760,6 +826,7 @@ class BlackboardStore:
                 "reviewed_at": now,
                 "model_id": model_id.strip(),
                 "model_family": family,
+                "model_family_verified": family is not None,
                 "verification_method": verification_method.strip(),
                 "evidence_summary": evidence_summary.strip(),
             }
@@ -770,7 +837,8 @@ class BlackboardStore:
                         raise ValueError(f"{key} 必须提供可复核的具体证据")
                     review_record[key] = detail.strip()
                     doc.setdefault("hq_reason", key)
-            if core_route:
+            linked = self._linked_bounty(doc.get("bounty_id"))
+            if core_route or (linked and _requires_double_review(linked)):
                 doc["core_route"] = True
             pending = _review_gate(doc, review_record)
             doc["needs_hq_review"] = bool(doc.get("hq_reason"))
@@ -846,7 +914,10 @@ class BlackboardStore:
                     marked_stale = self._propagate_refutation(eid, list(doc.get("refutes") or []))
 
         if bounty_id and bounty_action and pending not in ("needs_second_review", "disputed"):
-            bounty_updated = self._update_bounty_after_review(str(bounty_id), bounty_action, rid)
+            if bounty_action != "complete" or result_state in ("reviewed", "verified"):
+                bounty_updated = self._update_bounty_after_review(
+                    str(bounty_id), bounty_action, rid, doc.get("claim_generation"),
+                )
 
         return {
             "ok": True,
@@ -924,6 +995,8 @@ class BlackboardStore:
                             "title": title[:160],
                             "role": role,
                             "task_type": _task_type(item),
+                            "requires_double_review": _requires_double_review(item),
+                            "claim_generation": 0,
                             "priority": priority,
                             "status": "open",
                             "claimed_by": None,
