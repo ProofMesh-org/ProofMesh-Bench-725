@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-只暴露 15 个中立核心工具（10 个工作台/检索/验真接口 + 5 个大黑板/工具库接口），零重型决策引擎依赖：
+只暴露 16 个中立核心工具（10 个工作台/检索/验真接口 + 5 个大黑板/工具库接口 + 1 个拓展模块发现接口），并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
@@ -36,6 +36,7 @@ for _p in (str(_THIS_DIR), str(_PM_BRIDGE_DIR)):
 import client as pm_bridge  # noqa: E402
 from atlas_client import ResidentAtlasClient  # noqa: E402
 from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
+from extensions import ExtensionContext, ExtensionRegistry, resolve_extension_dirs  # noqa: E402
 from handoff import handoff_from_dict, review_pm_handoff  # noqa: E402
 from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
 
@@ -278,6 +279,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "pm1227_extensions_list",
+        "description": "查看当前已加载的拓展模块、动态注册的 `ext_*` 工具、加载错误及启用说明。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -338,13 +344,23 @@ class Research1227App:
         blackboard: BlackboardStore | None = None,
         telemetry_path: str | Path | None = None,
         lean_command: list[str] | None = None,
+        extension_registry: ExtensionRegistry | None = None,
+        repo_root: str | Path | None = None,
     ) -> None:
         self.pm_client = pm_client
         self.atlas_client = atlas_client
+        self.repo_root = Path(repo_root) if repo_root else Path(__file__).resolve().parents[2]
         self.kb_v3_root = Path(kb_v3_root) if kb_v3_root else None
         self.blackboard = blackboard
         self.telemetry = TelemetryLogger(Path(telemetry_path or "telemetry_calls.jsonl"))
         self.lean_command = lean_command
+        self.extension_ctx = ExtensionContext(
+            repo_root=self.repo_root,
+            kb_v3_root=self.kb_v3_root or (self.repo_root / "kb" / "v3"),
+            blackboard=self.blackboard,
+            atlas_client=self.atlas_client,
+        )
+        self.extension_registry = extension_registry or ExtensionRegistry()
 
     def _require_blackboard(self) -> BlackboardStore:
         if self.blackboard is None:
@@ -627,6 +643,22 @@ class Research1227App:
                 self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
                 return _mcp_tool_result(res)
 
+            if name == "pm1227_extensions_list":
+                res = self.extension_registry.describe()
+                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0)
+                return _mcp_tool_result(res)
+
+            if self.extension_registry.has_tool(name):
+                res = self.extension_registry.call(name, args, self.extension_ctx)
+                ok = bool(res.get("ok", True))
+                self.telemetry.record(
+                    tool=name,
+                    ok=ok,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_category="none" if ok else "extension_error",
+                )
+                return _mcp_tool_result(res, is_error=not ok)
+
             self.telemetry.record(
                 tool=name,
                 ok=False,
@@ -683,7 +715,11 @@ class Research1227App:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOL_SPECS}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"tools": TOOL_SPECS + self.extension_registry.tool_specs()},
+            }
         if method == "tools/call":
             params = msg.get("params") or {}
             res = self.call_tool(str(params.get("name") or ""), params.get("arguments"))
@@ -745,12 +781,25 @@ def build_app_from_env() -> Research1227App:
     telemetry_path = Path(
         os.environ.get("PM1227_TELEMETRY_PATH", str(repo_root / ".pm1227_telemetry_calls.jsonl"))
     )
+    ext_dirs = resolve_extension_dirs(repo_root, kb_repo_dir)
+    ext_registry = ExtensionRegistry(enabled=bool(ext_dirs))
+    if ext_dirs:
+        ext_ctx = ExtensionContext(
+            repo_root=repo_root,
+            kb_v3_root=kb_v3_root,
+            blackboard=blackboard,
+            atlas_client=atlas_client,
+        )
+        for ext_dir in ext_dirs:
+            ext_registry.load_dir(ext_dir, ext_ctx)
     return Research1227App(
         pm_client=pm_client,
         atlas_client=atlas_client,
         kb_v3_root=kb_v3_root,
         blackboard=blackboard,
         telemetry_path=telemetry_path,
+        extension_registry=ext_registry,
+        repo_root=repo_root,
     )
 
 
