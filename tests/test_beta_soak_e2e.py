@@ -177,10 +177,12 @@ class BetaSoakTests(unittest.TestCase):
 
             for minute in (20, 40, 60, 80, 89):
                 renew_at(minute, "short", "long")
-            clock.return_value = start + timedelta(minutes=90)
             if leases["short"].get("unlimited_renewal") is not True:
+                # 在达到当前档位 lease_max_until 时必须拒续，并等到租约彻底到期后可被回收。
+                cap_dt = datetime.fromisoformat(leases["short"]["lease_max_until"])
+                clock.return_value = cap_dt
                 self.rpc(owner, BOARD + "renew", bounty_id="short", progress_note="late", error="RuntimeError")
-                clock.return_value = start + timedelta(minutes=120)
+                clock.return_value = cap_dt + timedelta(minutes=1)
             else:
                 # S 级允许连续续约，但一旦停发心跳超过 30 分钟同样必须回收。
                 clock.return_value = start + timedelta(minutes=120)

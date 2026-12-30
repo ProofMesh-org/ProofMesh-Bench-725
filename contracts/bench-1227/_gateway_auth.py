@@ -59,6 +59,7 @@ class GatewayAuth:
             self._tokens[tok.strip()] = {
                 "agent_id": agent_id,
                 "model_id": info.get("model_id"),
+                "declared_model_id": info.get("declared_model_id"),
                 "model_family": provisioned_family(info),
                 "model_tier": _resolve_model_tier(info.get("model_id"), info.get("model_tier")),
                 "role": str(info.get("role") or "explorer").strip().lower(),
