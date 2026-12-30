@@ -169,6 +169,65 @@ class T07NonBlockingAndTelemetryTests(unittest.TestCase):
 
 
 class T08LeasesAndAuthDefaultsTests(unittest.TestCase):
+    def test_same_owner_generation_matrix(self) -> None:
+        for op in ("renew", "release", "post"):
+            for generation in (None, 1, 2):
+                with self.subTest(op=op, generation=generation), tempfile.TemporaryDirectory() as td:
+                    repo = _make_kb_repo(Path(td) / "kb")
+                    bb = BlackboardStore(repo)
+                    app = Research1227App(blackboard=bb, telemetry_path=repo / "calls.jsonl")
+                    bid = "bty-race-1"
+                    g1 = bb.claim_bounty(bid, "alice", "explorer")["bounty"]["claim_generation"]
+                    args = {
+                        "renew": dict(agent_id="alice", progress_note="progress"),
+                        "release": dict(actor_id="alice"),
+                        "post": dict(entry_id="late", author_id="alice", category="routes",
+                                     goal="Goal", findings="Result", barriers="Open"),
+                    }[op]
+                    if generation is not None:
+                        args["expected_generation"] = generation
+                    bb.release_bounty(bid, "alice", expected_generation=g1)
+                    g2 = bb.claim_bounty(bid, "alice", "explorer")["bounty"]["claim_generation"]
+                    self.assertEqual((g1, g2), (1, 2))
+                    path = repo / "blackboard/bounties.json"
+                    before = path.read_bytes()
+                    result = app.call_tool("pm1227_blackboard_" + op, dict(args, bounty_id=bid))
+                    draft = repo / "kb/v3/_drafts/late.json"
+                    self.assertEqual(result["isError"], generation != g2)
+                    if generation != g2:
+                        error = "missing_expected_generation" if generation is None else "stale_claim_generation"
+                        self.assertIn(error, result["content"][0]["text"])
+                        self.assertEqual(path.read_bytes(), before)
+                        self.assertFalse(draft.exists())
+                    elif op == "post":
+                        self.assertEqual(json.loads(draft.read_bytes())["claim_generation"], g2)
+                    else:
+                        current = json.loads(path.read_bytes())["bounties"][0]
+                        if op == "renew":
+                            self.assertEqual(current["last_heartbeat"]["progress_note"], "progress")
+                        else:
+                            self.assertEqual(current["status"], "open")
+
+    def test_generation_is_strict_and_force_is_separate(self):
+        with tempfile.TemporaryDirectory() as td:
+            bb = BlackboardStore(_make_kb_repo(Path(td)))
+            bid = "bty-race-1"
+            bb.claim_bounty(bid, "alice", "explorer")
+            for invalid in (True, "1", 1.0, -1):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "expected_generation"):
+                    bb.release_bounty(bid, "alice", expected_generation=invalid)
+            with self.assertRaises(PermissionError):
+                bb.release_bounty(bid, "bob")
+            app = Research1227App(blackboard=bb, telemetry_path=bb.root / "calls.jsonl")
+            args = dict(bounty_id=bid, actor_id="editor", force=True)
+            self.assertTrue(app.call_tool("pm1227_blackboard_release", args)["isError"])
+            result = app.call_tool("pm1227_blackboard_release", args, meta={"identity": {"can_curate": True}})
+            self.assertFalse(result["isError"])
+            self.assertEqual(json.loads(result["content"][0]["text"])["bounty"]["status"], "open")
+            res = bb.post_card(entry_id="open-post", author_id="alice", category="routes",
+                               goal="Goal", findings="Result", barriers="Open", bounty_id=bid)
+            self.assertEqual(json.loads((bb.root / res["path"]).read_bytes())["claim_status"], "open")
+
     def test_same_owner_stale_generation_and_revision_drift_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _make_kb_repo(Path(td) / "kb")

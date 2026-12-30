@@ -126,9 +126,9 @@ class BetaSoakTests(unittest.TestCase):
                               [(str(i), name) for i, name in enumerate(self.calls)])
         return events
 
-    def post(self, token, key, bounty=None):
+    def post(self, token, key, bounty=None, **kwargs):
         return self.rpc(token, BOARD + "post", entry_id=key, category="routes", goal="Test endpoint",
-                        findings="soakmarker at n=30", barriers="Missing bound", bounty_id=bounty)
+                        findings="soakmarker at n=30", barriers="Missing bound", bounty_id=bounty, **kwargs)
 
     def review(self, token, key, decision="accepted", **args):
         return self.rpc(token, BOARD + "review", entry_id=key, decision=decision, note="Checked n=30",
@@ -158,11 +158,11 @@ class BetaSoakTests(unittest.TestCase):
             self.assertEqual(leases["short"]["lease_ttl_minutes"], 30)
             self.assertEqual(leases["long"]["lease_ttl_minutes"], 60)
             for key in ("expired", "complete", "reopen"):
-                self.post(owner, key, "short")
+                self.post(owner, key, "short", expected_generation=leases["short"]["claim_generation"])
 
             def heartbeat(key):
                 return self.rpc(leases[key]["claimed_by"], BOARD + "renew", bounty_id=key,
-                                progress_note="Replayed endpoint")["bounty"]
+                                expected_generation=leases[key]["claim_generation"], progress_note="Replayed endpoint")["bounty"]
 
             def renew_at(minute, *keys):
                 clock.return_value = start + timedelta(minutes=minute)
@@ -203,7 +203,7 @@ class BetaSoakTests(unittest.TestCase):
                 self.assertIsNone(stale["bounty_updated"])
             self.assertIn(current, self.request("/api/blackboard")["overview"]["claimed_bounties"])
             # A new draft posted while open can still complete a previously leased bounty.
-            self.rpc(owner, BOARD + "release", bounty_id="short")
+            self.rpc(owner, BOARD + "release", bounty_id="short", expected_generation=current["claim_generation"])
             self.post(owner, "fresh", "short")
             fresh = self.review("worker-0", "fresh", bounty_action="complete")
             self.assertEqual(fresh["bounty_updated"]["status"], "completed")
@@ -230,14 +230,14 @@ class BetaSoakTests(unittest.TestCase):
         start = datetime(2030, 1, 1, tzinfo=timezone.utc)
         with patch("blackboard._now_utc", return_value=start) as clock:
             for bid in bids:
-                draft = self.repo / self.post("worker-1", bid, bid)["path"]
+                draft = self.repo / self.post("worker-1", bid, bid, expected_generation=0)["path"]
                 card = json.loads(draft.read_text(encoding="utf-8"))
                 self.assertEqual(card["claim_generation"], 0)
                 self.assertEqual(card.pop("claim_status"), "claimed")
                 draft.write_text(json.dumps(card), encoding="utf-8")
 
             clock.return_value = start + timedelta(minutes=1)
-            self.rpc("worker-1", BOARD + "release", bounty_id=bids[0])
+            self.rpc("worker-1", BOARD + "release", bounty_id=bids[0], expected_generation=0)
             clock.return_value = start + timedelta(minutes=30)
             self.assertEqual(self.rpc("editor", BOARD + "curate")["reaped_expired_ids"], [bids[1]])
             for bid in bids:
@@ -353,8 +353,8 @@ class BetaSoakTests(unittest.TestCase):
                 self.post(tokens[10], "marker-card")
                 self.rpc("editor", BOARD + "curate", add_bounties=[
                     dict(id="analysis", title="Check endpoints", role="explorer", task_type="analytic")])
-                self.rpc("worker-1", BOARD + "claim", bounty_id="analysis", role="explorer")
-                self.post("worker-1", "review-card", "analysis")
+                claim = self.rpc("worker-1", BOARD + "claim", bounty_id="analysis", role="explorer")
+                self.post("worker-1", "review-card", "analysis", expected_generation=claim["bounty"]["claim_generation"])
                 self.rpc(tokens[5], POST, status=403, channel="critique", fields=FIELDS["critique"])
                 self.rpc(tokens[0], BOARD + "curate", status=403)
                 posts = self.wave(lambda i: self.channel_and_search(tokens[i], i), range(AGENTS))

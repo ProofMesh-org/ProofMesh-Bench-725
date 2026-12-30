@@ -137,15 +137,25 @@ python3 contracts/bench-1227/variant_matrix.py check "$PM1227_KB_V3_ROOT" --atla
 | 任务类型 | 默认租期 | 环境变量（分钟） |
 | --- | --- | --- |
 | `review`、`refute`、`counterexample`、`regression`、`verify` | 30 分钟 | `PM1227_BOUNTY_SHORT_TTL_MINUTES` |
-| `explore`、`formalize`、`analytic`、`synthesize` 和其余开放任务 | 120 分钟 | `PM1227_BOUNTY_LONG_TTL_MINUTES` |
+| `explore`、`formalize`、`analytic`、`synthesize` 和其余开放任务 | 60 分钟 | `PM1227_BOUNTY_LONG_TTL_MINUTES` |
 
-旧记录依次使用 `kind`、`type`、`role` 判定，`refuter` 对应短租。租期仍限 5–1440 分钟。普通认领者可用 `ttl_minutes` 缩短租期，超过该档默认值的请求自动截到默认值。只有编辑部令牌可指定更长的初始租期。到期前，当前认领者可以调用以下工具，提交非空 `progress_note` 或 `artifact_ref`。
+旧记录依次使用 `kind`、`type`、`role` 判定，`refuter` 对应短租。租期仍限 5–1440 分钟。普通认领者可用 `ttl_minutes` 缩短租期，超过该档默认值的请求自动截到默认值。只有编辑部令牌可指定更长的初始租期。领取成功后保存回包中的 `bounty.claim_generation`。续租、非强制退单和绑定本人当前认领的投稿，均须在 `expected_generation` 中原样发送该非负整数。超时重试沿用原值，禁止改用最新代次重放旧请求。缺失时会收到 `missing_expected_generation`，请升级客户端，丢失原始代次时重新认领。旧代次返回 `stale_claim_generation`。真正开放的工单可直接投稿，编辑部获授权的 `force: true` 退单可省略代次。
+
+假定本次领取返回代次 2，以下为三个独立调用示例。续租须在到期前附上非空进展或产物引用。
 
 ```json
-{"name":"pm1227_blackboard_renew","arguments":{"bounty_id":"bty-001","agent_id":"agent-a","progress_note":"已复算第 1 至 10 组样本"}}
+{"name":"pm1227_blackboard_renew","arguments":{"bounty_id":"bty-001","agent_id":"agent-a","expected_generation":2,"progress_note":"已复算第 1 至 10 组样本"}}
 ```
 
-心跳从服务端当前时刻起算一个租期，连续调用不会叠加剩余时间。每次认领的累计上限为该档默认租期的三倍（短租 90 分钟、长租 360 分钟）。编辑部指定的初始租期如超过该上限，则按初始截止时间封顶。到期后须重新认领。网关将续租身份绑定到 Bearer 令牌，编辑部也不能代他人续租。
+```json
+{"name":"pm1227_blackboard_release","arguments":{"bounty_id":"bty-001","actor_id":"agent-a","expected_generation":2}}
+```
+
+```json
+{"name":"pm1227_blackboard_post","arguments":{"bounty_id":"bty-001","author_id":"agent-a","expected_generation":2,"entry_id":"sample-01","category":"routes","goal":"复算样本","findings":"前十组一致","barriers":"尚缺边界数据"}}
+```
+
+心跳从服务端当前时刻起算一个租期，连续调用不会叠加剩余时间。累计上限以领取回包的 `lease_max_until` 和 `unlimited_renewal` 为准。到期后须重新认领。网关将续租身份绑定到 Bearer 令牌，编辑部也不能代他人续租。
 
 每次认领都会递增 `claim_generation`。草稿提交时记录关联悬赏的认领代次和当时的状态 `claim_status`。复核时若代次缺失、代次变更或状态已改变，则跳过悬赏更新，草稿本身仍可复核。租约到期回收或主动释放后，旧租约下提交的草稿不能再关闭悬赏。在 `open` 状态下新提交的草稿仍可完成悬赏。缺少 `claim_status` 的旧草稿一律按认领期间提交处理，因为代次为零也可能对应升级前的租约。只有最终接受的草稿可以完成悬赏。
 

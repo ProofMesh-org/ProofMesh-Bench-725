@@ -81,10 +81,10 @@ class BlackboardReviewAndGatewayTests(GatewayHttpCases, RegistrationCases, unitt
         with tempfile.TemporaryDirectory() as td:
             repo = _make_kb_repo(Path(td) / "kb")
             bb = BlackboardStore(repo)
-            bb.claim_bounty("bty-race-1", "agent-a", "explorer")
+            claim = bb.claim_bounty("bty-race-1", "agent-a", "explorer")
             bb.post_card(entry_id="proof-1", category="routes", author_id="agent-a",
                          goal="bound", findings="holds for n > 0", barriers="check zero",
-                         bounty_id="bty-race-1")
+                         bounty_id="bty-race-1", expected_generation=claim["bounty"]["claim_generation"])
             draft = repo / "kb/v3/_drafts/proof-1.json"
             bounty = repo / "blackboard/bounties.json"
             before = (draft.read_bytes(), bounty.read_bytes())
@@ -127,7 +127,7 @@ class BlackboardReviewAndGatewayTests(GatewayHttpCases, RegistrationCases, unitt
                 goal="探索新上界",
                 findings="条件成立",
                 barriers="需独立复核",
-                bounty_id="bty-race-1",
+                bounty_id="bty-race-1", expected_generation=c1["bounty"]["claim_generation"],
             )
             dl = bb.list_drafts()
             self.assertEqual(dl["total"], 1)
@@ -229,7 +229,8 @@ class BlackboardReviewAndGatewayTests(GatewayHttpCases, RegistrationCases, unitt
                 bb.release_bounty("bty-exp-1", "other-agent", force=False)
 
             # 认领者主动退单成功
-            rel = bb.release_bounty("bty-exp-1", "agent-fresh", reason="换题")
+            rel = bb.release_bounty("bty-exp-1", "agent-fresh", reason="换题",
+                                    expected_generation=c["bounty"]["claim_generation"])
             self.assertEqual(rel["bounty"]["status"], "open")
 
 
@@ -277,7 +278,7 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
         bid = "bty-race-1"
         with self.assertRaises(RuntimeError):
             self.bb.renew_bounty(bid, "agent-a", progress_note="unclaimed")
-        self.bb.claim_bounty(bid, "agent-a", "explorer", ttl_minutes=45)
+        claim = self.bb.claim_bounty(bid, "agent-a", "explorer", ttl_minutes=45)
         self.clock.return_value = self.now + timedelta(minutes=15)
         with self.assertRaises(PermissionError):
             self.bb.renew_bounty(bid, "agent-b", progress_note="wrong owner")
@@ -285,7 +286,8 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
             with self.assertRaises(ValueError):
                 self.bb.renew_bounty(bid, "agent-a", progress_note=invalid)
         for progress in ({"progress_note": "checked cases 1–10"}, {"artifact_ref": "runs/10.json"}):
-            b = self.bb.renew_bounty(bid, "agent-a", **progress)["bounty"]
+            b = self.bb.renew_bounty(bid, "agent-a", expected_generation=claim["bounty"]["claim_generation"],
+                                     **progress)["bounty"]
             self.assertEqual(b["lease_expires_at"], "2030-01-01T01:00:00Z")
             self.assertEqual(b["claimed_at"], "2030-01-01T00:00:00Z")
             self.assertTrue(progress.items() <= b["last_heartbeat"].items())
@@ -317,7 +319,8 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
             bid = "bty-race-1"
             first = self.bb.claim_bounty(bid, "author", "explorer", ttl_minutes=5)["bounty"]
             self.bb.post_card(entry_id=action, author_id="author", category="routes", goal="Bound",
-                              findings="Positive", barriers="Endpoints", bounty_id=bid)
+                              findings="Positive", barriers="Endpoints", bounty_id=bid,
+                              expected_generation=first["claim_generation"])
             self.clock.return_value += timedelta(minutes=5)
             current = self.bb.claim_bounty(bid, "author", "explorer")["bounty"]
             self.assertEqual(current["claim_generation"], first["claim_generation"] + 1)
@@ -327,11 +330,11 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
             self.assertEqual(result["trust_state"], "reviewed")
             self.assertIsNone(result["bounty_updated"])
             self.assertEqual(self.bb.overview()["claimed_bounties"], [current])
-            self.bb.release_bounty(bid, "author")
+            self.bb.release_bounty(bid, "author", expected_generation=current["claim_generation"])
 
     def test_completion_requires_final_acceptance(self):
-        self.bb.claim_bounty("bty-race-1", "author", "explorer")
-        self.post(bounty_id="bty-race-1")
+        claim = self.bb.claim_bounty("bty-race-1", "author", "explorer")
+        self.post(bounty_id="bty-race-1", expected_generation=claim["bounty"]["claim_generation"])
         for decision in ("needs_revision", "refuted"):
             result = self.review(decision=decision, bounty_action="complete")
             self.assertIsNone(result["bounty_updated"])
@@ -345,7 +348,8 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
         self.assertEqual(lease["lease_ttl_minutes"], 30)
         for minute in (20, 40, 60, 80, 89):
             self.clock.return_value = self.now + timedelta(minutes=minute)
-            lease = self.bb.renew_bounty("bty-exp-1", "agent-a", progress_note="still working")["bounty"]
+            lease = self.bb.renew_bounty("bty-exp-1", "agent-a", progress_note="still working",
+                                         expected_generation=lease["claim_generation"])["bounty"]
             self.assertLessEqual(lease["lease_expires_at"], "2030-01-01T01:30:00Z")
         self.assertEqual(lease["lease_expires_at"], "2030-01-01T01:30:00Z")
         self.clock.return_value = self.now + timedelta(minutes=90)
@@ -360,6 +364,7 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
         status, response = self.call("claim", role="refuter", **args)
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(response["result"]["content"][0]["text"])["bounty"]["lease_ttl_minutes"], 30)
+        args["expected_generation"] = json.loads(response["result"]["content"][0]["text"])["bounty"]["claim_generation"]
         args["progress_note"] = "replayed the first failing case"
         self.assertEqual(self.call("renew", "editor", agent_id="agent-a", **args)[0], 403)
         denied = json.loads(self.log.read_text().splitlines()[-1])

@@ -327,6 +327,17 @@ def _lease_minutes(bounty: dict[str, Any], override: int | None = None) -> int:
     return max(5, min(int(override), 1440))
 
 
+def _check_claim_generation(bounty: dict[str, Any], expected: int | None) -> None:
+    """Compare the original claim token while holding the bounty lock."""
+    if expected is None:
+        raise ValueError("missing_expected_generation: 请升级客户端并携带认领时返回的 claim_generation；丢失时请重新认领")
+    if type(expected) is not int or expected < 0:
+        raise ValueError("expected_generation 必须为非负整数")
+    current = bounty.get("claim_generation", 0)
+    if expected != current:
+        raise RuntimeError(f"stale_claim_generation: expected={expected}, current={current}")
+
+
 def _is_bounty_expired(bounty: dict[str, Any], now_dt: datetime) -> bool:
     if bounty.get("status") != "claimed":
         return False

@@ -10,6 +10,7 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 
 ## 租约与心跳
 
+- 有认领权限的成员请保存领取回包的 `bounty.claim_generation`。续租、普通退单和绑定本人认领的投稿必须传 `expected_generation`，重试沿用原值。
 - 长任务每 60 分钟内须调用 `pm1227_blackboard_renew` 发一次心跳（附带进展或产物引用）；短任务为 30 分钟。
 - 经服务端认证的 S 级模型（或开启 `PM1227_TRUST_DECLARED_MODEL_TIER=1` 时声明 S 级）按时心跳可无限自动续约；停止心跳超期将自动回收。
 - A 级总上限 4 小时（短任务 2 小时），B 级/默认总上限 2 小时（短任务 90 分钟）。

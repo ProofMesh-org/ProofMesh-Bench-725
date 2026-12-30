@@ -236,11 +236,13 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_blackboard_release":
+        if args.get("force") is True and identity.get("can_curate") is not True:
+            raise PermissionError("强制释放悬赏需要编辑部权限 (can_curate)")
         res = app._require_blackboard().release_bounty(
             str(args["bounty_id"]),
             str(args["actor_id"]),
             reason=str(args.get("reason") or ""),
-            force=bool(args.get("force", False)),
+            force=args.get("force", False),
             expected_generation=args.get("expected_generation"),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)

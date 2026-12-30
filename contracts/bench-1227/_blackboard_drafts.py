@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from _blackboard_common import (
     STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _atomic_write_json,
-    _atomic_write_text, _cross_platform_lock, _is_bounty_expired, _is_core,
+    _atomic_write_text, _check_claim_generation, _cross_platform_lock, _is_bounty_expired, _is_core,
     _requires_double_review, _review_gate, _review_placeholder, _safe_id, provisioned_family,
     validate_review_evidence,
 )
@@ -248,24 +249,22 @@ class _DraftMixin:
             "target_statement": target_statement.replace("\r\n", "\n").strip() if isinstance(target_statement, str) and target_statement.strip() else None,
             "submitted_at": self._now_iso(),
         }
-        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+        # Freeze the claim and write its snapshot in the same critical section.
+        bounty_lock = _cross_platform_lock(self.root / "blackboard" / ".bounties.lock") if bounty_id else nullcontext()
+        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"), bounty_lock:
             if draft_path.is_file():
                 raise FileExistsError(f"草稿已存在：{eid}，请换新 entry_id 或先完成复核")
             linked = self._linked_bounty(card["bounty_id"])
-            if expected_generation is not None:
-                if linked is None:
-                    raise KeyError(f"悬赏不存在：{card['bounty_id']}")
-                if int(linked.get("claim_generation", 0)) != int(expected_generation):
-                    raise RuntimeError(
-                        f"stale_claim_generation: expected={expected_generation}, current={linked.get('claim_generation', 0)}"
-                    )
+            if expected_generation is not None and linked is None:
+                raise KeyError(f"悬赏不存在：{card['bounty_id']}")
             if linked:
                 card["core_route"] = core_route or _requires_double_review(linked)
                 card["bounty_revision"] = int(linked.get("bounty_revision") or 1)
-                if linked.get("status") == "open" or (
-                    linked.get("status") == "claimed" and linked.get("claimed_by") == aid
-                    and not _is_bounty_expired(linked, self._now_utc())
-                ):
+                owned = (linked.get("status") == "claimed" and linked.get("claimed_by") == aid
+                         and not _is_bounty_expired(linked, self._now_utc()))
+                if owned or expected_generation is not None:
+                    _check_claim_generation(linked, expected_generation)
+                if linked.get("status") == "open" or owned:
                     card["claim_generation"] = linked.get("claim_generation", 0)
                     card["claim_status"] = linked["status"]
             _atomic_write_json(draft_path, card)

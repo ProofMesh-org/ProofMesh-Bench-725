@@ -69,30 +69,31 @@ class ModelTieredLeaseTests(unittest.TestCase):
         self.assertTrue(s_lease["unlimited_renewal"])
         self.assertIsNone(s_lease["lease_max_until"])
 
+        b_gen, a_gen, s_gen = (lease["claim_generation"] for lease in (b_lease, a_lease, s_lease))
         # B 级最多 120 分钟（2 小时），A 级最多 240 分钟（4 小时），S 级连续心跳超过 10 小时仍可续约。
         for minute in (45, 90, 119):
             self.clock.return_value = self.now + timedelta(minutes=minute)
-            self.bb.renew_bounty("b-task", "b-agent", progress_note=f"m={minute}")
-            self.bb.renew_bounty("a-task", "a-agent", progress_note=f"m={minute}")
-            self.bb.renew_bounty("s-task", "s-agent", progress_note=f"m={minute}")
+            self.bb.renew_bounty("b-task", "b-agent", expected_generation=b_gen, progress_note=f"m={minute}")
+            self.bb.renew_bounty("a-task", "a-agent", expected_generation=a_gen, progress_note=f"m={minute}")
+            self.bb.renew_bounty("s-task", "s-agent", expected_generation=s_gen, progress_note=f"m={minute}")
 
         self.clock.return_value = self.now + timedelta(minutes=120)
         with self.assertRaises(RuntimeError):
-            self.bb.renew_bounty("b-task", "b-agent", progress_note="over B cap")
+            self.bb.renew_bounty("b-task", "b-agent", expected_generation=b_gen, progress_note="over B cap")
 
         for minute in (165, 210, 239):
             self.clock.return_value = self.now + timedelta(minutes=minute)
-            self.bb.renew_bounty("a-task", "a-agent", progress_note=f"m={minute}")
-            self.bb.renew_bounty("s-task", "s-agent", progress_note=f"m={minute}")
+            self.bb.renew_bounty("a-task", "a-agent", expected_generation=a_gen, progress_note=f"m={minute}")
+            self.bb.renew_bounty("s-task", "s-agent", expected_generation=s_gen, progress_note=f"m={minute}")
 
         self.clock.return_value = self.now + timedelta(minutes=240)
         with self.assertRaises(RuntimeError):
-            self.bb.renew_bounty("a-task", "a-agent", progress_note="over A cap")
+            self.bb.renew_bounty("a-task", "a-agent", expected_generation=a_gen, progress_note="over A cap")
 
         # S 级持续按 50 分钟心跳跑满 10+ 小时无阻断。
         for minute in range(290, 660, 50):
             self.clock.return_value = self.now + timedelta(minutes=minute)
-            s_cur = self.bb.renew_bounty("s-task", "s-agent", progress_note=f"m={minute}")["bounty"]
+            s_cur = self.bb.renew_bounty("s-task", "s-agent", expected_generation=s_gen, progress_note=f"m={minute}")["bounty"]
             self.assertTrue(s_cur["unlimited_renewal"])
 
         # S 级一旦停发心跳超过 60 分钟，仍必须立即自动回收。

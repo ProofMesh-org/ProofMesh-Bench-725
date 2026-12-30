@@ -211,14 +211,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "当前认领者凭进度说明或产物引用续租，按原租期滚动延长。",
         "inputSchema": {
             "type": "object",
-            "required": ["bounty_id", "agent_id"],
+            "required": ["bounty_id", "agent_id", "expected_generation"],
             "anyOf": [{"required": ["progress_note"]}, {"required": ["artifact_ref"]}],
             "properties": {
                 "bounty_id": {"type": "string"},
                 "agent_id": {"type": "string"},
                 "progress_note": {"type": "string"},
                 "artifact_ref": {"type": "string"},
-                "expected_generation": {"type": "integer", "minimum": 0},
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "认领时返回的 claim_generation，重试沿用原值"},
             },
         },
     },
@@ -228,12 +228,16 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "actor_id"],
+            "anyOf": [
+                {"required": ["expected_generation"]},
+                {"required": ["force"], "properties": {"force": {"const": True}}},
+            ],
             "properties": {
                 "bounty_id": {"type": "string"},
                 "actor_id": {"type": "string"},
                 "reason": {"type": "string"},
                 "force": {"type": "boolean"},
-                "expected_generation": {"type": "integer", "minimum": 0},
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "认领时返回的 claim_generation，重试沿用原值"},
             },
         },
     },
@@ -280,7 +284,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_post",
-        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。",
+        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。绑定本人当前认领时必须提供 expected_generation。",
         "inputSchema": {
             "type": "object",
             "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],
@@ -301,7 +305,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "target_statement": {"type": "string", "description": "可选：冻结的 Lean 命题类型（verified 晋级必填）"},
                 "bounty_id": {"type": "string"},
-                "expected_generation": {"type": "integer", "minimum": 0},
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "认领时返回的 claim_generation，重试沿用原值"},
             },
         },
     },
