@@ -335,6 +335,9 @@ class _DraftMixin:
         lean_source: str | None = None,
         lean_declaration: str | None = None,
         expected_type: str | None = None,
+        removed_source: str | None = None,
+        replacement_source: str | None = None,
+        require_irreplaceable: bool = False,
         lean_command: list[str] | None = None,
         bounty_action: str | None = None,
         model_id: str | None = None,
@@ -461,6 +464,7 @@ class _DraftMixin:
             rec: dict[str, Any],
             ref_targets: list[str],
             verified_res: dict[str, Any] | None,
+            replay_res: dict[str, Any] | None = None,
         ) -> tuple[str, str, dict[str, Any] | None, list[str], dict[str, Any]]:
             if self._find_formal_path(eid) is not None:
                 raise FileExistsError(f"正式卡片已存在，禁止覆盖：{eid}")
@@ -504,6 +508,11 @@ class _DraftMixin:
                         "target_matched": bool(verified_res.get("target_matched", True)),
                         "lean_version": verified_res.get("lean_version"),
                     }
+                    if replay_res is not None:
+                        receipt["three_way_replay"] = {
+                            "verdict": replay_res.get("verdict"),
+                            "dependency": replay_res.get("dependency"),
+                        }
                     rec["lean_receipt"] = receipt
                     r_state = "verified"
                     if delivery_kind == "research_handoff":
@@ -592,9 +601,12 @@ class _DraftMixin:
                     doc, review_record, refute_targets, None
                 )
 
-        # 阶段 2（锁外）：执行耗时 Lean 内核核验，不阻塞并发 post_card / list_drafts / 其他复核。
+        # 阶段 2（锁外）：执行耗时 Lean 内核核验（及可选三路重放门禁），不阻塞并发 post_card / list_drafts / 其他复核。
+        replay_res: dict[str, Any] | None = None
         if need_lean_outside_lock:
             assert isinstance(lean_source, str) and isinstance(lean_declaration, str)
+            if require_irreplaceable and not (isinstance(removed_source, str) and removed_source.strip()):
+                raise ValueError("启用 require_irreplaceable 必须同时提供 removed_source")
             verify_res = self._run_lean_verify(
                 lean_source,
                 lean_declaration.strip(),
@@ -609,6 +621,18 @@ class _DraftMixin:
                     f"reason={verify_res.get('reason')}, "
                     f"exit_code={verify_res.get('exit_code')}, non_standard_axioms={non_std}）"
                 )
+            if isinstance(removed_source, str) and removed_source.strip():
+                replay_res = self._run_three_way_replay(
+                    lean_source,
+                    removed_source,
+                    replacement_source if isinstance(replacement_source, str) and replacement_source.strip() else None,
+                    declaration=lean_declaration.strip(),
+                    lean_command=lean_command,
+                )
+                if require_irreplaceable and replay_res.get("verdict") != "verified_irreplaceable":
+                    raise RuntimeError(
+                        f"三路重放未通过不可替代门禁（verdict={replay_res.get('verdict')}）"
+                    )
             # 阶段 3（短锁）：复核草稿字节摘要未发生变化后原子提交晋级。
             with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
                 if not draft_path.is_file():
@@ -627,7 +651,7 @@ class _DraftMixin:
                     result_state = "draft"
                 else:
                     rel_out, result_state, lean_receipt, marked_stale, doc = _commit_promoted_locked(
-                        doc, review_record, refute_targets, verify_res
+                        doc, review_record, refute_targets, verify_res, replay_res
                     )
 
         if bounty_id and bounty_action and pending not in ("needs_second_review", "disputed"):

@@ -33,6 +33,8 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_pm_get_work",
     "pm1227_pm_get_delivery",
     "pm1227_blackboard_overview",
+    "pm1227_routes_overview",
+    "pm1227_route_advise",
     "pm1227_blackboard_list_drafts",
     "pm1227_tools_list",
     "pm1227_extensions_list",
@@ -50,6 +52,8 @@ _WRITE_TOOLS = frozenset(
         "pm1227_blackboard_renew",
         "pm1227_blackboard_post",
         "pm1227_blackboard_curate",
+        "pm1227_route_advise",
+        "pm1227_hq_route_decide",
         "pm1227_pm_submit_handoff",
         "pm1227_pm_review",
         "pm1227_atlas_refresh",
@@ -90,13 +94,29 @@ def _check_and_bind_identity(
     if scope != "full" and tool_name not in _SCOPED_TOOLS.get(scope, ()):
         return args, "当前令牌仅允许只读查询、草稿/问题提交及已授予的复核操作"
 
-    if tool_name == "pm1227_blackboard_curate":
+    if name_is_curate := (tool_name == "pm1227_blackboard_curate"):
         if not can_curate:
             return args, "需要编辑部权限 (can_curate) 才能执行 curate"
         supplied = str(args.get("editor_id") or "").strip()
         if supplied and supplied != agent_id:
             return args, f"禁止冒名执行 curate（令牌归属 {agent_id}，请求 editor_id={supplied}）"
         args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_hq_route_decide":
+        if not can_curate:
+            return args, "需要指挥部权限 (can_curate) 才能裁决路线权重或冻结路线"
+        supplied = str(args.get("editor_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名执行路线裁决（令牌归属 {agent_id}，请求 editor_id={supplied}）"
+        args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_route_advise":
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名提交路线建议（令牌归属 {agent_id}，请求 agent_id={supplied}）"
+        args["agent_id"] = agent_id
         return args, None
 
     if tool_name == "pm1227_blackboard_renew":

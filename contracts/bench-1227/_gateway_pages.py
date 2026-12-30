@@ -65,6 +65,10 @@ MONITOR_HTML = """<!doctype html>
 <main>
   <section class="grid" id="kpis"></section>
   <section class="card" id="alerts" hidden></section>
+  <section class="card">
+    <h2>路线权重评级板（HQ 唯一裁决，节点仅建议/预警）</h2>
+    <table><thead><tr><th>路线 ID</th><th>评级 / 权重</th><th>状态</th><th>节点建议（支持/担忧/不合理）</th><th>标题</th></tr></thead><tbody id="routes"></tbody></table>
+  </section>
   <section class="two">
     <div class="card">
       <h2>悬赏看板（Open / Claimed）</h2>
@@ -137,8 +141,19 @@ async function tick() {
     ).join('');
 
     const alerts = document.getElementById('alerts');
-    alerts.hidden = !ov.hq_alert_count;
-    alerts.textContent = 'HQ · ' + (ov.hq_alerts || []).map(x => x.entry_id + ' (' + x.reason + ')').join(' · ');
+    const hqParts = [
+      ...(ov.hq_alerts || []).map(x => x.entry_id + ' (' + x.reason + ')'),
+      ...(ov.route_hq_alerts || []).map(x => x.route_id + ' (' + x.reason + ')'),
+    ];
+    alerts.hidden = !hqParts.length;
+    alerts.textContent = 'HQ · ' + hqParts.join(' · ');
+
+    const routes = ov.routes_board || [];
+    document.getElementById('routes').innerHTML = routes.length ? routes.map(rt => {
+      const ac = rt.advisory_counts || {};
+      const advText = `${ac.support || 0} / ${ac.concern || 0} / ${ac.unreasonable || 0}` + (rt.needs_hq_review ? ' ⚠待HQ复审' : '');
+      return `<tr><td><code>${esc(rt.route_id)}</code></td><td><code>${esc(rt.tier)}</code> (${esc(rt.weight)})</td><td>${esc(rt.status)}</td><td>${esc(advText)}</td><td>${esc(rt.title)}</td></tr>`;
+    }).join('') : '<tr><td colspan="5" class="label">暂无路线评级数据</td></tr>';
 
     const brows = [...(ov.open_bounties || []), ...(ov.claimed_bounties || [])];
     document.getElementById('bounties').innerHTML = brows.length ? brows.map(b =>

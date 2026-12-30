@@ -35,6 +35,7 @@ if _here not in _sys.path:
 
 from _blackboard_bounties import _BountyMixin
 from _blackboard_drafts import _DraftMixin
+from _blackboard_routes import _RouteMixin
 from _blackboard_common import (
     CHANNEL_FIELDS, CHANNEL_FIELD_LIMIT, CHANNEL_LIST_LIMIT, DEFAULT_BOUNTY_TTL_MINUTES,
     DEFAULT_KB_GITHUB_URL, DEFAULT_KB_REF, KNOWN_FAMILIES, SHORT_BOUNTY_TTL_MINUTES,
@@ -89,7 +90,24 @@ def _run_lean_verify(
     return verify_lean_source(source, declaration=declaration, command=lean_command)
 
 
-class BlackboardStore(_BountyMixin, _DraftMixin):
+def _run_three_way_replay(
+    original_src: str,
+    removed_src: str,
+    replacement_src: str | None = None,
+    *,
+    declaration: str,
+    lean_command: list[str] | None = None,
+) -> dict[str, Any]:
+    if __package__:
+        from .verifier import three_way_replay
+    else:
+        from verifier import three_way_replay
+    return three_way_replay(
+        original_src, removed_src, replacement_src, declaration=declaration, command=lean_command
+    )
+
+
+class BlackboardStore(_BountyMixin, _DraftMixin, _RouteMixin):
     """独立知识大仓之上的轻量化大黑板与工具库访问器。"""
 
     def __init__(
@@ -127,6 +145,19 @@ class BlackboardStore(_BountyMixin, _DraftMixin):
         if expected_type is not None:
             return _run_lean_verify(source, declaration, lean_command=lean_command, expected_type=expected_type)
         return _run_lean_verify(source, declaration, lean_command=lean_command)
+
+    @staticmethod
+    def _run_three_way_replay(
+        original_src: str,
+        removed_src: str,
+        replacement_src: str | None = None,
+        *,
+        declaration: str,
+        lean_command: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return _run_three_way_replay(
+            original_src, removed_src, replacement_src, declaration=declaration, lean_command=lean_command
+        )
 
     def github_blob(self, rel_path: str) -> str:
         rel = rel_path.replace("\\", "/").lstrip("/")
@@ -210,6 +241,7 @@ class BlackboardStore(_BountyMixin, _DraftMixin):
             for cards in (drafts, *by_cat.values()) for card in cards if card.get("hq_reason")
         ]
         total_cards = sum(len(v) for v in by_cat.values())
+        routes_ov = self.routes_overview()
 
         return {
             "ok": True,
@@ -217,6 +249,7 @@ class BlackboardStore(_BountyMixin, _DraftMixin):
             "kb_ref": self.github_ref,
             "blackboard_url": self.github_blob("BLACKBOARD.md"),
             "bounties_url": self.github_blob("blackboard/bounties.json"),
+            "routes_board_url": self.github_blob("blackboard/routes_board.json"),
             "moderator_protocol_url": self.github_blob("blackboard/MODERATOR_PROTOCOL.md"),
             "tools_url": self.github_blob("tools/registry.json"),
             "last_curated_at": state.get("last_curated_at"),
@@ -225,6 +258,9 @@ class BlackboardStore(_BountyMixin, _DraftMixin):
             "draft_queue_count": len(drafts),
             "hq_alerts": alerts[:limit],
             "hq_alert_count": len(alerts),
+            "route_hq_alerts": routes_ov["hq_alerts"][:limit],
+            "route_hq_alert_count": routes_ov["hq_alert_count"],
+            "routes_board": routes_ov["routes"][:limit],
             "trust_state_counts": counts,
             "category_counts": {k: len(v) for k, v in by_cat.items() if v},
             "open_bounties": open_bounties[:limit],
