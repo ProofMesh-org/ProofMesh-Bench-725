@@ -80,6 +80,104 @@ class _DraftMixin:
                     queue.append(child)
         return marked
 
+    def _validate_promotion_edges(self, entry_id: str, doc: dict[str, Any]) -> dict[str, list[str]]:
+        """规范化并校验四类图谱边：去重、禁自指、目标必须已存在于正式 kb/v3/。"""
+        normalized: dict[str, list[str]] = {}
+        for rel in ("depends_on", "derived_from", "refutes", "supersedes"):
+            raw = doc.get(rel) or []
+            if not isinstance(raw, list):
+                raise ValueError(f"{rel} 必须为字符串数组")
+            seen: list[str] = []
+            for item in raw:
+                target = str(item).strip()
+                if not target or target in seen:
+                    continue
+                if target == entry_id:
+                    raise ValueError(f"禁止自指边：{rel} -> {target}")
+                if self._find_formal_path(target) is None:
+                    raise ValueError(f"晋级引用目标不存在于正式 kb/v3/：{rel} -> {target}")
+                seen.append(target)
+            normalized[rel] = seen
+        return normalized
+
+    def _build_canonical_promoted_doc(
+        self,
+        *,
+        entry_id: str,
+        category: str,
+        doc: dict[str, Any],
+        trust_state: str,
+        conditionality: str,
+        edges: dict[str, list[str]],
+        assumptions: list[str],
+        artifact_paths: list[str],
+        artifact_hashes: dict[str, str],
+        delivery_kind: str,
+        evidence_level: str,
+        review_record: dict[str, Any],
+    ) -> dict[str, Any]:
+        """用 ResearchHandoff.to_dict 生成规范化晋级文档，确保通过 audit_corpus.py。"""
+        from handoff import DELIVERY_KINDS, ResearchHandoff, _has_substantive_assumptions
+
+        clean_assumptions = [str(x).strip() for x in assumptions if str(x).strip()]
+        if conditionality == "unconditional" and _has_substantive_assumptions(clean_assumptions):
+            conditionality = "conditional"
+        elif conditionality == "unconditional":
+            clean_assumptions = []
+
+        evidence = [str(x).strip() for x in (doc.get("evidence") or []) if str(x).strip()]
+        if not evidence:
+            evidence = [f"blackboard_draft:{entry_id}"]
+        next_steps = [str(x).strip() for x in (doc.get("next_steps") or []) if str(x).strip()]
+        if not next_steps:
+            next_steps = ["Follow up based on reviewed record."]
+
+        chosen_dk = delivery_kind if delivery_kind in DELIVERY_KINDS else "research_handoff"
+        default_dk_by_cat = {
+            "barriers": "barrier_report",
+            "tools": "reusable_tool",
+        }
+        if chosen_dk == "research_handoff" and category in default_dk_by_cat:
+            chosen_dk = default_dk_by_cat[category]
+
+        created_at = str(doc.get("created_at") or doc.get("submitted_at") or self._now_iso())
+        author_id = str(doc.get("author_id") or review_record.get("author_id") or "")
+        model_id = str(doc.get("model_id") or "")
+        item = ResearchHandoff(
+            goal=str(doc.get("goal") or "").strip(),
+            findings=str(doc.get("findings") or "").strip(),
+            assumptions=clean_assumptions,
+            evidence=evidence,
+            barriers=str(doc.get("barriers") or "").strip(),
+            next_steps=next_steps,
+            delivery_kind=chosen_dk,
+            conditionality=conditionality,
+            evidence_level=evidence_level,
+            title=str(doc.get("title") or "").strip(),
+            depends_on=edges["depends_on"],
+            refutes=edges["refutes"],
+            supersedes=edges["supersedes"],
+            derived_from=edges["derived_from"],
+            tags=[str(t).strip() for t in (doc.get("tags") or []) if str(t).strip()],
+            artifact_paths=artifact_paths,
+            artifact_hashes=artifact_hashes,
+            trust_state=trust_state,
+            verification_status=trust_state,
+            author_id=author_id,
+            model_id=model_id,
+            created_at=created_at,
+            wall_clock_ms=doc.get("wall_clock_ms"),
+            tokens_used_by_task=doc.get("tokens_used_by_task"),
+            parent_ids=[str(x).strip() for x in (doc.get("parent_ids") or []) if str(x).strip()],
+        )
+        canonical = item.to_dict(entry_id=entry_id, category=category)
+        # 保留黑板元数据，并确保全部 canonical 字段与 ResearchHandoff.to_dict 完全一致。
+        promoted = dict(doc)
+        promoted.update(canonical)
+        promoted["entry_id"] = entry_id
+        promoted["review"] = review_record
+        return promoted
+
     def post_card(
         self,
         *,
@@ -95,10 +193,14 @@ class _DraftMixin:
         title: str | None = None,
         bounty_id: str | None = None,
         depends_on: list[str] | None = None,
+        derived_from: list[str] | None = None,
+        supersedes: list[str] | None = None,
         refutes: list[str] | None = None,
         core_route: bool = False,
         tags: list[str] | None = None,
         target_statement: str | None = None,
+        delivery_kind: str | None = None,
+        evidence_level: str | None = None,
     ) -> dict[str, Any]:
         """将结构化 6 字段卡片强制以 `draft` 门卫状态投递至 `kb/v3/_drafts/`。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -136,7 +238,11 @@ class _DraftMixin:
             "barriers": barriers.strip(),
             "next_steps": [str(x).strip() for x in (next_steps or []) if str(x).strip()],
             "depends_on": [str(x).strip() for x in (depends_on or []) if str(x).strip()],
+            "derived_from": [str(x).strip() for x in (derived_from or []) if str(x).strip()],
+            "supersedes": [str(x).strip() for x in (supersedes or []) if str(x).strip()],
             "refutes": [str(x).strip() for x in (refutes or []) if str(x).strip()],
+            "delivery_kind": str(delivery_kind).strip() if isinstance(delivery_kind, str) and delivery_kind.strip() else "research_handoff",
+            "evidence_level": str(evidence_level).strip() if isinstance(evidence_level, str) and evidence_level.strip() else "analytical",
             "bounty_id": _safe_id(bounty_id, "bounty_id") if bounty_id else None,
             "target_statement": target_statement.replace("\r\n", "\n").strip() if isinstance(target_statement, str) and target_statement.strip() else None,
             "submitted_at": self._now_iso(),
@@ -341,6 +447,14 @@ class _DraftMixin:
                 if self._find_formal_path(eid) is not None:
                     raise FileExistsError(f"正式卡片已存在，禁止覆盖：{eid}")
 
+                artifact_paths = [str(p).replace("\\", "/") for p in (doc.get("artifact_paths") or []) if str(p).strip()]
+                artifact_hashes = dict(doc.get("artifact_hashes") or {})
+                delivery_kind = str(doc.get("delivery_kind") or "research_handoff")
+                evidence_level = str(doc.get("evidence_level") or "analytical")
+                raw_assumptions = [str(x).strip() for x in (doc.get("assumptions") or []) if str(x).strip()]
+                conditionality = str(doc.get("conditionality") or ("conditional" if raw_assumptions else "unconditional"))
+                pending_lean_write: tuple[Path, str] | None = None
+
                 if dec == "accepted":
                     cat = target_category or str(doc.get("category") or "handoffs")
                     if cat not in VALID_CATEGORIES:
@@ -370,7 +484,10 @@ class _DraftMixin:
                         src_sha = hashlib.sha256(src_bytes).hexdigest()
                         lean_rel = f"kb/v3/{cat}/{eid}.lean"
                         lean_path = self.root / lean_rel
-                        _atomic_write_text(lean_path, norm_src)
+                        pending_lean_write = (lean_path, norm_src)
+                        if lean_rel not in artifact_paths:
+                            artifact_paths.append(lean_rel)
+                        artifact_hashes[lean_rel] = src_sha
                         qualified_decl = str(verify_res.get("declaration") or lean_declaration.strip())
                         lean_receipt = {
                             "status": "kernel_checked",
@@ -387,11 +504,12 @@ class _DraftMixin:
                         }
                         review_record["lean_receipt"] = lean_receipt
                         result_state = "verified"
+                        if delivery_kind == "research_handoff":
+                            delivery_kind = "formal_certificate"
+                        if evidence_level == "analytical":
+                            evidence_level = "lean_kernel_checked"
                     else:
                         result_state = "reviewed"
-                    doc["category"] = cat
-                    doc["trust_state"] = result_state
-                    doc["verification_status"] = result_state
                 else:
                     # 统一反例与自身被驳倒语义，确保磁盘、pm-atlas 与 audit_corpus.py 完全一致：
                     # 1. 有 refutes 目标：确认该反例卡自身有效 (reviewed + counterexample + refutes 边)；
@@ -400,22 +518,35 @@ class _DraftMixin:
                     doc["refutes"] = refute_targets
                     if refute_targets:
                         cat = target_category or "counterexamples"
-                        doc["category"] = cat
-                        doc["trust_state"] = "reviewed"
-                        doc["verification_status"] = "reviewed"
-                        doc["conditionality"] = "counterexample"
+                        conditionality = "counterexample"
                         review_record["decision"] = "accepted"
                         review_record["verdict"] = "counterexample_confirmed"
                         result_state = "reviewed"
                     else:
                         cat = target_category or "barriers"
-                        doc["category"] = cat
-                        doc["trust_state"] = "refuted"
-                        doc["verification_status"] = "refuted"
-                        doc["conditionality"] = "refuted"
+                        conditionality = "refuted"
                         review_record["decision"] = "needs_revision"
                         review_record["statement_false"] = True
                         result_state = "refuted"
+
+                edge_source = dict(doc, refutes=refute_targets)
+                edges = self._validate_promotion_edges(eid, edge_source)
+                if pending_lean_write is not None:
+                    _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
+                doc = self._build_canonical_promoted_doc(
+                    entry_id=eid,
+                    category=cat,
+                    doc=doc,
+                    trust_state=result_state,
+                    conditionality=conditionality,
+                    edges=edges,
+                    assumptions=raw_assumptions,
+                    artifact_paths=artifact_paths,
+                    artifact_hashes=artifact_hashes,
+                    delivery_kind=delivery_kind,
+                    evidence_level=evidence_level,
+                    review_record=review_record,
+                )
 
                 rel_out = f"kb/v3/{cat}/{eid}.json"
                 target_path = self.root / rel_out
