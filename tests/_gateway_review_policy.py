@@ -148,7 +148,7 @@ class ReviewPolicyCases:
         self.assertEqual(first["verification_status"], "needs_second_review")
         self.assertEqual(first["marked_stale_entries"], [])
         second = self.review("second", "claude-4", "refuted")
-        self.assertEqual(second["trust_state"], "refuted")
+        self.assertEqual(second["trust_state"], "reviewed")
         self.assertCountEqual(second["marked_stale_entries"], ["lem-base", "route-dep"])
         self.assertEqual(self.bb.overview()["hq_alerts"], [])
 

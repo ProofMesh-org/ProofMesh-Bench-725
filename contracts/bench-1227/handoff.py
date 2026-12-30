@@ -279,7 +279,13 @@ def promote_draft_to_kb_v3(
                 or not path.endswith(".lean")
             ):
                 raise ValueError("Lean artifact is not bound to this offline draft")
-            result = verify_lean_source(raw.decode("utf-8"), declaration=declaration, command=lean_command)
+            target_stmt = draft.get("target_statement")
+            result = verify_lean_source(
+                raw.decode("utf-8"),
+                declaration=declaration,
+                expected_type=target_stmt.strip() if isinstance(target_stmt, str) and target_stmt.strip() else None,
+                command=lean_command,
+            )
             result.pop("command", None)
             kernel = dict(result, source_sha256=sha, source_path=path)
         doc = _review_document(draft, decision, reviewer_id, author_id, review_note, statement_false, kernel)

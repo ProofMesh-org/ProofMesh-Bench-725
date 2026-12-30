@@ -71,11 +71,21 @@ def resolve_kb_repo_dir(repo_root: Path | None = None) -> Path | None:
     return None
 
 
-def _run_lean_verify(source: str, declaration: str, lean_command: list[str] | None = None) -> dict[str, Any]:
+def _run_lean_verify(
+    source: str,
+    declaration: str,
+    lean_command: list[str] | None = None,
+    *,
+    expected_type: str | None = None,
+) -> dict[str, Any]:
     if __package__:
         from .verifier import verify_lean_source
     else:
         from verifier import verify_lean_source
+    if expected_type is not None:
+        return verify_lean_source(
+            source, declaration=declaration, expected_type=expected_type, command=lean_command
+        )
     return verify_lean_source(source, declaration=declaration, command=lean_command)
 
 
@@ -107,7 +117,15 @@ class BlackboardStore(_BountyMixin, _DraftMixin):
         return _now_iso()
 
     @staticmethod
-    def _run_lean_verify(source: str, declaration: str, lean_command: list[str] | None = None) -> dict[str, Any]:
+    def _run_lean_verify(
+        source: str,
+        declaration: str,
+        lean_command: list[str] | None = None,
+        *,
+        expected_type: str | None = None,
+    ) -> dict[str, Any]:
+        if expected_type is not None:
+            return _run_lean_verify(source, declaration, lean_command=lean_command, expected_type=expected_type)
         return _run_lean_verify(source, declaration, lean_command=lean_command)
 
     def github_blob(self, rel_path: str) -> str:

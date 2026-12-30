@@ -32,6 +32,7 @@ import local_contract  # noqa: E402
 # the budget for a known long proof, up to the explicit safety ceiling.
 DEFAULT_LEAN_TIMEOUT_SECS = 60.0
 MAX_LEAN_TIMEOUT_SECS = 300.0
+_LEAN_VERSION_CACHE: dict[str, str | None] = {}
 _LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
 _DECLARATION = re.compile(
     rf"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:protected|noncomputable|public)\s+)*"
@@ -255,11 +256,44 @@ def detect_lean_command(explicit_command: list[str] | None = None) -> list[str] 
         return None
 
 
+def _detect_lean_version(cmd: list[str] | None) -> str | None:
+    if not cmd:
+        return None
+    exe = cmd[0]
+    if exe in _LEAN_VERSION_CACHE:
+        return _LEAN_VERSION_CACHE[exe]
+    ver: str | None = None
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            [exe, "--version"], text=True, encoding="utf-8", timeout=10, stderr=subprocess.DEVNULL
+        )
+        first = out.strip().splitlines()[0].strip() if out.strip() else ""
+        if first.startswith("Lean ("):
+            ver = first
+    except Exception:
+        ver = None
+    _LEAN_VERSION_CACHE[exe] = ver
+    return ver
+
+
+def _validate_expected_type(expected_type: str) -> str:
+    if not isinstance(expected_type, str) or not expected_type.strip():
+        raise ValueError("invalid_expected_type")
+    text = expected_type.replace("\r\n", "\n").strip()
+    if any(tok in text for tok in (":=", "--", "/-", "-/", "\x00")):
+        raise ValueError("invalid_expected_type")
+    if _prohibited(text):
+        raise ValueError("prohibited_expected_type")
+    return text
+
+
 def verify_lean_source(
     source: str,
     *,
     declaration: str | Sequence[str] | None = None,
     declarations: Sequence[str] | None = None,
+    expected_type: str | None = None,
     command: list[str] | None = None,
     timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
     helper: str = "",
@@ -274,10 +308,13 @@ def verify_lean_source(
     if not math.isfinite(timeout) or timeout <= 0:
         return {"status": "unverified", "reason": "invalid_timeout", "duration_ms": 0}
     timeout = min(timeout, MAX_LEAN_TIMEOUT_SECS)
+    clean_expected: str | None = None
     try:
         checked_source = _strip_user_axiom_prints(source)
         if _prohibited(checked_source) or (original and _prohibited(original)):
             raise ValueError("prohibited_lean_construct")
+        if expected_type is not None:
+            clean_expected = _validate_expected_type(expected_type)
         target, found = _resolve_declaration(checked_source, declaration, declarations)
     except ValueError as exc:
         return {"status": "rejected", "reason": str(exc),
@@ -300,6 +337,33 @@ def verify_lean_source(
     res["command"] = cmd
     res["declaration"] = target
     res["declarations"] = found
+    res["lean_version"] = _detect_lean_version(cmd)
+    if res.get("status") == "kernel_checked" and clean_expected is not None:
+        probe_name = "__pm_target_check__"
+        probe_src = (
+            _verifier_source(checked_source).rstrip()
+            + f"\ntheorem _root_.{probe_name} : ({clean_expected}) := _root_.{target}\n"
+        )
+        tcheck = local_contract.lean_check(
+            probe_src, declaration=probe_name, command=cmd, timeout=timeout,
+        )
+        if tcheck.get("status") != "kernel_checked" or tcheck.get("exit_code") != 0:
+            return {
+                "status": "rejected",
+                "reason": "target_type_mismatch",
+                "exit_code": tcheck.get("exit_code", 1),
+                "stderr": str(tcheck.get("stderr") or ""),
+                "stdout": str(tcheck.get("stdout") or ""),
+                "declaration": target,
+                "declarations": found,
+                "expected_type": clean_expected,
+                "target_matched": False,
+                "lean_version": res["lean_version"],
+                "command": cmd,
+                "duration_ms": int((time.monotonic() - start) * 1000),
+            }
+        res["expected_type"] = clean_expected
+        res["target_matched"] = True
     return _ensure_reason(res)
 
 
