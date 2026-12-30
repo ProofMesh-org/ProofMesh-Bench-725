@@ -215,6 +215,7 @@ def _call_blackboard_tool(
             str(args["role"]),
             ttl_minutes=args.get("ttl_minutes"),
             can_curate=identity.get("can_curate") is True,
+            model_tier=identity.get("model_tier"),
         )
         app.telemetry.record(
             tool=name,

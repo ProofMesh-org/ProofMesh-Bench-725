@@ -259,12 +259,12 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
             with self.subTest(task=task):
                 bounty = self.bb.claim_bounty(task, "agent-a", "explorer")["bounty"]
                 expiry = datetime.fromisoformat(bounty["lease_expires_at"])
-                self.assertEqual((expiry - self.now).total_seconds(), 1800 if task in short else 7200)
+                self.assertEqual((expiry - self.now).total_seconds(), 1800 if task in short else 3600)
         self.clock.return_value = self.now + timedelta(minutes=30)
         claim = self.bb.claim_bounty("review", "agent-b", "explorer")
         self.assertCountEqual(claim["reaped_expired_ids"], short)
         self.assertEqual(self.bb.overview()["claimed_bounties_count"], 6)
-        self.clock.return_value = self.now + timedelta(minutes=120)
+        self.clock.return_value = self.now + timedelta(minutes=60)
         reaped = self.bb.curate_digest(editor_id="editor")["reaped_expired_ids"]
         self.assertCountEqual(reaped, (*long, "review"))
         with patch.dict(os.environ, PM1227_BOUNTY_SHORT_TTL_MINUTES="15", PM1227_BOUNTY_LONG_TTL_MINUTES="150"):

@@ -39,10 +39,10 @@ from _blackboard_common import (
     CHANNEL_FIELDS, CHANNEL_FIELD_LIMIT, CHANNEL_LIST_LIMIT, DEFAULT_BOUNTY_TTL_MINUTES,
     DEFAULT_KB_GITHUB_URL, DEFAULT_KB_REF, KNOWN_FAMILIES, SHORT_BOUNTY_TTL_MINUTES,
     SHORT_TASKS, STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_PRIORITIES, VALID_REVIEW_DECISIONS,
-    VALID_ROLES, _CHANNEL_RECORD_BYTES, _ID_RE, _PROCESS_LOCKS, _PROCESS_LOCKS_GUARD,
+    VALID_ROLES, VALID_MODEL_TIERS, _CHANNEL_RECORD_BYTES, _ID_RE, _PROCESS_LOCKS, _PROCESS_LOCKS_GUARD,
     _REVIEW_PLACEHOLDERS, _atomic_write_json, _atomic_write_text, _channel_fields,
-    _cross_platform_lock, _format_iso, _is_bounty_expired, _is_core, _lease_minutes,
-    _model_family, _parse_iso, _reap_expired_bounties, _requires_double_review, _review_gate,
+    _cross_platform_lock, _format_iso, _is_bounty_expired, _is_core, _lease_minutes, _max_lease_minutes,
+    _model_family, _parse_iso, _reap_expired_bounties, _requires_double_review, _resolve_model_tier, _review_gate,
     _review_placeholder, _safe_id, _task_type, _verified_family, provisioned_family,
     starts_with_review_placeholder, validate_review_evidence,
 )

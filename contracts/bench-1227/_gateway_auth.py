@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import calibration
-from blackboard import provisioned_family
+from blackboard import _resolve_model_tier, provisioned_family
 from _gateway_protocol import _now_iso
 
 
@@ -60,6 +60,7 @@ class GatewayAuth:
                 "agent_id": agent_id,
                 "model_id": info.get("model_id"),
                 "model_family": provisioned_family(info),
+                "model_tier": _resolve_model_tier(info.get("model_id"), info.get("model_tier")),
                 "role": str(info.get("role") or "explorer").strip().lower(),
                 "can_review": bool(info.get("can_review", False)),
                 "can_curate": bool(info.get("can_curate", False)),
@@ -128,16 +129,21 @@ class GatewayAuth:
             Path(temp_name).unlink(missing_ok=True)
             raise
 
-    def register_agent(self, agent_id: str) -> dict[str, Any]:
+    def register_agent(self, agent_id: str, *, model_id: str | None = None) -> dict[str, Any]:
         with self._lock:
             normalized = agent_id.casefold()
             if any(meta["agent_id"].casefold() == normalized for meta in self._tokens.values()):
                 raise FileExistsError(f"agent_id already registered: {agent_id}")
+            declared = model_id.strip()[:120] if isinstance(model_id, str) and model_id.strip() else None
+            trust_declared = os.environ.get("PM1227_TRUST_DECLARED_MODEL_TIER") == "1"
+            assigned_tier = _resolve_model_tier(declared) if trust_declared and declared else "B"
             token = secrets.token_urlsafe(32)
             self._tokens[token] = {
                 "agent_id": agent_id,
                 "model_id": None,
+                "declared_model_id": declared,
                 "model_family": None,
+                "model_tier": assigned_tier,
                 "role": "explorer",
                 "can_review": False,
                 "can_curate": False,
@@ -204,6 +210,7 @@ class GatewayAuth:
 
     def promote_reviewer(
         self, agent_id: str, *, model_family: str | None = None, model_id: str | None = None,
+        model_tier: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             token, record = self._agent_locked(agent_id)
@@ -217,5 +224,7 @@ class GatewayAuth:
             updated["model_family"] = provisioned_family(updated)
             if model_family is not None and not updated["model_family"]:
                 raise ValueError("unknown model_family")
+            if model_tier is not None or model_id is not None:
+                updated["model_tier"] = _resolve_model_tier(updated.get("model_id"), model_tier)
             self._replace_locked(token, updated)
             return {k: v for k, v in updated.items() if k != "calibration"}
