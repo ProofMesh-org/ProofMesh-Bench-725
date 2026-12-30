@@ -1079,7 +1079,9 @@ impl ResidentEngine {
         }
 
         // 2. 即使长度和 mtime 完全相同，信任状态或 refutes 也可能已被改写。
+        // 若任一正式 JSON 损坏，fail-closed 拒绝切换快照，避免反驳卡损坏时静默放行错题。
         let mut live_files = Vec::new();
+        let mut corrupt_files: Vec<String> = Vec::new();
 
         for root in &self.cfg.kb_v3_roots {
             if !root.is_dir() {
@@ -1103,12 +1105,22 @@ impl ResidentEngine {
                     .get(&path)
                     .is_none_or(|rec| rec.sha256 != sha256)
                 {
-                    let docs = parse_kb_file(root, &path, &raw_bytes, &sha256);
-                    cache_guard.insert(path.clone(), FileCacheRecord { sha256, docs });
-                    any_changed = true;
+                    match parse_kb_file_checked(root, &path, &raw_bytes, &sha256) {
+                        Ok(docs) => {
+                            cache_guard.insert(path.clone(), FileCacheRecord { sha256, docs });
+                            any_changed = true;
+                        }
+                        Err(err) => {
+                            corrupt_files.push(format!("{}: {}", path.display(), err));
+                            continue;
+                        }
+                    }
                 }
                 live_files.push(path);
             }
+        }
+        if !corrupt_files.is_empty() {
+            return Err(format!("corrupt_kb_json: {}", corrupt_files.join("; ")));
         }
         let live_set: HashSet<_> = live_files.iter().collect();
         let prev_cached_count = cache_guard.len();
@@ -1265,6 +1277,27 @@ fn parse_string_vec(val: Option<&serde_json::Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_kb_file_checked(
+    root: &Path,
+    path: &Path,
+    raw: &[u8],
+    sha256: &str,
+) -> Result<Vec<SearchDocument>, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "json" {
+        let v = serde_json::from_slice::<serde_json::Value>(raw)
+            .map_err(|e| format!("invalid json: {e}"))?;
+        if !v.is_object() {
+            return Err("json root must be an object".to_string());
+        }
+    }
+    Ok(parse_kb_file(root, path, raw, sha256))
 }
 
 fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<SearchDocument> {

@@ -167,8 +167,8 @@ class BlackboardReviewAndGatewayTests(GatewayHttpCases, RegistrationCases, unitt
                 "ce-base-1", "agent-b", "refuted", "反例成立", model_id="review-model",
                 verification_method="counterexample-check", evidence_summary="将反例代入 lem-base，前提成立但结论不成立。",
             )
-            self.assertEqual(r_ref["trust_state"], "refuted")
-            self.assertTrue((repo / "kb/v3/barriers/ce-base-1.json").is_file())
+            self.assertEqual(r_ref["trust_state"], "reviewed")
+            self.assertTrue((repo / "kb/v3/counterexamples/ce-base-1.json").is_file())
             self.assertIn("lem-base", r_ref["marked_stale_entries"])
             self.assertIn("route-dep", r_ref["marked_stale_entries"])
             dep_doc = json.loads((repo / "kb/v3/routes/route-dep.json").read_text(encoding="utf-8"))

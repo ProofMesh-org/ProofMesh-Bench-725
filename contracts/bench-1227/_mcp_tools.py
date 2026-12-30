@@ -261,6 +261,7 @@ def _call_blackboard_tool(
                 refutes_entry_id=args.get("refutes_entry_id"),
                 lean_source=args.get("lean_source"),
                 lean_declaration=args.get("lean_declaration"),
+                expected_type=args.get("expected_type"),
                 lean_command=app.lean_command,
                 bounty_action=args.get("bounty_action"),
                 model_id=identity.get("model_id") or args.get("model_id"),
@@ -292,6 +293,7 @@ def _call_blackboard_tool(
             refutes=args.get("refutes"),
             core_route=args.get("core_route", False),
             tags=args.get("tags"),
+            target_statement=args.get("target_statement"),
             bounty_id=args.get("bounty_id"),
         )
         app.telemetry.record(
