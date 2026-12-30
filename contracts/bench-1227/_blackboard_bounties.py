@@ -379,6 +379,44 @@ class _BountyMixin:
             )
             _atomic_write_json(self._state_path(), state)
 
+            # 将频道公开讨论摘要同步写入 blackboard/board.json（原始 channels/*.jsonl 仍不入公开同步白名单）。
+            board_path = self.root / "blackboard" / "board.json"
+            board_doc = self._read_json(
+                board_path,
+                {
+                    "schema_version": 1,
+                    "updated_at": now,
+                    "channels": ["idea", "insight", "assessment", "question", "handoff"],
+                    "messages": [],
+                },
+            )
+            messages = list(board_doc.get("messages") or [])
+            seen_ids = {str(m.get("id")) for m in messages if isinstance(m, dict) and m.get("id")}
+            recent_posts = self.list_channel_posts(limit=50).get("posts") or []
+            added_posts = 0
+            for post in reversed(recent_posts):
+                pid = str(post.get("post_id") or "")
+                if not pid or pid in seen_ids:
+                    continue
+                fields = post.get("fields") or {}
+                summary_text = " | ".join(f"{k}={v}" for k, v in fields.items() if v)
+                messages.append(
+                    {
+                        "id": pid,
+                        "channel": str(post.get("channel") or "finding"),
+                        "author_id": str(post.get("author_id") or "unknown"),
+                        "title": str(next(iter(fields.values()), pid))[:120],
+                        "content": summary_text[:1000],
+                        "created_at": str(post.get("created_at") or now),
+                    }
+                )
+                seen_ids.add(pid)
+                added_posts += 1
+            if added_posts > 0 or not board_path.is_file():
+                board_doc["updated_at"] = now
+                board_doc["messages"] = messages[-200:]
+                _atomic_write_json(board_path, board_doc)
+
         return {
             "ok": True,
             "curated_at": now,
@@ -388,5 +426,6 @@ class _BountyMixin:
             "reaped_expired_ids": reaped_ids,
             "added_bounty_ids": added_ids,
             "closed_bounty_ids": closed_ids,
+            "synced_channel_posts": added_posts,
             "blackboard_url": self.github_blob("BLACKBOARD.md"),
         }

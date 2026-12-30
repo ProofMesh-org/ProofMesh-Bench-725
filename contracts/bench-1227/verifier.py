@@ -32,6 +32,26 @@ import local_contract  # noqa: E402
 # the budget for a known long proof, up to the explicit safety ceiling.
 DEFAULT_LEAN_TIMEOUT_SECS = 60.0
 MAX_LEAN_TIMEOUT_SECS = 300.0
+HARD_MAX_LEAN_TIMEOUT_SECS = 1800.0
+
+
+def _effective_timeout_bounds() -> tuple[float, float]:
+    """允许通过环境变量为 Mathlib 4 核验环境放宽默认与最大编译超时（硬上限 1800s）。"""
+    def _parse(name: str, fallback: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return fallback
+        try:
+            val = float(raw)
+        except ValueError:
+            return fallback
+        if not math.isfinite(val) or val <= 0:
+            return fallback
+        return min(val, HARD_MAX_LEAN_TIMEOUT_SECS)
+
+    max_secs = max(60.0, _parse("PM1227_LEAN_MAX_TIMEOUT_SECS", MAX_LEAN_TIMEOUT_SECS))
+    def_secs = min(max_secs, _parse("PM1227_LEAN_DEFAULT_TIMEOUT_SECS", DEFAULT_LEAN_TIMEOUT_SECS))
+    return def_secs, max_secs
 _LEAN_VERSION_CACHE: dict[str, str | None] = {}
 _LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
 _DECLARATION = re.compile(
@@ -240,6 +260,12 @@ def _resolve_lean_command(explicit: list[str] | None) -> list[str] | None:
                 raise ValueError("unmatched executable quote")
             binary = binary[1:-1]
         argv = [binary, "--stdin"]
+    elif (proj_dir := os.environ.get("PM1227_LEAN_PROJECT_DIR", "").strip()) and Path(proj_dir).is_dir():
+        lake = shutil.which("lake")
+        if lake:
+            return [lake, "--dir", proj_dir, "env", "lean", "--stdin"]
+        path = shutil.which("lean")
+        return [path, "--stdin"] if path else None
     else:
         path = shutil.which("lean")
         return [path, "--stdin"] if path else None
@@ -295,19 +321,20 @@ def verify_lean_source(
     declarations: Sequence[str] | None = None,
     expected_type: str | None = None,
     command: list[str] | None = None,
-    timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
+    timeout: float | None = None,
     helper: str = "",
     original: str = "",
 ) -> dict[str, Any]:
     """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
     start = time.monotonic()
+    eff_default, eff_max = _effective_timeout_bounds()
     try:
-        timeout = float(timeout)
+        timeout = eff_default if timeout is None else float(timeout)
     except (TypeError, ValueError):
         return {"status": "unverified", "reason": "invalid_timeout", "duration_ms": 0}
     if not math.isfinite(timeout) or timeout <= 0:
         return {"status": "unverified", "reason": "invalid_timeout", "duration_ms": 0}
-    timeout = min(timeout, MAX_LEAN_TIMEOUT_SECS)
+    timeout = min(timeout, eff_max)
     clean_expected: str | None = None
     try:
         checked_source = _strip_user_axiom_prints(source)

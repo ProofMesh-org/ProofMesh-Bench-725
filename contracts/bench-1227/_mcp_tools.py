@@ -265,6 +265,9 @@ def _call_blackboard_tool(
                 lean_source=args.get("lean_source"),
                 lean_declaration=args.get("lean_declaration"),
                 expected_type=args.get("expected_type"),
+                removed_source=args.get("removed_source"),
+                replacement_source=args.get("replacement_source"),
+                require_irreplaceable=bool(args.get("require_irreplaceable", False)),
                 lean_command=app.lean_command,
                 bounty_action=args.get("bounty_action"),
                 model_id=identity.get("model_id") or args.get("model_id"),
@@ -315,6 +318,38 @@ def _call_blackboard_tool(
             note=str(args.get("note") or ""),
             add_bounties=args.get("add_bounties"),
             close_bounty_ids=args.get("close_bounty_ids"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_routes_overview":
+        res = app._require_blackboard().routes_overview()
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_advise":
+        res = app._require_blackboard().advise_route(
+            str(args["route_id"]),
+            str(args["agent_id"]),
+            str(args["stance"]),
+            str(args["rationale"]),
+            evidence_ref=str(args.get("evidence_ref") or ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_route_decide":
+        res = app._require_blackboard().hq_update_route(
+            str(args["route_id"]),
+            str(args["editor_id"]),
+            weight=args.get("weight"),
+            status=args.get("status"),
+            note=str(args["note"]),
+            title=args.get("title"),
+            summary=args.get("summary"),
+            tags=args.get("tags"),
+            create=bool(args.get("create", False)),
+            clear_alert=bool(args.get("clear_alert", True)),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)

@@ -47,6 +47,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "_blackboard_bounties",
         "_blackboard_common",
         "_blackboard_drafts",
+        "_blackboard_routes",
         "_handoff_drafts",
         "_handoff_payload",
         "_mcp_specs",

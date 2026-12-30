@@ -62,6 +62,7 @@ class GitSyncWorker:
 
     SYNC_PATHS = (
         "BLACKBOARD.md",
+        "blackboard/board.json",
         "blackboard/bounties.json",
         "blackboard/state.json",
         "blackboard/routes_board.json",
