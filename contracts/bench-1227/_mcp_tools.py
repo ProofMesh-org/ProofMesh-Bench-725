@@ -1,0 +1,321 @@
+"""ProofMesh and blackboard handlers. Unhandled names fall through to the server."""
+
+from __future__ import annotations
+
+import json
+import time
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any
+
+import client as pm_bridge
+from handoff import handoff_from_dict, review_pm_handoff
+
+if TYPE_CHECKING:
+    from mcp_server import Research1227App
+
+
+def _mcp_tool_result(payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+        "isError": is_error,
+    }
+
+
+def _call_pm_tool(
+    app: Research1227App,
+    name: str,
+    args: dict[str, Any],
+    t0: float,
+    meta: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if name == "pm1227_pm_list_work":
+        res = app._require_pm().list_work(
+            str(args["project_id"]),
+            claimable=bool(args.get("claimable", False)),
+            limit=int(args.get("limit", 20)),
+            after=args.get("after"),
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_pm_get_work":
+        res = app._require_pm().get_work(
+            str(args["project_id"]),
+            str(args["work_id"]),
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_pm_get_delivery":
+        res = app._require_pm().get_delivery(
+            str(args["project_id"]),
+            str(args["delivery_id"]),
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_pm_create_work":
+        res = app._require_pm().create_work(
+            project_id=str(args["project_id"]),
+            work_id=str(args["work_id"]),
+            bench_id=str(args["bench_id"]),
+            manifest_version=str(args["manifest_version"]),
+            kind=str(args["kind"]),
+            title=str(args["title"]),
+            spec=dict(args["spec"]),
+            source=args.get("source"),
+            sources=args.get("sources"),
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_pm_claim":
+        res = app._require_pm().claim_work(
+            str(args["project_id"]),
+            str(args["work_id"]),
+            work_version=int(args["work_version"]),
+            expected_epoch=int(args["expected_epoch"]),
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_pm_submit_handoff":
+        pm = app._require_pm()
+        entry_id = str(args["entry_id"])
+        # 强制剥离 Agent 自报可信等级，一律作为 draft 提交。
+        handoff = handoff_from_dict(args["handoff"], allow_trusted_state=False)
+        category = args.get("category")
+        # 安全提交顺序：先提交 ProofMesh 成功拿到回执，再落盘 `_drafts/`。
+        # 服务端失败时不生成草稿或正式文档。
+        record = handoff.prepare_pm_delivery(
+            pm,
+            entry_id=entry_id,
+            category=category,
+            project_id=str(args["project_id"]),
+            work_id=str(args["work_id"]),
+            work_version=int(args["work_version"]),
+            lease_epoch=int(args["lease_epoch"]),
+            request_id=str(args["request_id"]),
+        )
+        receipt, saved = handoff.submit_pm_delivery(pm, record, app.kb_v3_root)
+        draft_path = str(saved) if saved is not None else None
+        out = {
+            "ok": True,
+            "entry_id": entry_id,
+            "trust_state": "draft",
+            "draft_path": draft_path,
+            "receipt": receipt,
+        }
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            extra={"entry_id": entry_id, "delivery_kind": handoff.delivery_kind, "trust_state": "draft"},
+            meta=meta,
+        )
+        return _mcp_tool_result(out)
+
+    if name == "pm1227_pm_review":
+        pm = app._require_pm()
+        decision = str(args["decision"])
+        note = str(args["note"])
+        reviewer_id = str(args["reviewer_id"])
+        author_id = str(args["author_id"])
+        for flag in ("statement_false", "sync_knowledge", "refresh_atlas"):
+            if type(args.get(flag, False)) is not bool:
+                raise ValueError(f"{flag} must be boolean")
+        if reviewer_id == author_id:
+            raise pm_bridge.BridgeError("self-review forbidden", error_code="self_review_forbidden")
+        review = {
+            "project_id": str(args["project_id"]),
+            "delivery_id": str(args["delivery_id"]),
+            "version": int(args["version"]),
+            "decision": decision,
+            "note": note,
+            "reviewer_id": reviewer_id,
+            "author_id": author_id,
+            "statement_false": args.get("statement_false", False)
+            or (decision == "needs_revision" and pm_bridge.is_statement_false_note(note)),
+        }
+        entry_id = args.get("entry_id")
+        if args.get("sync_knowledge") and (not entry_id or app.kb_v3_root is None):
+            raise ValueError("sync_knowledge requires entry_id and a configured KB")
+        if entry_id and app.kb_v3_root is not None and not pm.dry_run:
+            # Never pass reviewer's lean_receipt through as verification evidence.
+            out = review_pm_handoff(
+                pm,
+                app.kb_v3_root,
+                str(entry_id),
+                **review,
+                sync_knowledge=args.get("sync_knowledge", False),
+                lean_command=app.lean_command,
+            )
+            if args.get("refresh_atlas") and app.atlas_client is not None:
+                out["atlas_stats"] = app.atlas_client.refresh()
+        else:
+            out = pm.review_delivery(**review)
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(out)
+
+    return None
+
+
+def _call_blackboard_tool(
+    app: Research1227App,
+    name: str,
+    args: dict[str, Any],
+    identity: dict[str, Any],
+    t0: float,
+    meta: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if name == "pm1227_blackboard_overview":
+        res = app._require_blackboard().overview(max_items=int(args.get("max_items", 8)))
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_claim":
+        res = app._require_blackboard().claim_bounty(
+            str(args["bounty_id"]),
+            str(args["agent_id"]),
+            str(args["role"]),
+            ttl_minutes=args.get("ttl_minutes"),
+            can_curate=identity.get("can_curate") is True,
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_renew":
+        res = app._require_blackboard().renew_bounty(
+            args["bounty_id"], args["agent_id"],
+            progress_note=args.get("progress_note", ""),
+            artifact_ref=args.get("artifact_ref", ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_release":
+        res = app._require_blackboard().release_bounty(
+            str(args["bounty_id"]),
+            str(args["actor_id"]),
+            reason=str(args.get("reason") or ""),
+            force=bool(args.get("force", False)),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_list_drafts":
+        res = app._require_blackboard().list_drafts(limit=int(args.get("limit", 30)))
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_review":
+        bb = app._require_blackboard()
+        has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
+        with app._lean_semaphore if has_lean else nullcontext():
+            res = bb.review_draft(
+                str(args["entry_id"]),
+                str(args["reviewer_id"]),
+                str(args["decision"]),
+                args["note"],
+                target_category=args.get("target_category"),
+                refutes_entry_id=args.get("refutes_entry_id"),
+                lean_source=args.get("lean_source"),
+                lean_declaration=args.get("lean_declaration"),
+                lean_command=app.lean_command,
+                bounty_action=args.get("bounty_action"),
+                model_id=identity.get("model_id") or args.get("model_id"),
+                verification_method=args.get("verification_method"),
+                evidence_summary=args.get("evidence_summary"),
+                reviewer_identity=identity,
+                core_route=args.get("core_route", False),
+                counterexample_ref=args.get("counterexample_ref"),
+                lemma_gap=args.get("lemma_gap"),
+            )
+        if args.get("refresh_atlas", True) and res.get("trust_state") != "draft" and app.atlas_client is not None:
+            res["atlas_stats"] = app.atlas_client.refresh()
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_post":
+        res = app._require_blackboard().post_card(
+            entry_id=str(args["entry_id"]),
+            category=str(args["category"]),
+            author_id=str(args["author_id"]),
+            title=args.get("title"),
+            goal=str(args["goal"]),
+            findings=str(args["findings"]),
+            barriers=str(args["barriers"]),
+            assumptions=args.get("assumptions"),
+            evidence=args.get("evidence"),
+            next_steps=args.get("next_steps"),
+            depends_on=args.get("depends_on"),
+            refutes=args.get("refutes"),
+            core_route=args.get("core_route", False),
+            tags=args.get("tags"),
+            bounty_id=args.get("bounty_id"),
+        )
+        app.telemetry.record(
+            tool=name,
+            ok=True,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            extra={"entry_id": str(args.get("entry_id") or ""), "depends_on": list(args.get("depends_on") or [])},
+            meta=meta,
+        )
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_curate":
+        res = app._require_blackboard().curate_digest(
+            editor_id=str(args["editor_id"]),
+            note=str(args.get("note") or ""),
+            add_bounties=args.get("add_bounties"),
+            close_bounty_ids=args.get("close_bounty_ids"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_tools_list":
+        res = app._require_blackboard().list_tools(category=args.get("category"))
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    return None

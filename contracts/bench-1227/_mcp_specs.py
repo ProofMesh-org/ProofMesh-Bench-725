@@ -1,0 +1,363 @@
+"""Core MCP tool schemas and gateway-only calibration schemas."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import calibration
+
+TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "pm1227_atlas_query",
+        "description": "使用 Rust 常驻倒排引擎检索 Lean 声明、kb/v3/ 知识文档与障碍账本（返回四态与严格条件标签）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string"},
+                "conditionality": {"type": "string"},
+                "slot": {"type": "string"},
+                "tag": {"type": "string"},
+                "assumption": {"type": "string"},
+                "primitive_only": {"type": "boolean"},
+                "unconditional_only": {"type": "boolean"},
+                "include_barriers": {"type": "boolean"},
+                "include_drafts": {
+                    "type": "boolean", "default": False,
+                    "description": "仅显式 true 时用剩余名额单列未复核 draft_hits，不计入正式 hits 或检索状态。",
+                },
+                "min_trust": {"type": "string", "enum": ["draft", "reviewed", "verified"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+        },
+    },
+    {
+        "name": "pm1227_atlas_refresh",
+        "description": "增量刷新 pm-atlas 内存索引（跳过 `_drafts/`，原子切换读视图并返回真实端到端耗时）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pm1227_pm_list_work",
+        "description": "查询 ProofMesh v4 项目下的工单列表。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "claimable": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "after": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_get_work",
+        "description": "读取 ProofMesh 工单完整详情（含 spec、source/sources[] 与近期 events）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "work_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "work_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_get_delivery",
+        "description": "读取 ProofMesh 上游交付原文、摘要与复核状态（支持零聊天记录接棒）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "delivery_id"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "delivery_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_create_work",
+        "description": "创建或派生 ProofMesh 工单（支持单来源 source 或最多 64 项 sources[] 多合一，可跨研究台/证明台）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "work_id", "bench_id", "manifest_version", "kind", "title", "spec"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "work_id": {"type": "string"},
+                "bench_id": {"type": "string"},
+                "manifest_version": {"type": "string"},
+                "kind": {"type": "string"},
+                "title": {"type": "string"},
+                "spec": {"type": "object"},
+                "source": {"type": "object"},
+                "sources": {"type": "array", "items": {"type": "object"}},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_claim",
+        "description": "认领 ProofMesh 项目工单租约。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "work_id", "work_version", "expected_epoch"],
+            "properties": {
+                "project_id": {"type": "string"},
+                "work_id": {"type": "string"},
+                "work_version": {"type": "integer"},
+                "expected_epoch": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_submit_handoff",
+        "description": "校验 6 字段交接单（强制 draft），先提交 ProofMesh 成功后落盘 `kb/v3/_drafts/`，等待非作者复核晋级。",
+        "inputSchema": {
+            "type": "object",
+            "required": [
+                "project_id",
+                "work_id",
+                "work_version",
+                "lease_epoch",
+                "request_id",
+                "entry_id",
+                "handoff",
+            ],
+            "properties": {
+                "project_id": {"type": "string"},
+                "work_id": {"type": "string"},
+                "work_version": {"type": "integer"},
+                "lease_epoch": {"type": "integer"},
+                "request_id": {"type": "string"},
+                "entry_id": {"type": "string"},
+                "handoff": {"type": "object"},
+                "category": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_pm_review",
+        "description": "非作者独立复核。只有 Host 已核验且本地按冻结工单重编通过的 Lean 叶子才能晋级 verified。",
+        "inputSchema": {
+            "type": "object",
+            "required": [
+                "project_id",
+                "delivery_id",
+                "version",
+                "decision",
+                "note",
+                "reviewer_id",
+                "author_id",
+            ],
+            "properties": {
+                "project_id": {"type": "string"},
+                "delivery_id": {"type": "string"},
+                "version": {"type": "integer"},
+                "decision": {"type": "string", "enum": ["accepted", "needs_revision"]},
+                "note": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "author_id": {"type": "string"},
+                "model_id": {"type": "string"},
+                "verification_method": {"type": "string"},
+                "evidence_summary": {"type": "string"},
+                "statement_false": {"type": "boolean"},
+                "entry_id": {"type": "string"},
+                "lean_receipt": {"type": "object", "description": "仅兼容旧调用。不会采用调用方自报的核验结果。"},
+                "sync_knowledge": {"type": "boolean"},
+                "refresh_atlas": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_lean_verify",
+        "description": "按需执行 Lean 4.36.0 单文件内核验证；传入 removed_source 时执行三路重放依赖归因。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["source", "declaration"],
+            "properties": {
+                "source": {"type": "string"},
+                "declaration": {"type": "string"},
+                "removed_source": {"type": "string"},
+                "replacement_source": {"type": "string"},
+                "timeout_secs": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_overview",
+        "description": "读取大黑板置顶核心视图（状态统计、开放悬赏、已核验基石、活跃路线、死路墓碑与精确 GitHub 索引链接），不返回长正文。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_claim",
+        "description": "按 explorer/refuter/formalizer/synthesizer 四种生态位异步认领大黑板悬赏任务（带锁防撞单 + 自动回收过期租约）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["bounty_id", "agent_id", "role"],
+            "properties": {
+                "bounty_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "role": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 5, "maximum": 1440},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_renew",
+        "description": "当前认领者凭进度说明或产物引用续租，按原租期滚动延长。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["bounty_id", "agent_id"],
+            "anyOf": [{"required": ["progress_note"]}, {"required": ["artifact_ref"]}],
+            "properties": {
+                "bounty_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "progress_note": {"type": "string"},
+                "artifact_ref": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_release",
+        "description": "认领者主动退单或编辑部强制释放悬赏，使其恢复为 open 状态。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["bounty_id", "actor_id"],
+            "properties": {
+                "bounty_id": {"type": "string"},
+                "actor_id": {"type": "string"},
+                "reason": {"type": "string"},
+                "force": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_list_drafts",
+        "description": "列出独立大仓 `kb/v3/_drafts/` 待审草稿队列摘要（不返回大段正文）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_review",
+        "description": "脱离完整 ProofMesh Host 的纯黑板非作者独立复核（严禁自审；支持 Lean 4.36.0 核验晋级 verified、证伪立墓碑并传播 needs_recheck）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id", "reviewer_id", "decision", "note",
+                         "model_id", "verification_method", "evidence_summary"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["accepted", "needs_revision", "refuted"]},
+                "note": {"type": "string"},
+                "model_id": {"type": "string"},
+                "verification_method": {"type": "string"},
+                "evidence_summary": {"type": "string"},
+                "core_route": {"type": "boolean"},
+                "counterexample_ref": {"type": "string", "description": "可复现反例的脚本或产物引用"},
+                "lemma_gap": {"type": "string", "description": "缺失的具体引理及未满足的前提"},
+                "target_category": {"type": "string"},
+                "refutes_entry_id": {"type": "string"},
+                "lean_source": {"type": "string"},
+                "lean_declaration": {"type": "string"},
+                "bounty_action": {"type": "string", "enum": ["complete", "reopen"]},
+                "refresh_atlas": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_post",
+        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "category": {"type": "string"},
+                "author_id": {"type": "string"},
+                "title": {"type": "string"},
+                "goal": {"type": "string"},
+                "findings": {"type": "string"},
+                "barriers": {"type": "string"},
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "next_steps": {"type": "array", "items": {"type": "string"}},
+                "depends_on": {"type": "array", "items": {"type": "string"}},
+                "refutes": {"type": "array", "items": {"type": "string"}},
+                "core_route": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "bounty_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_curate",
+        "description": "轻量编辑部周期性“擦黑板”：回收过期租约、增删悬赏、汇总最新正式卡片并刷新置顶 `BLACKBOARD.md`。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["editor_id"],
+            "properties": {
+                "editor_id": {"type": "string"},
+                "note": {"type": "string"},
+                "add_bounties": {"type": "array", "items": {"type": "object"},
+                                 "description": "每项含 id、title、role，可选 task_type 指定短租或长租任务类型"},
+                "close_bounty_ids": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "pm1227_tools_list",
+        "description": "列出独立大仓第三方风格工具注册表（`tools/registry.json`）及 GitHub 源码索引链接。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_extensions_list",
+        "description": "查看当前已加载的拓展模块、动态注册的 `ext_*` 工具、加载错误及启用说明。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pm1227_list_variant_subgoals",
+        "description": "列出预冻结的有限域变体、输入域和客观判据。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pm1227_verify_variant_submission",
+        "description": "按题目顺序核对整数数组，仅返回 passed，不变更知识库或信任状态。",
+        "inputSchema": {
+            "type": "object", "required": ["variant_id", "answer"],
+            "properties": {"variant_id": {"type": "string"},
+                           "answer": {"type": "array", "items": {"type": "integer"}}},
+        },
+    },
+]
+
+_CALIBRATION_SPECS = [
+    {
+        "name": calibration.GET_CHALLENGE,
+        "description": "领取或重读当前账号的复核校准题。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": calibration.SUBMIT_REVIEW,
+        "description": "提交校准复核。同一账号最多三次，通过后仅获复核权。",
+        "inputSchema": {
+            "type": "object", "required": list(calibration.REVIEW_FIELDS), "additionalProperties": False,
+            "properties": {
+                **{key: {"type": "string"} for key in calibration.REVIEW_FIELDS if key != "defect_tags"},
+                "defect_tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1},
+            },
+        },
+    },
+]

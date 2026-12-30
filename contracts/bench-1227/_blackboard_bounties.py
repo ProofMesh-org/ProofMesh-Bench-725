@@ -1,0 +1,369 @@
+"""Bounty leases, review transitions and editorial digest publication."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from typing import Any
+
+from _blackboard_common import (
+    VALID_PRIORITIES, VALID_ROLES, _atomic_write_json, _atomic_write_text, _cross_platform_lock,
+    _format_iso, _is_bounty_expired, _lease_minutes, _parse_iso, _reap_expired_bounties,
+    _requires_double_review, _safe_id, _task_type,
+)
+
+
+class _BountyMixin:
+    def _linked_bounty(self, bounty_id: str | None) -> dict[str, Any] | None:
+        if not bounty_id:
+            return None
+        # The file is atomically replaced. Recheck the generation under lock before any transition.
+        doc = self._read_json(self._bounties_path(), {})
+        return next((b for b in doc.get("bounties", []) if b.get("id") == bounty_id), None)
+
+    def _update_bounty_after_review(
+        self, bounty_id: str, action: str, actor_id: str, generation: int | None,
+        claim_status: str | None,
+    ) -> dict[str, Any] | None:
+        if action not in ("complete", "reopen"):
+            raise ValueError(f"非法 bounty_action：{action!r}，可选 ('complete', 'reopen')")
+        bp = self._bounties_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+            bounties = list(doc.get("bounties") or [])
+            target = next((b for b in bounties if b.get("id") == bounty_id), None)
+            if target is None or generation is None or target.get("claim_generation", 0) != generation:
+                return None
+            # Even generation zero can represent a pre-#128 lease. Release/reaping
+            # preserves the generation, so only an explicit open snapshot proves eligibility.
+            if claim_status is None:
+                claim_status = "claimed"
+            if target.get("status") != claim_status:
+                return None
+            if target.get("status") not in ("claimed", "open") or _is_bounty_expired(target, self._now_utc()):
+                return None
+            now = self._now_iso()
+            if action == "complete":
+                target["status"] = "completed"
+                target["completed_at"] = now
+                target["completed_by"] = actor_id
+                target["lease_expires_at"] = None
+            else:
+                target["status"] = "open"
+                target["claimed_by"] = None
+                target["claimed_role"] = None
+                target["claimed_at"] = None
+                target["lease_expires_at"] = None
+                target["reopened_at"] = now
+            doc["updated_at"] = now
+            doc["bounties"] = bounties
+            _atomic_write_json(bp, doc)
+            return dict(target)
+
+    def claim_bounty(
+        self,
+        bounty_id: str,
+        agent_id: str,
+        role: str,
+        *,
+        ttl_minutes: int | None = None,
+        can_curate: bool = False,
+    ) -> dict[str, Any]:
+        """按 4 种生态位异步认领悬赏（带锁防撞单 + 自动回收过期租约）。"""
+        bid = _safe_id(bounty_id, "bounty_id")
+        aid = _safe_id(agent_id, "agent_id")
+        r = str(role or "").strip().lower()
+        if r not in VALID_ROLES:
+            raise ValueError(f"非法生态位角色：{r!r}，可选 {VALID_ROLES}")
+        bp = self._bounties_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+            bounties = list(doc.get("bounties") or [])
+            now_dt = self._now_utc()
+            reaped = _reap_expired_bounties(bounties, now_dt)
+            target = next((b for b in bounties if b.get("id") == bid), None)
+            if target is None:
+                if reaped:
+                    doc["updated_at"] = _format_iso(now_dt)
+                    doc["bounties"] = bounties
+                    _atomic_write_json(bp, doc)
+                raise KeyError(f"悬赏不存在：{bid}")
+            if target.get("status") != "open":
+                if reaped:
+                    doc["updated_at"] = _format_iso(now_dt)
+                    doc["bounties"] = bounties
+                    _atomic_write_json(bp, doc)
+                raise RuntimeError(
+                    f"悬赏 {bid} 已被认领或关闭（status={target.get('status')}, claimed_by={target.get('claimed_by')}）"
+                )
+            now_str = _format_iso(now_dt)
+            tier = _lease_minutes(target)
+            ttl = _lease_minutes(target, ttl_minutes) if ttl_minutes is not None else tier
+            if not can_curate:
+                ttl = min(ttl, tier)
+            target["claim_generation"] = target.get("claim_generation", 0) + 1
+            target["lease_ttl_minutes"] = ttl
+            target["lease_max_until"] = _format_iso(now_dt + timedelta(minutes=max(3 * tier, ttl)))
+            target.pop("last_heartbeat", None)
+            exp_str = _format_iso(now_dt + timedelta(minutes=ttl))
+            target["status"] = "claimed"
+            target["claimed_by"] = aid
+            target["claimed_role"] = r
+            target["claimed_at"] = now_str
+            target["lease_expires_at"] = exp_str
+            doc["updated_at"] = now_str
+            doc["bounties"] = bounties
+            _atomic_write_json(bp, doc)
+        return {
+            "ok": True,
+            "bounty": target,
+            "reaped_expired_ids": reaped,
+            "bounties_url": self.github_blob("blackboard/bounties.json"),
+        }
+
+    def renew_bounty(
+        self,
+        bounty_id: str,
+        agent_id: str,
+        *,
+        progress_note: str = "",
+        artifact_ref: str = "",
+    ) -> dict[str, Any]:
+        """仅允许当前租户凭进展续租。窗口从本次心跳起算，不叠加剩余时间。"""
+        bid = _safe_id(bounty_id, "bounty_id")
+        aid = _safe_id(agent_id, "agent_id")
+        if not isinstance(progress_note, str) or not isinstance(artifact_ref, str):
+            raise ValueError("progress_note 与 artifact_ref 必须为字符串")
+        if not (progress_note.strip() or artifact_ref.strip()):
+            raise ValueError("续租必须提供 progress_note 或 artifact_ref")
+        bp = self._bounties_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {})
+            target = next((b for b in doc.get("bounties", []) if b.get("id") == bid), None)
+            if target is None:
+                raise KeyError(f"悬赏不存在：{bid}")
+            now = self._now_utc()
+            expiry = _parse_iso(target.get("lease_expires_at"))
+            if target.get("status") != "claimed" or expiry is None or expiry <= now:
+                raise RuntimeError(f"悬赏 {bid} 无有效租约")
+            if target.get("claimed_by") != aid:
+                raise PermissionError(f"仅当前认领者可续租悬赏 {bid}")
+            horizon = _parse_iso(target.get("lease_max_until"))
+            if horizon is None:  # Pre-upgrade claims did not persist the tier ceiling.
+                start = _parse_iso(target.get("claimed_at"))
+                if start is None:
+                    raise RuntimeError("缺少租约起始时间")
+                horizon = start + timedelta(minutes=3 * _lease_minutes(target))
+            if now >= horizon:
+                raise RuntimeError("已达到累计租期上限")
+            ttl = _lease_minutes(target, target.get("lease_ttl_minutes"))
+            target["lease_expires_at"] = _format_iso(min(horizon, max(expiry, now + timedelta(minutes=ttl))))
+            target["last_heartbeat"] = {
+                "at": _format_iso(now),
+                "progress_note": progress_note.strip()[:500],
+                "artifact_ref": artifact_ref.strip()[:500],
+            }
+            doc["updated_at"] = _format_iso(now)
+            _atomic_write_json(bp, doc)
+        return {"ok": True, "bounty": target, "bounties_url": self.github_blob("blackboard/bounties.json")}
+
+    def release_bounty(
+        self,
+        bounty_id: str,
+        actor_id: str,
+        *,
+        reason: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """主动退单或由编辑部强制释放悬赏，使其回到 `open` 状态。"""
+        bid = _safe_id(bounty_id, "bounty_id")
+        aid = _safe_id(actor_id, "actor_id")
+        bp = self._bounties_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+            bounties = list(doc.get("bounties") or [])
+            target = next((b for b in bounties if b.get("id") == bid), None)
+            if target is None:
+                raise KeyError(f"悬赏不存在：{bid}")
+            if target.get("status") != "claimed":
+                raise RuntimeError(f"悬赏 {bid} 当前并非 claimed 状态（status={target.get('status')}）")
+            owner = target.get("claimed_by")
+            if not force and owner != aid:
+                raise PermissionError(f"仅认领者 {owner} 或编辑部（force=True）可释放悬赏 {bid}")
+            now_str = self._now_iso()
+            target["status"] = "open"
+            target["last_released_by"] = aid
+            target["release_reason"] = str(reason or "").strip()[:300]
+            target["released_at"] = now_str
+            target["claimed_by"] = None
+            target["claimed_role"] = None
+            target["claimed_at"] = None
+            target["lease_expires_at"] = None
+            doc["updated_at"] = now_str
+            doc["bounties"] = bounties
+            _atomic_write_json(bp, doc)
+        return {
+            "ok": True,
+            "bounty": target,
+            "bounties_url": self.github_blob("blackboard/bounties.json"),
+        }
+
+    def curate_digest(
+        self,
+        *,
+        editor_id: str,
+        note: str = "",
+        add_bounties: list[dict[str, Any]] | None = None,
+        close_bounty_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """轻量编辑部周期性“擦黑板”：回收过期租约、增删悬赏、刷新 `BLACKBOARD.md` 与 `state.json`。"""
+        eid = _safe_id(editor_id, "editor_id")
+        reaped_ids: list[str] = []
+        added_ids: list[str] = []
+        closed_ids: list[str] = []
+        with _cross_platform_lock(self.root / "blackboard" / ".curate.lock"):
+            now_dt = self._now_utc()
+            now = _format_iso(now_dt)
+
+            bp = self._bounties_path()
+            with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+                b_doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+                bounties = list(b_doc.get("bounties") or [])
+                bounties_dirty = False
+
+                reaped_ids = _reap_expired_bounties(bounties, now_dt)
+                if reaped_ids:
+                    bounties_dirty = True
+
+                for cid in close_bounty_ids or []:
+                    safe_cid = _safe_id(str(cid), "bounty_id")
+                    for b in bounties:
+                        if b.get("id") == safe_cid and b.get("status") != "closed":
+                            b["status"] = "closed"
+                            b["closed_at"] = now
+                            b["closed_by"] = eid
+                            b["lease_expires_at"] = None
+                            closed_ids.append(safe_cid)
+                            bounties_dirty = True
+
+                existing_ids = {str(b.get("id")) for b in bounties}
+                for item in add_bounties or []:
+                    if not isinstance(item, dict):
+                        raise ValueError("add_bounties 条目必须是 dict")
+                    bid = _safe_id(str(item.get("id") or ""), "bounty.id")
+                    if bid in existing_ids:
+                        raise ValueError(f"悬赏 id 已存在：{bid}")
+                    role = str(item.get("role") or "").strip().lower()
+                    if role not in VALID_ROLES:
+                        raise ValueError(f"悬赏 {bid} 角色非法：{role!r}，可选 {VALID_ROLES}")
+                    title = str(item.get("title") or "").strip()
+                    if not title:
+                        raise ValueError(f"悬赏 {bid} 缺少 title")
+                    priority = str(item.get("priority") or "P1").strip().upper()
+                    if priority not in VALID_PRIORITIES:
+                        raise ValueError(f"悬赏 {bid} 优先级非法：{priority!r}，可选 {VALID_PRIORITIES}")
+                    bounties.append(
+                        {
+                            "id": bid,
+                            "title": title[:160],
+                            "role": role,
+                            "task_type": _task_type(item),
+                            "requires_double_review": _requires_double_review(item),
+                            "claim_generation": 0,
+                            "priority": priority,
+                            "status": "open",
+                            "claimed_by": None,
+                            "claimed_role": None,
+                            "claimed_at": None,
+                            "lease_expires_at": None,
+                            "created_at": now,
+                            "created_by": eid,
+                        }
+                    )
+                    existing_ids.add(bid)
+                    added_ids.append(bid)
+                    bounties_dirty = True
+
+                if bounties_dirty:
+                    b_doc["updated_at"] = now
+                    b_doc["bounties"] = bounties
+                    _atomic_write_json(bp, b_doc)
+
+            by_cat, counts = self._scan_formal_cards()
+            draft_cnt = self._draft_count()
+            total_cards = sum(len(v) for v in by_cat.values())
+
+            def fmt_links(items: list[dict[str, Any]], limit: int = 8) -> str:
+                if not items:
+                    return "- （暂无条目）"
+                lines = [
+                    f"- [`{x['entry_id']}`]({x['github_url']}) · `{x['trust_state']}`"
+                    f"{' · ⚠待复核' if x.get('needs_recheck') else ''} — {x['title']}"
+                    for x in items[:limit]
+                ]
+                if len(items) > limit:
+                    lines.append(f"- ...共 `{len(items)}` 条，请见对应 GitHub 目录")
+                return "\n".join(lines)
+
+            b_rows = [
+                f"| `{b.get('id')}` | `{b.get('role')}` | {b.get('priority', '-')} | {b.get('title', '')} | {b.get('claimed_by') or '待认领'} |"
+                for b in bounties
+                if b.get("status") in ("open", "claimed")
+            ]
+            bounty_table = "\n".join(b_rows) if b_rows else "| （暂无开放悬赏） | - | - | - | - |"
+            note_line = f"\n- **本轮修剪备注**：{note.strip()}" if note.strip() else ""
+
+            md = (
+                "# ProofMesh 725-1221 · 科研大黑板（置顶一页总览）\n\n"
+                "> 只保留核心状态、活跃路线、悬赏缺口与死路墓碑；详情一律通过 GitHub 索引链接按需读取。\n\n"
+                f"- **独立知识大仓**：[{self.github_url}]({self.github_url})\n"
+                f"- **正式卡片数**：`{total_cards}`（待复核草稿：`{draft_cnt}`，状态分布：`{json.dumps(counts, ensure_ascii=False)}`）\n"
+                f"- **最近修剪**：`{now}`（`{eid}`）{note_line}\n"
+                f"- **草稿门卫**：所有未复核提交强制写入 [`kb/v3/_drafts/`]({self.github_tree('kb/v3/_drafts')})，禁止混入基石。\n"
+                f"- **轻量主持人（编辑部）协议**：[`blackboard/MODERATOR_PROTOCOL.md`]({self.github_blob('blackboard/MODERATOR_PROTOCOL.md')})\n\n"
+                "---\n\n"
+                "## 一、悬赏看板（Open / Claimed Bounties）\n\n"
+                "| ID | 生态位 | 优先级 | 任务摘要 | 认领人 |\n"
+                "| --- | --- | --- | --- | --- |\n"
+                f"{bounty_table}\n\n"
+                "机读表："
+                f"[`blackboard/bounties.json`]({self.github_blob('blackboard/bounties.json')})\n\n"
+                "## 二、已核验基石（Lemmas）\n\n"
+                f"{fmt_links(by_cat['lemmas'])}\n\n"
+                f"目录：[`kb/v3/lemmas/`]({self.github_tree('kb/v3/lemmas')})\n\n"
+                "## 三、活跃主路线（Routes）\n\n"
+                f"{fmt_links(by_cat['routes'])}\n\n"
+                f"目录：[`kb/v3/routes/`]({self.github_tree('kb/v3/routes')})\n\n"
+                "## 四、死路墓碑区（Barriers / Counterexamples）\n\n"
+                f"{fmt_links(by_cat['barriers'] + by_cat['counterexamples'])}\n\n"
+                f"目录：[`kb/v3/barriers/`]({self.github_tree('kb/v3/barriers')}) · "
+                f"[`kb/v3/counterexamples/`]({self.github_tree('kb/v3/counterexamples')})\n\n"
+                "## 五、工具库入口\n\n"
+                f"- [`tools/registry.json`]({self.github_blob('tools/registry.json')}) · "
+                f"[`tools/README.md`]({self.github_blob('tools/README.md')})\n"
+            )
+            _atomic_write_text(self.root / "BLACKBOARD.md", md)
+
+            state = self._read_json(self._state_path(), {"schema_version": 1})
+            state.update(
+                repo_url=self.github_url,
+                default_branch=self.github_ref,
+                last_curated_at=now,
+                last_curator=eid,
+                total_cards=total_cards,
+                draft_queue_count=draft_cnt,
+                trust_state_counts=counts,
+            )
+            _atomic_write_json(self._state_path(), state)
+
+        return {
+            "ok": True,
+            "curated_at": now,
+            "curator": eid,
+            "total_formal_cards": total_cards,
+            "draft_queue_count": draft_cnt,
+            "reaped_expired_ids": reaped_ids,
+            "added_bounty_ids": added_ids,
+            "closed_bounty_ids": closed_ids,
+            "blackboard_url": self.github_blob("BLACKBOARD.md"),
+        }
