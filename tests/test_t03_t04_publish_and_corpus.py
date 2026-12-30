@@ -20,6 +20,7 @@ if str(BENCH_DIR) not in sys.path:
 
 from _gateway_sync import GitSyncWorker, is_forbidden_sync_path  # noqa: E402
 from blackboard import BlackboardStore  # noqa: E402
+from handoff import KB_CATEGORIES  # noqa: E402
 
 KB_SEED_CANDIDATES = (
     REPO_ROOT / "external_kb",
@@ -159,6 +160,7 @@ class T04CanonicalPromotionAndAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             kb_copy = Path(td) / "kb-repo"
             shutil.copytree(kb_src / "kb" / "v3", kb_copy / "kb" / "v3")
+            baseline_docs = sum(len(list((kb_copy / "kb" / "v3" / cat).glob("*.json"))) for cat in KB_CATEGORIES)
             store = BlackboardStore(kb_copy)
             # 确认 seed 清单中存在至少一条 verified 无条件引理和一条路线/猜想。
             seeds = (kb_copy / "kb" / "v3" / "seed-v1.txt").read_text(encoding="utf-8").splitlines()
@@ -258,7 +260,8 @@ class T04CanonicalPromotionAndAuditTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"audit_corpus failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
             summary = json.loads(proc.stdout)
-            self.assertEqual(summary["documents"], 55 + 6)
+            self.assertGreaterEqual(baseline_docs, 55)
+            self.assertEqual(summary["documents"], baseline_docs + 6)
             self.assertIn("t04-ce-1", summary["invalidated_by"]["t04-route-1"])
             self.assertIn("t04-barrier-1", summary["invalidated_by"]["t04-barrier-1"])
 
