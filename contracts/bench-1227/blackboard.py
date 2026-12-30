@@ -467,11 +467,11 @@ class BlackboardStore:
             target = next((b for b in bounties if b.get("id") == bounty_id), None)
             if target is None or generation is None or target.get("claim_generation", 0) != generation:
                 return None
-            # Reaping/releasing returns a claim to open without incrementing its generation.
-            # Older drafts with a positive generation cannot prove they were posted after release.
-            if claim_status is None and generation > 0:
+            # Even generation zero can represent a pre-#128 lease. Release/reaping
+            # preserves the generation, so only an explicit open snapshot proves eligibility.
+            if claim_status is None:
                 claim_status = "claimed"
-            if claim_status is not None and target.get("status") != claim_status:
+            if target.get("status") != claim_status:
                 return None
             if target.get("status") not in ("claimed", "open") or _is_bounty_expired(target, _now_utc()):
                 return None

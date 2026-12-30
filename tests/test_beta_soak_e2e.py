@@ -83,8 +83,9 @@ class BetaSoakTests(unittest.TestCase):
     def request(self, path, body=None, status=200, **headers):
         conn = HTTPConnection(*self.gateway.server_address, timeout=5)
         try:
-            conn.request("GET" if body is None else "POST", path,
-                         None if body is None else json.dumps(body),
+            if body is not None and not isinstance(body, bytes):
+                body = json.dumps(body)
+            conn.request("GET" if body is None else "POST", path, body,
                          {"Content-Type": "application/json", "Connection": "close", **headers})
             response = conn.getresponse()
             raw = response.read().decode("utf-8")
@@ -199,6 +200,41 @@ class BetaSoakTests(unittest.TestCase):
                 renew_at(minute, "long")
         self.check_log()
 
+    def test_generation_zero_drafts_after_upgrade(self):
+        # Pre-#128 claims had no generation. #128 then saved 0 without a status.
+        path = self.repo / "blackboard/bounties.json"
+        bids = ("legacy-release", "legacy-expiry")
+        claims = [dict(id=bid, title=bid, role="explorer", status="claimed", claimed_by="worker-1",
+                       claimed_role="explorer", claimed_at="2030-01-01T00:00:00Z",
+                       lease_expires_at="2030-01-01T00:30:00Z") for bid in bids]
+        path.write_text(json.dumps({"schema_version": 1, "bounties": claims}), encoding="utf-8")
+        start = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        with patch("blackboard._now_utc", return_value=start) as clock:
+            for bid in bids:
+                draft = self.repo / self.post("worker-1", bid, bid)["path"]
+                card = json.loads(draft.read_text(encoding="utf-8"))
+                self.assertEqual(card["claim_generation"], 0)
+                self.assertEqual(card.pop("claim_status"), "claimed")
+                draft.write_text(json.dumps(card), encoding="utf-8")
+
+            clock.return_value = start + timedelta(minutes=1)
+            self.rpc("worker-1", BOARD + "release", bounty_id=bids[0])
+            clock.return_value = start + timedelta(minutes=30)
+            self.assertEqual(self.rpc("editor", BOARD + "curate")["reaped_expired_ids"], [bids[1]])
+            for bid in bids:
+                with self.subTest(bounty=bid):
+                    before = path.read_bytes()
+                    stale = self.review("worker-0", bid, bounty_action="complete")
+                    self.assertEqual(stale["trust_state"], "reviewed")
+                    self.assertIsNone(stale["bounty_updated"])
+                    self.assertEqual(path.read_bytes(), before)
+                    opened = self.request("/api/blackboard")["overview"]["open_bounties"]
+                    self.assertIn(bid, [b["id"] for b in opened])
+                    self.post("worker-1", "fresh-" + bid, bid)
+                    fresh = self.review("worker-0", "fresh-" + bid, bounty_action="complete")
+                    self.assertEqual(fresh["bounty_updated"]["status"], "completed")
+        self.check_log()
+
     def register(self, i):
         agent = f"beta-{i}"
         data = self.request("/register", {"agent_id": agent, "passkey": "invite"}, 201,
@@ -214,16 +250,24 @@ class BetaSoakTests(unittest.TestCase):
             self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o777, 0o600)
             return json.load(stream)
 
+    def test_malformed_credentials_before_rate_limiting(self):
+        self.assertEqual(self.request("/mcp", {}, 401, Authorization="Bearer café")["error"], "unauthorized")
+        for passkey in ("错误", "\ud800"):
+            with self.subTest(passkey=passkey):
+                body = {"agent_id": "candidate", "passkey": passkey}
+                self.assertEqual(self.request("/register", body, 403)["error"], "invalid_join_passkey")
+        invalid_utf8 = b'{"agent_id":"candidate","passkey":"\xff"}'
+        self.assertEqual(self.request("/register", invalid_utf8, 400)["error"], "invalid_json")
+
     def test_registration_calibration_channels_and_retrieval(self):
         def join(i):
             self.assertIn("POST /register", self.request("/join.md"))
             if i < 10:
                 return self.register(i)
             # Same peer, one window. Even bad invitations must consume the budget.
-            return self.request("/register", {"agent_id": f"extra-{i}", "passkey": "错误" if i % 2 else "\ud800"},
+            return self.request("/register", {"agent_id": f"extra-{i}", "passkey": "wrong"},
                                 (403, 429))["error"]
 
-        self.assertEqual(self.request("/mcp", {}, 401, Authorization="Bearer café")["error"], "unauthorized")
         joined = self.wave(join, range(AGENTS))
         self.assertCountEqual(joined[10:], ["invalid_join_passkey"] * 5 + ["registration_rate_limited"] * 5)
         early = joined[:10]
