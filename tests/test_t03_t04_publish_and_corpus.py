@@ -1,0 +1,281 @@
+"""T03 (publish whitelist & retryable push) and T04 (canonical promotion & audit_corpus)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BENCH_DIR = REPO_ROOT / "contracts" / "bench-1227"
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+from _gateway_sync import GitSyncWorker, is_forbidden_sync_path  # noqa: E402
+from blackboard import BlackboardStore  # noqa: E402
+
+KB_SEED_CANDIDATES = (
+    REPO_ROOT / "external_kb",
+    REPO_ROOT.parent / "ProofMesh-KB-725-1227",
+)
+
+
+def _find_kb_repo() -> Path | None:
+    env_dir = os.environ.get("PM1227_KB_REPO_DIR", "").strip()
+    if env_dir and (Path(env_dir) / "kb" / "v3" / "tools" / "audit_corpus.py").is_file():
+        return Path(env_dir)
+    for cand in KB_SEED_CANDIDATES:
+        if (cand / "kb" / "v3" / "tools" / "audit_corpus.py").is_file():
+            return cand
+    return None
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=str(cwd), text=True, capture_output=True, check=False)
+
+
+def _init_repo_with_remote(base: Path) -> tuple[Path, Path]:
+    remote = base / "remote.git"
+    work = base / "work"
+    remote.mkdir()
+    work.mkdir()
+    assert _git(remote, "init", "--bare", "--initial-branch=main").returncode == 0
+    assert _git(work, "init", "--initial-branch=main").returncode == 0
+    assert _git(work, "config", "user.name", "TestBot").returncode == 0
+    assert _git(work, "config", "user.email", "test@example.invalid").returncode == 0
+    assert _git(work, "remote", "add", "origin", str(remote)).returncode == 0
+    (work / "BLACKBOARD.md").write_text("# Initial\n", encoding="utf-8")
+    assert _git(work, "add", "BLACKBOARD.md").returncode == 0
+    assert _git(work, "commit", "-m", "init").returncode == 0
+    assert _git(work, "push", "-u", "origin", "main").returncode == 0
+    return work, remote
+
+
+def _stub_lean_verify(source: str, declaration: str, lean_command=None, *, expected_type=None) -> dict:
+    del lean_command
+    axioms = ["propext", "Quot.sound"]
+    decl = declaration.strip()
+    return {
+        "status": "kernel_checked",
+        "exit_code": 0,
+        "declaration": decl,
+        "axioms": axioms,
+        "stdout": f"'{decl}' depends on axioms: [{', '.join(axioms)}]",
+        "stderr": "",
+        "target_matched": bool(expected_type),
+        "lean_version": "4.36.0",
+    }
+
+
+class T03PublishIsolationTests(unittest.TestCase):
+    def test_forbidden_paths_excluded_and_pre_staged_rejected(self) -> None:
+        self.assertTrue(is_forbidden_sync_path("kb/v3/_drafts/a.json"))
+        self.assertTrue(is_forbidden_sync_path("kb/v3/_drafts/.drafts.lock"))
+        self.assertTrue(is_forbidden_sync_path("blackboard/channels/finding.jsonl"))
+        self.assertTrue(is_forbidden_sync_path("kb/v3/handoffs/x.json.tmp"))
+        self.assertFalse(is_forbidden_sync_path("kb/v3/handoffs/x.json"))
+        self.assertFalse(is_forbidden_sync_path("blackboard/bounties.json"))
+
+        with tempfile.TemporaryDirectory() as td:
+            work, _remote = _init_repo_with_remote(Path(td))
+            (work / "kb" / "v3" / "_drafts").mkdir(parents=True)
+            (work / "kb" / "v3" / "_drafts" / "secret-draft.json").write_text('{"x":1}\n', encoding="utf-8")
+            (work / "kb" / "v3" / "_drafts" / ".drafts.lock").write_text("", encoding="utf-8")
+            (work / "blackboard" / "channels").mkdir(parents=True)
+            (work / "blackboard" / "channels" / "finding.jsonl").write_text('{"p":1}\n', encoding="utf-8")
+            (work / "kb" / "v3" / "handoffs").mkdir(parents=True)
+            (work / "kb" / "v3" / "handoffs" / "leftover.tmp").write_text("tmp", encoding="utf-8")
+            (work / "BLACKBOARD.md").write_text("# Updated\n", encoding="utf-8")
+
+            worker = GitSyncWorker(work, writer_lock=threading.RLock(), branch="main", auto_push=True)
+            st = worker.sync_once()
+            self.assertIsNone(st["last_error"])
+            self.assertFalse(st["pending_dirty"])
+            self.assertEqual(st["remote_ahead"], 0)
+            committed = _git(work, "show", "--name-only", "--pretty=format:", "HEAD").stdout.splitlines()
+            self.assertEqual([x for x in committed if x.strip()], ["BLACKBOARD.md"])
+
+            # 强制预暂存草稿文件，sync_once 必须拒绝并 reset。
+            assert _git(work, "add", "-f", "kb/v3/_drafts/secret-draft.json").returncode == 0
+            (work / "BLACKBOARD.md").write_text("# Updated 2\n", encoding="utf-8")
+            st2 = worker.sync_once()
+            self.assertTrue(st2["pending_dirty"])
+            self.assertIn("forbidden_staged_path", st2["last_error"] or "")
+            cached = _git(work, "diff", "--cached", "--name-only").stdout.strip()
+            self.assertEqual(cached, "")
+
+    def test_failed_push_retries_without_new_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work, remote = _init_repo_with_remote(Path(td))
+            bad_remote = Path(td) / "missing.git"
+            assert _git(work, "remote", "set-url", "origin", str(bad_remote)).returncode == 0
+            (work / "BLACKBOARD.md").write_text("# Offline change\n", encoding="utf-8")
+
+            worker = GitSyncWorker(work, writer_lock=threading.RLock(), branch="main", auto_push=True)
+            st1 = worker.sync_once()
+            self.assertTrue(st1["pending_dirty"])
+            self.assertIn("git_push_failed", st1["last_error"] or "")
+            self.assertGreaterEqual(st1["remote_ahead"], 1)
+            local_head = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+            # 恢复远端且不再写入任何文件，直接 sync_once 必须补推追平。
+            assert _git(work, "remote", "set-url", "origin", str(remote)).returncode == 0
+            st2 = worker.sync_once()
+            self.assertIsNone(st2["last_error"])
+            self.assertFalse(st2["pending_dirty"])
+            self.assertEqual(st2["remote_ahead"], 0)
+            self.assertEqual(st2["last_pushed_commit"], local_head)
+            remote_head = _git(remote, "rev-parse", "refs/heads/main").stdout.strip()
+            self.assertEqual(remote_head, local_head)
+
+    def test_audit_corpus_gate_blocks_invalid_card(self) -> None:
+        kb_src = _find_kb_repo()
+        if kb_src is None:
+            self.skipTest("ProofMesh-KB-725-1227 checkout not available locally")
+        with tempfile.TemporaryDirectory() as td:
+            work, _remote = _init_repo_with_remote(Path(td))
+            shutil.copytree(kb_src / "kb" / "v3", work / "kb" / "v3")
+            # 写入一条损坏的正式卡片，必须触发 audit_corpus_failed 阻断提交。
+            (work / "kb" / "v3" / "handoffs" / "bad-card.json").write_text('{"bad": true}\n', encoding="utf-8")
+            worker = GitSyncWorker(work, writer_lock=threading.RLock(), branch="main", auto_push=False)
+            st = worker.sync_once()
+            self.assertTrue(st["pending_dirty"])
+            self.assertIn("audit_corpus_failed", st["last_error"] or "")
+
+
+class T04CanonicalPromotionAndAuditTests(unittest.TestCase):
+    def test_six_promoted_card_types_pass_real_audit_corpus(self) -> None:
+        kb_src = _find_kb_repo()
+        if kb_src is None:
+            self.skipTest("ProofMesh-KB-725-1227 checkout not available locally")
+
+        with tempfile.TemporaryDirectory() as td:
+            kb_copy = Path(td) / "kb-repo"
+            shutil.copytree(kb_src / "kb" / "v3", kb_copy / "kb" / "v3")
+            store = BlackboardStore(kb_copy)
+            # 确认 seed 清单中存在至少一条 verified 无条件引理和一条路线/猜想。
+            seeds = (kb_copy / "kb" / "v3" / "seed-v1.txt").read_text(encoding="utf-8").splitlines()
+            first_lemma = next(Path(p).stem for p in seeds if p.startswith("lemmas/"))
+
+            # 1. handoffs (reviewed)
+            store.post_card(
+                entry_id="t04-handoff-1", category="handoffs", author_id="alice",
+                goal="Test canonical handoff promotion", findings="Findings summary",
+                barriers="No further blocker", evidence=["log:t04-1"], next_steps=["Review next"],
+            )
+            store.review_draft(
+                "t04-handoff-1", "bob", "accepted", "Checked handoff fields",
+                model_id="claude-opus", verification_method="analytic_check", evidence_summary="Verified against source",
+            )
+
+            # 2. routes (reviewed, depends_on existing seed)
+            store.post_card(
+                entry_id="t04-route-1", category="routes", author_id="alice",
+                goal="Test route promotion", findings="Uses existing seed lemma",
+                barriers="Needs sharper error bound", depends_on=[first_lemma],
+                evidence=["log:t04-2"], next_steps=["Test numerically"],
+            )
+            store.review_draft(
+                "t04-route-1", "bob", "accepted", "Route dependency exists",
+                model_id="claude-opus", verification_method="analytic_check", evidence_summary="Checked seed dependency",
+            )
+
+            # 3. tools (reviewed)
+            store.post_card(
+                entry_id="t04-tool-1", category="tools", author_id="alice",
+                goal="Test tool promotion", findings="Reusable diagnostic spec",
+                barriers="Prototype only", evidence=["log:t04-3"], next_steps=["Benchmark on N=1e6"],
+            )
+            store.review_draft(
+                "t04-tool-1", "bob", "accepted", "Tool card valid",
+                model_id="claude-opus", verification_method="analytic_check", evidence_summary="Checked tool contract",
+            )
+
+            # 4. barriers (self-false refuted, no refutes targets)
+            store.post_card(
+                entry_id="t04-barrier-1", category="barriers", author_id="alice",
+                goal="Claim proved false", findings="Over-strong bound",
+                barriers="Counterexample exists", evidence=["log:t04-4"], next_steps=["Record tombstone"],
+            )
+            store.review_draft(
+                "t04-barrier-1", "bob", "refuted", "Direct counterexample disproves card",
+                model_id="claude-opus", verification_method="counterexample", evidence_summary="Explicit witness n=6",
+            )
+
+            # 5. counterexamples (reviewed, refutes existing route t04-route-1)
+            store.post_card(
+                entry_id="t04-ce-1", category="counterexamples", author_id="carol",
+                goal="Refute t04-route-1", findings="Found boundary witness",
+                barriers="Only invalidates naive bound", refutes=["t04-route-1"],
+                evidence=["log:t04-5"], next_steps=["Revise route assumptions"],
+            )
+            store.review_draft(
+                "t04-ce-1", "dave", "refuted", "Witness refutes t04-route-1",
+                model_id="claude-opus", verification_method="counterexample", evidence_summary="Recomputed witness",
+            )
+
+            # 6. lemmas (verified, bound Lean artifact + target_statement)
+            lean_src = "theorem t04_ok : True := by trivial\n"
+            store.post_card(
+                entry_id="t04-lemma-1", category="lemmas", author_id="alice",
+                goal="Verify trivial lemma", findings="Closed in Lean",
+                barriers="None", evidence=["lean:t04_ok"], next_steps=["Reuse in downstream proofs"],
+                target_statement="True",
+            )
+            orig_hook = BlackboardStore._run_lean_verify
+            BlackboardStore._run_lean_verify = staticmethod(_stub_lean_verify)
+            try:
+                res = store.review_draft(
+                    "t04-lemma-1", "bob", "accepted", "Kernel checked",
+                    lean_source=lean_src, lean_declaration="t04_ok", expected_type="True",
+                    model_id="claude-opus", verification_method="lean", evidence_summary="Lean check passed",
+                )
+            finally:
+                BlackboardStore._run_lean_verify = orig_hook
+            self.assertEqual(res["trust_state"], "verified")
+            promoted_lemma = json.loads((kb_copy / "kb" / "v3" / "lemmas" / "t04-lemma-1.json").read_text(encoding="utf-8"))
+            self.assertEqual(promoted_lemma["id"], "t04-lemma-1")
+            self.assertIn("kb/v3/lemmas/t04-lemma-1.lean", promoted_lemma["artifact_paths"])
+            self.assertEqual(
+                promoted_lemma["artifact_hashes"]["kb/v3/lemmas/t04-lemma-1.lean"],
+                hashlib.sha256(lean_src.encode("utf-8")).hexdigest(),
+            )
+
+            # 直接运行未修改的 audit_corpus.py，必须零报错通过！
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(BENCH_DIR)
+            auditor = kb_copy / "kb" / "v3" / "tools" / "audit_corpus.py"
+            proc = subprocess.run(
+                [sys.executable, "-B", str(auditor), "--root", str(kb_copy / "kb" / "v3")],
+                env=env, text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"audit_corpus failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["documents"], 55 + 6)
+            self.assertIn("t04-ce-1", summary["invalidated_by"]["t04-route-1"])
+            self.assertIn("t04-barrier-1", summary["invalidated_by"]["t04-barrier-1"])
+
+            # 缺失边目标必须拒绝晋级
+            store.post_card(
+                entry_id="t04-bad-dep", category="routes", author_id="alice",
+                goal="Broken edge", findings="Points nowhere",
+                barriers="Missing dependency", depends_on=["does-not-exist-999"],
+                evidence=["log:bad"], next_steps=["Fix dep"],
+            )
+            with self.assertRaises(ValueError):
+                store.review_draft(
+                    "t04-bad-dep", "bob", "accepted", "Should fail edge check",
+                    model_id="claude-opus", verification_method="analytic_check", evidence_summary="Attempt promote",
+                )
+            self.assertFalse((kb_copy / "kb" / "v3" / "routes" / "t04-bad-dep.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
