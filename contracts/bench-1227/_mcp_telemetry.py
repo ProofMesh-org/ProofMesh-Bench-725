@@ -211,7 +211,7 @@ class TelemetryLogger:
             event["error_message"] = error_message[:500]
         if extra:
             event["extra"] = extra
-        for k in ("agent_id", "model_id", "input_tokens", "output_tokens", "baton_id", "role"):
+        for k in ("request_id", "agent_id", "model_id", "input_tokens", "output_tokens", "baton_id", "arm", "role"):
             if meta.get(k) is not None:
                 event[k] = meta[k]
         with self._lock:

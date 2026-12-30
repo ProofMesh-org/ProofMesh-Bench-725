@@ -117,12 +117,15 @@ class BlackboardGatewayServer:
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
 
-            def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            def _send_json(self, code: int, obj: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
                 raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -320,7 +323,10 @@ class BlackboardGatewayServer:
                     self._send_json(400, {"ok": False, "error": "invalid_jsonrpc_object"})
                     return
 
+                request_id = f"req-{secrets.token_hex(12)}"
+                req_hdr = {"X-Request-Id": request_id}
                 meta: dict[str, Any] = {
+                    "request_id": request_id,
                     "request_started": request_started,
                     "identity": identity,
                     "model_id": (self.headers.get("X-Model-Id") or "").strip() or None,
@@ -328,6 +334,7 @@ class BlackboardGatewayServer:
                     "input_tokens": _safe_int_header(self.headers.get("X-Input-Tokens")),
                     "output_tokens": _safe_int_header(self.headers.get("X-Output-Tokens")),
                     "baton_id": (self.headers.get("X-Baton-Id") or "").strip() or None,
+                    "arm": (self.headers.get("X-Relay-Arm") or "").strip() or None,
                 }
                 if identity is not None:
                     meta["agent_id"] = identity["agent_id"]
@@ -357,6 +364,7 @@ class BlackboardGatewayServer:
                                     "id": msg.get("id"),
                                     "error": {"code": -32003, "message": err},
                                 },
+                                extra_headers=req_hdr,
                             )
                             return
                         params["arguments"] = bound_args
@@ -373,9 +381,9 @@ class BlackboardGatewayServer:
                         gw.git_sync.mark_dirty()
 
                 if resp is None:
-                    self._send_json(204, {})
+                    self._send_json(204, {}, extra_headers=req_hdr)
                     return
-                self._send_json(200, resp)
+                self._send_json(200, resp, extra_headers=req_hdr)
 
         class _Server(ThreadingHTTPServer):
             # Accommodate a simultaneous beta cohort plus health checks before accept().

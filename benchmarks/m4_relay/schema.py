@@ -74,6 +74,23 @@ def millis(start: str, finish: str) -> int:
     return delta // timedelta(milliseconds=1)
 
 
+def monotonic_duration_ms(
+    start_ns: int | None,
+    end_ns: int | None,
+    start_iso: str,
+    finish_iso: str,
+) -> tuple[int, bool, int]:
+    """优先使用 UTC 差值；若发生系统时钟回退且有单调时钟，返回非负单调耗时与回退标记。"""
+    delta = timestamp(finish_iso) - timestamp(start_iso)
+    utc_ms = delta // timedelta(milliseconds=1)
+    if delta.total_seconds() >= 0:
+        return utc_ms, False, 0
+    if type(start_ns) is int and type(end_ns) is int and end_ns >= start_ns:
+        mono_ms = (end_ns - start_ns) // 1_000_000
+        return mono_ms, True, abs(utc_ms)
+    raise ValueError("timestamp order")
+
+
 def token_count(value: Any) -> int | None:
     if value is None:
         return None

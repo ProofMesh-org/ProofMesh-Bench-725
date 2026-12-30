@@ -105,31 +105,66 @@ def _validate_query_summary(query: Any, location: Any) -> tuple[list[str], int]:
     return ids, count
 
 
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+
+def _parse_optional_ts(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip() or not raw.endswith("Z"):
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
 def atlas_query_contribution(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     rows = list(rows)
-    queries = []
+    queries: list[tuple[list[str], int]] = []
+    # 记录每个命中卡片出现过的 (查询行索引, 查询时间戳)，用于因果序检验。
+    hit_events: dict[str, list[tuple[int, datetime | None]]] = {}
     for row_index, row in enumerate(rows):
         raw_queries = row.get("atlas_queries") or []
         if not isinstance(raw_queries, list):
             raise ValueError(f"atlas_queries for row {row_index} must be a list")
-        queries.extend(_validate_query_summary(query, f"row {row_index}") for query in raw_queries)
-    hit_ids = {card_id for ids, _ in queries for card_id in ids}
-    later_sources = set()
+        for query in raw_queries:
+            ids, count = _validate_query_summary(query, f"row {row_index}")
+            queries.append((ids, count))
+            q_ts = _parse_optional_ts(query.get("timestamp"))
+            for card_id in ids:
+                hit_events.setdefault(card_id, []).append((row_index, q_ts))
+    hit_ids = set(hit_events)
+    causal_overlap: set[str] = set()
+    non_causal_overlap: set[str] = set()
     for row_index, row in enumerate(rows[1:], 1):
         sources = row.get("sources", [])
         if not isinstance(sources, list):
             raise ValueError(f"sources for row {row_index} must be a list")
+        r_finish = _parse_optional_ts(row.get("finished_at"))
         for source in sources:
             if not isinstance(source, dict):
                 raise ValueError(f"source for row {row_index} must be an object")
-            if source.get("id") is not None:
-                if not isinstance(source["id"], str):
-                    raise ValueError(f"source id for row {row_index} must be text")
-                later_sources.add(source["id"])
+            sid = source.get("id")
+            if sid is None:
+                continue
+            if not isinstance(sid, str):
+                raise ValueError(f"source id for row {row_index} must be text")
+            if sid not in hit_events:
+                continue
+            # 因果序检验：必须存在查询行索引 <= 引用行索引，且双方均有时间戳时 query_ts <= finished_at。
+            if any(
+                q_idx <= row_index and (q_ts is None or r_finish is None or q_ts <= r_finish)
+                for q_idx, q_ts in hit_events[sid]
+            ):
+                causal_overlap.add(sid)
+            else:
+                non_causal_overlap.add(sid)
+    non_causal_only = non_causal_overlap - causal_overlap
     zero = sum(not ids for ids, _ in queries)
-    overlap = hit_ids & later_sources
     return {"query_count": len(queries), "zero_hit_count": zero,
             "zero_hit_rate": zero / len(queries) if queries else None,
             "hit_card_ids": sorted(hit_ids), "hit_count": sum(count for _, count in queries),
-            "downstream_source_overlap_count": len(overlap),
-            "downstream_source_overlap_rate": len(overlap) / len(hit_ids) if hit_ids else None}
+            "downstream_source_overlap_count": len(causal_overlap),
+            "downstream_source_overlap_rate": len(causal_overlap) / len(hit_ids) if hit_ids else None,
+            "non_causal_overlap_count": len(non_causal_only)}

@@ -6,6 +6,7 @@ import fcntl
 import os
 import shutil
 import subprocess
+import time
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -18,7 +19,8 @@ from .manifest import (checked, commit, inventory, read_run, read_seal, seal_dir
                        sha, stage, write)
 from .runtime import atlas_state, handoff, lean_command, sandbox
 from .schema import (ARMS, CONTROL_KEYS, GRACE_MINUTES, SCHEMA, fields, identifier,
-                     millis, now, require, timestamp, token_count, validate_observation)
+                     millis, monotonic_duration_ms, now, require, timestamp, token_count,
+                     validate_observation)
 from .telemetry import read_jsonl
 
 
@@ -185,6 +187,7 @@ def start_baton(root: Path, arm: str, baton: str, *, agent_id: str, session_id: 
             else:
                 session["inputs"] = inventory(work)
             session["started_at"] = now()
+            session["started_monotonic_ns"] = time.monotonic_ns()
             commit(tmp / "open.json", session)
     return target / "work"
 
@@ -283,19 +286,34 @@ def seal_baton(root: Path, arm: str, baton: str, observation: dict, *, logs: Pat
         scan_text(canonical_bytes(obs).decode(), terms)
         finish = obs.get("finished_at") or now()
         start = session["started_at"]
-        duration = millis(start, finish)
-        if not plan["synthetic"]:
+        duration, clock_skew_detected, clock_skew_ms = monotonic_duration_ms(
+            session.get("started_monotonic_ns"), time.monotonic_ns(), start, finish
+        )
+        if not plan["synthetic"] and not clock_skew_detected:
             millis(finish, now())
         action = obs["first_substantive_action_at"]
         if action is not None:
             millis(start, action)
-            millis(action, finish)
-        if timestamp(finish) > timestamp(start) + timedelta(minutes=plan["budget_minutes"]):
+            if not clock_skew_detected:
+                millis(action, finish)
+        if not clock_skew_detected and timestamp(finish) > timestamp(start) + timedelta(minutes=plan["budget_minutes"]):
             obs.update(truncated=True, stop_reason=obs["stop_reason"] or "budget_exceeded")
-        record = dict(session, **obs, wall_clock_ms=duration)
+        elif clock_skew_detected and duration > plan["budget_minutes"] * 60_000:
+            obs.update(truncated=True, stop_reason=obs["stop_reason"] or "budget_exceeded")
+        record = dict(
+            session, **obs, wall_clock_ms=duration,
+            clock_skew_detected=clock_skew_detected, clock_skew_ms=clock_skew_ms,
+        )
         record["finished_at"] = finish
         audit_path = work / "atlas_query_audit.jsonl"
-        record["atlas_queries"] = read_jsonl(audit_path)
+        queries = read_jsonl(audit_path)
+        for q in queries:
+            timestamp(q["timestamp"])
+            if q.get("arm") is not None and q["arm"] != arm:
+                raise ValueError(f"atlas_query arm mismatch: expected {arm}, got {q['arm']}")
+            if q.get("baton_id") is not None and q["baton_id"] != baton:
+                raise ValueError(f"atlas_query baton_id mismatch: expected {baton}, got {q['baton_id']}")
+        record["atlas_queries"] = queries
         names = inventory(work)
         for name in record["review_files"]:
             require(name in names and not name.startswith((".git/", "inputs/", "kb/"))
