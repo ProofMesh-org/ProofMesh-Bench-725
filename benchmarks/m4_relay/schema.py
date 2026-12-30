@@ -249,7 +249,18 @@ def validate_observation(raw: dict, arm: str, agent: str, plan: dict) -> dict:
     if arm == "C" and not obs["truncated"]:
         handoff = obs["handoff"]
         fields(handoff, "goal findings assumptions evidence barriers next_steps",
-               "conditionality delivery_kind title refutes tags")
+               "conditionality delivery_kind title refutes tags target_statement")
+        targets = {text(handoff["target_statement"]).strip()} if "target_statement" in handoff else set()
+        if review and "lean_path" in review:
+            for claim in obs["claims"]:
+                if (claim["path"], claim["declaration"]) == (review["lean_path"], review["declaration"]):
+                    # The custodian's matching formal claim or the pre-registered goal fixes the type.
+                    statement = (plan["subgoals"][claim["goal_id"]]["statement"]
+                                 if "goal_id" in claim else claim["statement"])
+                    targets.add(text(statement).strip())
+            require(len(targets) <= 1, "target_statement conflicts with the reviewed claim")
+            if targets:
+                obs["handoff"] = dict(handoff, target_statement=targets.pop())
         for k in ("goal", "findings", "barriers"):
             text(handoff[k])
         for k in ("assumptions", "evidence", "next_steps", "refutes", "tags"):

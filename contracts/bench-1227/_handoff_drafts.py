@@ -103,10 +103,11 @@ def _bound_original(
     return dict(original, pm_delivery_receipt=receipt)
 
 
-def _is_valid_lean_verified_receipt(receipt: Any) -> bool:
+def _is_valid_lean_verified_receipt(receipt: Any, *, host_bound: bool = False) -> bool:
     """Structural check for the corpus auditor. Never authorize caller-supplied JSON."""
     return (
         isinstance(receipt, dict)
+        and (host_bound or receipt.get("target_matched") is True)
         and receipt.get("status") == "kernel_checked"
         and receipt.get("exit_code") == 0
         and isinstance(receipt.get("axioms"), list)
@@ -147,6 +148,9 @@ def _review_document(
         "statement_false": statement_false,
     }
     doc["review"] = review
+    # Host leaf verification binds its own work specification, independent of offline targets.
+    host_bound = "pm_delivery_receipt" in draft
+    target = draft.get("target_statement")
     if decision == "needs_revision" and not statement_false:
         doc.update(trust_state="draft", verification_status="needs_revision")
         return doc
@@ -154,7 +158,9 @@ def _review_document(
     if decision == "needs_revision":
         doc.update(conditionality="refuted", kind="barrier", category="barriers")
         state = "refuted"
-    elif _is_valid_lean_verified_receipt(kernel):
+    elif _is_valid_lean_verified_receipt(kernel, host_bound=host_bound) and (
+        host_bound or (isinstance(target, str) and target.strip() and kernel.get("expected_type") == target)
+    ):
         review["lean_receipt"] = kernel
         state = "verified"
     else:

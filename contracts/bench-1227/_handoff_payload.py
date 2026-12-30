@@ -148,12 +148,15 @@ class _HandoffPayload:
     parent_ids: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
     proof_body: str = ""
+    target_statement: str | None = None
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
         """执行契约完整性与条件/无条件防混标校验。"""
+        if self.target_statement is not None and not isinstance(self.target_statement, str):
+            raise ValueError("target_statement must be a Lean type")
         if not isinstance(self.goal, str) or not self.goal.strip():
             raise ValueError("goal 不能为空")
         if not isinstance(self.findings, str) or not self.findings.strip():
@@ -236,6 +239,8 @@ class _HandoffPayload:
         if entry_id is not None:
             _validate_entry_id(entry_id)
             doc["id"] = entry_id
+        if self.target_statement and self.target_statement.strip():
+            doc["target_statement"] = self.target_statement.replace("\r\n", "\n").strip()
         if self.extra:
             doc["extra"] = self.extra
         if self.delivery_kind == "leaf_proof":
