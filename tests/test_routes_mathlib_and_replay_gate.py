@@ -160,45 +160,49 @@ class MathlibTimeoutAndReplayGateTests(unittest.TestCase):
                 goal="Test irreplaceable gate", findings="Uses helper", barriers="None",
                 target_statement="True",
             )
-            orig_v = BlackboardStore._run_lean_verify
-            orig_r = BlackboardStore._run_three_way_replay
-            BlackboardStore._run_lean_verify = staticmethod(lambda s, d, lean_command=None, expected_type=None: {
-                "status": "kernel_checked", "exit_code": 0, "declaration": d, "axioms": [],
-                "stdout": f"'{d}' does not depend on any axioms", "stderr": "",
-                "target_matched": True, "lean_version": "4.36.0",
-            })
-            try:
+            with (
+                patch.object(
+                    BlackboardStore,
+                    "_run_lean_verify",
+                    staticmethod(lambda s, d, lean_command=None, expected_type=None: {
+                        "status": "kernel_checked", "exit_code": 0, "declaration": d, "axioms": [],
+                        "stdout": f"'{d}' does not depend on any axioms", "stderr": "",
+                        "target_matched": True, "lean_version": "4.36.0",
+                    }),
+                ),
+            ):
                 # replaceable_wrapper 必须被 require_irreplaceable=True 拦截！
-                BlackboardStore._run_three_way_replay = staticmethod(lambda *a, **kw: {
-                    "verdict": "replaceable_wrapper", "dependency": "helper",
-                })
-                with self.assertRaisesRegex(RuntimeError, "不可替代"):
-                    bb.review_draft(
-                        "lem-gate", "bob", "accepted", "Check replay",
+                with patch.object(
+                    BlackboardStore,
+                    "_run_three_way_replay",
+                    staticmethod(lambda *a, **kw: {"verdict": "replaceable_wrapper", "dependency": "helper"}),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "不可替代"):
+                        bb.review_draft(
+                            "lem-gate", "bob", "accepted", "Check replay",
+                            lean_source="theorem t : True := by trivial\n", lean_declaration="t",
+                            removed_source="theorem t : True := by trivial\n",
+                            replacement_source="theorem t : True := by simp\n",
+                            require_irreplaceable=True,
+                            model_id="claude-opus", verification_method="lean_kernel", evidence_summary="Replay test",
+                        )
+
+                # verified_irreplaceable 必须放行并将三路重放结果写入 receipt！
+                with patch.object(
+                    BlackboardStore,
+                    "_run_three_way_replay",
+                    staticmethod(lambda *a, **kw: {"verdict": "verified_irreplaceable", "dependency": "helper"}),
+                ):
+                    res = bb.review_draft(
+                        "lem-gate", "bob", "accepted", "Check replay ok",
                         lean_source="theorem t : True := by trivial\n", lean_declaration="t",
                         removed_source="theorem t : True := by trivial\n",
                         replacement_source="theorem t : True := by simp\n",
                         require_irreplaceable=True,
-                        model_id="claude-opus", verification_method="lean_kernel", evidence_summary="Replay test",
+                        model_id="claude-opus", verification_method="lean_kernel", evidence_summary="Replay irreplaceable",
                     )
-
-                # verified_irreplaceable 必须放行并将三路重放结果写入 receipt！
-                BlackboardStore._run_three_way_replay = staticmethod(lambda *a, **kw: {
-                    "verdict": "verified_irreplaceable", "dependency": "helper",
-                })
-                res = bb.review_draft(
-                    "lem-gate", "bob", "accepted", "Check replay ok",
-                    lean_source="theorem t : True := by trivial\n", lean_declaration="t",
-                    removed_source="theorem t : True := by trivial\n",
-                    replacement_source="theorem t : True := by simp\n",
-                    require_irreplaceable=True,
-                    model_id="claude-opus", verification_method="lean_kernel", evidence_summary="Replay irreplaceable",
-                )
-                self.assertEqual(res["trust_state"], "verified")
-                self.assertEqual(res["lean_receipt"]["three_way_replay"]["verdict"], "verified_irreplaceable")
-            finally:
-                BlackboardStore._run_lean_verify = orig_v
-                BlackboardStore._run_three_way_replay = orig_r
+                    self.assertEqual(res["trust_state"], "verified")
+                    self.assertEqual(res["lean_receipt"]["three_way_replay"]["verdict"], "verified_irreplaceable")
 
 
 if __name__ == "__main__":
