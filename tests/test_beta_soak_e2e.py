@@ -207,8 +207,16 @@ class BetaSoakTests(unittest.TestCase):
             self.post(owner, "fresh", "short")
             fresh = self.review("worker-0", "fresh", bounty_action="complete")
             self.assertEqual(fresh["bounty_updated"]["status"], "completed")
-            for minute in (160, 240, 320, 359):
-                renew_at(minute, "long")
+            if leases["long"].get("unlimited_renewal") is True:
+                for minute in (140, 190, 240, 290, 340, 390):
+                    renew_at(minute, "long")
+            else:
+                cap_m = int((datetime.fromisoformat(leases["long"]["lease_max_until"]) - start).total_seconds() // 60)
+                points = list(range(135, cap_m, 45))
+                if not points or points[-1] != cap_m - 1:
+                    points.append(cap_m - 1)
+                for minute in points:
+                    renew_at(minute, "long")
         self.check_log()
 
     def test_generation_zero_drafts_after_upgrade(self):
