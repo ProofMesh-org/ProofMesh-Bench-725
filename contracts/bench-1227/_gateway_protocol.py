@@ -1,0 +1,153 @@
+"""Gateway request limits, timestamps, headers and tool authorization."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+import calibration
+from extensions import CHANNEL_LIST, CHANNEL_POST
+
+MAX_MCP_BODY_BYTES = 256 * 1024
+MAX_REGISTER_BODY_BYTES = 16 * 1024
+REGISTRATION_WINDOW_SECS = 60.0
+REGISTRATION_PER_IP_LIMIT = 5
+REGISTRATION_GLOBAL_WINDOW_SECS = 3600.0
+REGISTRATION_GLOBAL_LIMIT = 100
+REGISTRATION_MAX_IP_KEYS = 1024
+_REGISTER_AGENT_RE = re.compile(r"^[a-z][a-z0-9._-]{2,47}$")
+_RESERVED_AGENT_PREFIXES = ("hq", "admin", "root", "system")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+# Scope authorization is independent of the single-writer lock. New tools
+# (including extensions) require an explicit opt-in for registered accounts.
+_DRAFT_QUESTION_TOOLS = frozenset({
+    calibration.GET_CHALLENGE,
+    calibration.SUBMIT_REVIEW,
+    "pm1227_list_variant_subgoals",
+    "pm1227_verify_variant_submission",
+    CHANNEL_LIST,
+    CHANNEL_POST,
+    "pm1227_atlas_query",
+    "pm1227_pm_list_work",
+    "pm1227_pm_get_work",
+    "pm1227_pm_get_delivery",
+    "pm1227_blackboard_overview",
+    "pm1227_blackboard_list_drafts",
+    "pm1227_tools_list",
+    "pm1227_extensions_list",
+    "pm1227_blackboard_post",
+})
+_SCOPED_TOOLS = {
+    "draft_question": _DRAFT_QUESTION_TOOLS,
+    "reviewer": _DRAFT_QUESTION_TOOLS | {"pm1227_blackboard_review"},
+}
+_WRITE_TOOLS = frozenset(
+    {
+        CHANNEL_POST,
+        "pm1227_blackboard_claim",
+        "pm1227_blackboard_release",
+        "pm1227_blackboard_renew",
+        "pm1227_blackboard_post",
+        "pm1227_blackboard_review",
+        "pm1227_blackboard_curate",
+        "pm1227_pm_submit_handoff",
+        "pm1227_pm_review",
+        "pm1227_atlas_refresh",
+    }
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_int_header(value: str | None) -> int | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        num = int(text)
+    except ValueError:
+        return None
+    return num if num >= 0 else None
+
+
+def _check_and_bind_identity(
+    tool_name: str,
+    arguments: dict[str, Any],
+    identity: dict[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """鉴权启用时强制校对或绑定操作者身份，防冒名与越权。"""
+    args = dict(arguments or {})
+    agent_id = identity["agent_id"]
+    can_curate = bool(identity.get("can_curate", False))
+    can_review = bool(identity.get("can_review", True))
+    scope = str(identity.get("scope") or "full").strip().lower()
+    if scope != "full" and tool_name not in _SCOPED_TOOLS.get(scope, ()):
+        return args, "当前令牌仅允许只读查询、草稿/问题提交及已授予的复核操作"
+
+    if tool_name == "pm1227_blackboard_curate":
+        if not can_curate:
+            return args, "需要编辑部权限 (can_curate) 才能执行 curate"
+        supplied = str(args.get("editor_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名执行 curate（令牌归属 {agent_id}，请求 editor_id={supplied}）"
+        args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_blackboard_renew":
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, "仅当前认领者可以续租"
+        args["agent_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_blackboard_claim":
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id and not can_curate:
+            return args, f"禁止冒名认领悬赏（令牌归属 {agent_id}）"
+        if not supplied:
+            args["agent_id"] = agent_id
+        return args, None
+
+    if tool_name in ("pm1227_blackboard_post", CHANNEL_POST):
+        if tool_name == CHANNEL_POST and args.get("channel") == "critique" and not can_review:
+            return args, "critique 频道需要复核权限 (can_review)"
+        supplied = str(args.get("author_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名投递草稿（令牌归属 {agent_id}）"
+        args["author_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_blackboard_review":
+        if not can_review:
+            return args, "当前令牌无复核权限 (can_review=false)"
+        supplied = str(args.get("reviewer_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名复核（令牌归属 {agent_id}）"
+        args["reviewer_id"] = agent_id
+        args.pop("model_family", None)
+        if identity.get("model_id"):
+            args["model_id"] = identity["model_id"]
+        if not str(args.get("model_id") or "").strip():
+            return args, "复核必须提供 model_id"
+        if not str(args.get("verification_method") or "").strip():
+            return args, "复核必须提供 verification_method"
+        if not str(args.get("evidence_summary") or "").strip():
+            return args, "复核必须提供 evidence_summary"
+        return args, None
+
+    if tool_name == "pm1227_blackboard_release":
+        supplied = str(args.get("actor_id") or "").strip()
+        if supplied and supplied != agent_id and not can_curate:
+            return args, f"禁止冒名释放悬赏（令牌归属 {agent_id}）"
+        if bool(args.get("force", False)) and not can_curate:
+            return args, "仅编辑部 (can_curate) 可强制释放他人悬赏"
+        if not supplied:
+            args["actor_id"] = agent_id
+        return args, None
+
+    return args, None

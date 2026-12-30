@@ -35,6 +35,9 @@ FORBIDDEN_IMPORTS = frozenset({"research", "legacy"})
 ALLOWED_LOCAL_MODULES = frozenset(
     {
         "client",
+        "_bridge_http",
+        "_bridge_validation",
+        "_bridge_work",
         "local_contract",
         "e6_handoff",
         "atlas_client",
@@ -51,6 +54,10 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "_mcp_tools",
         "extensions",
         "gateway",
+        "_gateway_auth",
+        "_gateway_pages",
+        "_gateway_protocol",
+        "_gateway_sync",
         "handoff",
         "mcp_server",
         "verifier",

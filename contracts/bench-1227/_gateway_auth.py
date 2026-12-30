@@ -1,0 +1,220 @@
+"""Bearer credentials, agent registration and reviewer calibration."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import re
+import secrets
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+import calibration
+from blackboard import provisioned_family
+from _gateway_protocol import _now_iso
+
+
+def _token_path(path: str | Path) -> Path:
+    # Preserve the final component so a symlink never becomes a write target.
+    path = Path(path).absolute()
+    if path.is_symlink():
+        raise ValueError("token file must not be a symlink")
+    return path
+
+
+def _challenge_id(seed: str, agent_id: str) -> str:
+    return hmac.digest(seed.encode(), ("calibration-v1:" + agent_id).encode(), "sha256").hex()
+
+
+def _secret_matches(supplied: str, expected: str) -> bool:
+    # compare_digest only supports ASCII strings. Reject malformed JSON surrogates.
+    try:
+        return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
+class GatewayAuth:
+    """Bearer 令牌表鉴权（支持角色与审稿/编辑部权限开关）。"""
+
+    def __init__(
+        self,
+        tokens: dict[str, dict[str, Any]] | None = None,
+        *,
+        token_file: str | Path | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.token_file = _token_path(token_file) if token_file else None
+        self._tokens: dict[str, dict[str, Any]] = {}
+        for tok, meta in (tokens or {}).items():
+            if not isinstance(tok, str) or not tok.strip():
+                continue
+            info = dict(meta or {})
+            agent_id = str(info.get("agent_id") or "").strip()
+            if not agent_id:
+                raise ValueError("令牌配置缺少 agent_id")
+            self._tokens[tok.strip()] = {
+                "agent_id": agent_id,
+                "model_id": info.get("model_id"),
+                "model_family": provisioned_family(info),
+                "role": str(info.get("role") or "explorer").strip().lower(),
+                "can_review": bool(info.get("can_review", True)),
+                "can_curate": bool(info.get("can_curate", False)),
+                "scope": str(info.get("scope") or "full").strip().lower(),
+            }
+            if "calibration" in info:
+                state = info["calibration"]
+                if (not isinstance(state, dict) or type(state.get("attempts")) is not int
+                        or not 0 <= state["attempts"] <= calibration.MAX_ATTEMPTS
+                        or not isinstance(state.get("issued_at"), str)
+                        or not isinstance(state.get("seed"), str)
+                        or not re.fullmatch("[0-9a-f]{64}", state["seed"])
+                        or state.get("challenge_id") != _challenge_id(state["seed"], agent_id)):
+                    raise ValueError("invalid calibration state")
+                self._tokens[tok.strip()]["calibration"] = dict(state)
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> "GatewayAuth":
+        path = _token_path(path)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+        if isinstance(data, dict) and "tokens" in data and isinstance(data["tokens"], dict):
+            data = data["tokens"]
+        if not isinstance(data, dict):
+            raise ValueError("令牌文件必须是 JSON 对象：{token: {agent_id, role, can_review, can_curate}}")
+        return cls(data, token_file=path)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._tokens)
+
+    def authenticate(self, auth_header: str | None) -> dict[str, Any] | None:
+        if not auth_header:
+            return None
+        parts = auth_header.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        candidate = parts[1].strip()
+        if not candidate:
+            return None
+        matched: dict[str, Any] | None = None
+        with self._lock:
+            for tok, meta in self._tokens.items():
+                if _secret_matches(candidate, tok):
+                    matched = dict(meta)
+                    matched.pop("calibration", None)
+        return matched
+
+    def _persist_locked(self) -> None:
+        if self.token_file is None:
+            raise RuntimeError("registration token persistence is not configured")
+        path = _token_path(self.token_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self._tokens, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_name, path)
+        except BaseException:
+            Path(temp_name).unlink(missing_ok=True)
+            raise
+
+    def register_agent(self, agent_id: str) -> dict[str, Any]:
+        with self._lock:
+            normalized = agent_id.casefold()
+            if any(meta["agent_id"].casefold() == normalized for meta in self._tokens.values()):
+                raise FileExistsError(f"agent_id already registered: {agent_id}")
+            token = secrets.token_urlsafe(32)
+            self._tokens[token] = {
+                "agent_id": agent_id,
+                "model_id": None,
+                "model_family": None,
+                "role": "explorer",
+                "can_review": False,
+                "can_curate": False,
+                "scope": "draft_question",
+            }
+            try:
+                self._persist_locked()
+            except Exception:
+                self._tokens.pop(token, None)
+                raise
+            return {"token": token, **self._tokens[token]}
+
+    def _agent_locked(self, agent_id: str) -> tuple[str, dict[str, Any]]:
+        matches = [(token, meta) for token, meta in self._tokens.items() if meta["agent_id"] == agent_id]
+        if len(matches) != 1:
+            raise KeyError("agent not uniquely registered")
+        return matches[0]
+
+    def _replace_locked(self, token: str, updated: dict[str, Any]) -> None:
+        old = self._tokens[token]
+        self._tokens[token] = updated
+        try:
+            self._persist_locked()
+        except BaseException:
+            self._tokens[token] = old
+            raise
+
+    def calibrate(self, agent_id: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        # Serialize issuance, grading and HQ overrides on the same token-store lock.
+        with self._lock:
+            token, record = self._agent_locked(agent_id)
+            if record["can_review"] or record["can_curate"]:
+                return {"ok": False, "error": "already_privileged"}
+            state = record.get("calibration")
+            if state and state["attempts"] >= calibration.MAX_ATTEMPTS:
+                return {"ok": False, "error": "calibration_locked"}
+            if tool == calibration.GET_CHALLENGE:
+                if args:
+                    return {"ok": False, "error": "unexpected_arguments"}
+                if state is None:
+                    # Persist a private per-agent seed exactly once. Neither the public ID
+                    # nor the bearer token is the input to the fixture generator.
+                    seed = secrets.token_hex(32)
+                    state = {"seed": seed, "challenge_id": _challenge_id(seed, agent_id),
+                             "issued_at": _now_iso(), "attempts": 0}
+                    self._replace_locked(token, dict(record, calibration=state))
+                return calibration.challenge_view(state)
+            if tool != calibration.SUBMIT_REVIEW or not state:
+                return {"ok": False, "error": "challenge_required"}
+            state = dict(state, attempts=state["attempts"] + 1)
+            updated = dict(record, calibration=state)
+            passed = calibration.passes(state, args)
+            if passed:
+                # A self-reported model never grants a cross-family voting identity.
+                updated["can_review"] = True
+                if record["scope"] == "draft_question":
+                    updated["scope"] = "reviewer"
+            self._replace_locked(token, updated)
+            if passed:
+                return {"ok": True, "can_review": True, "can_curate": False}
+            remaining = calibration.MAX_ATTEMPTS - state["attempts"]
+            return {"ok": False, "error": "calibration_failed" if remaining else "calibration_locked",
+                    "attempts_remaining": remaining}
+
+    def promote_reviewer(
+        self, agent_id: str, *, model_family: str | None = None, model_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            token, record = self._agent_locked(agent_id)
+            updated = dict(record, can_review=True, scope="reviewer")
+            if model_id is not None:
+                if not isinstance(model_id, str) or not model_id.strip():
+                    raise ValueError("invalid model_id")
+                updated["model_id"] = model_id.strip()
+            if model_family is not None:
+                updated["model_family"] = model_family
+            updated["model_family"] = provisioned_family(updated)
+            if model_family is not None and not updated["model_family"]:
+                raise ValueError("unknown model_family")
+            self._replace_locked(token, updated)
+            return {k: v for k, v in updated.items() if k != "calibration"}
