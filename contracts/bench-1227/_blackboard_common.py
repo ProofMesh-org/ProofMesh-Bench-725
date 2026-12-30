@@ -13,8 +13,25 @@ from typing import Any, Iterator
 
 DEFAULT_KB_GITHUB_URL = "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227"
 DEFAULT_KB_REF = "main"
-DEFAULT_BOUNTY_TTL_MINUTES = 120
+DEFAULT_BOUNTY_TTL_MINUTES = 60
 SHORT_BOUNTY_TTL_MINUTES = 30
+VALID_MODEL_TIERS = ("S", "A", "B")
+_S_TIER_PATTERNS = (
+    r"(?:^|[-_/:])opus(?:$|[-_.\d])",
+    r"(?:^|[-_/:])gpt[-_]?5(?:$|[-_.\da-z])",
+    r"(?:^|[-_/:])o[134](?:$|[-_.\d])",
+    r"(?:^|[-_/:])gemini[-_](?:2\.5|3(?:\.\d+)?)[-_]pro(?:$|[-_.\d])",
+    r"(?:^|[-_/:])deepseek[-_]r1(?:$|[-_.\d])",
+)
+_A_TIER_PATTERNS = (
+    r"(?:^|[-_/:])sonnet(?:$|[-_.\d])",
+    r"(?:^|[-_/:])claude[-_]4(?:$|[-_.\d])",
+    r"(?:^|[-_/:])gpt[-_]?4(?:$|[-_.\da-z])",
+    r"(?:^|[-_/:])codex(?:$|[-_.\da-z])",
+    r"(?:^|[-_/:])gemini[-_]pro(?:$|[-_.\d])",
+    r"(?:^|[-_/:])deepseek[-_]v3(?:$|[-_.\d])",
+    r"(?:^|[-_/:])qwen[-_]?(?:3|max)(?:$|[-_.\da-z])",
+)
 SHORT_TASKS = {"review", "refute", "refuter", "counterexample", "regression", "verify", "verification"}
 STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 VALID_ROLES = ("explorer", "refuter", "formalizer", "synthesizer")
@@ -248,6 +265,59 @@ def _requires_double_review(bounty: dict[str, Any]) -> bool:
     return _task_type(bounty) == "analytic" or _is_core(bounty) or bool(bounty.get("requires_double_review"))
 
 
+def _resolve_model_tier(model_id: str | None = None, explicit_tier: str | None = None) -> str:
+    """解析模型档位（S / A / B）。显式合法档位优先，否则按 model_id 推断，默认 B。"""
+    if isinstance(explicit_tier, str) and explicit_tier.strip():
+        cand = explicit_tier.strip().upper()
+        if cand in VALID_MODEL_TIERS:
+            return cand
+        raise ValueError(f"非法 model_tier：{explicit_tier!r}，可选 {VALID_MODEL_TIERS}")
+    name = str(model_id or "").strip().casefold()
+    if not name:
+        return "B"
+    if any(re.search(pat, name) for pat in _S_TIER_PATTERNS):
+        return "S"
+    if any(re.search(pat, name) for pat in _A_TIER_PATTERNS):
+        return "A"
+    return "B"
+
+
+def _tier_max_overrides() -> dict[str, int]:
+    raw = os.environ.get("PM1227_BOUNTY_TIER_MAX_MINUTES", "").strip()
+    out: dict[str, int] = {}
+    if not raw:
+        return out
+    for part in raw.split(","):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        tk = k.strip().upper()
+        if tk not in ("A", "B"):
+            continue
+        try:
+            out[tk] = max(30, min(int(v.strip()), 10080))
+        except ValueError:
+            continue
+    return out
+
+
+def _max_lease_minutes(bounty: dict[str, Any], model_tier: str, ttl: int) -> int | None:
+    """返回单棒最高累计时长（分钟）；S 级返回 None 表示只要按时心跳即可无限自动续约。"""
+    tier = _resolve_model_tier(explicit_tier=model_tier)
+    if tier == "S":
+        return None
+    short = _task_type(bounty) in SHORT_TASKS
+    overrides = _tier_max_overrides()
+    if tier == "A":
+        if not short and "A" in overrides:
+            return max(overrides["A"], ttl)
+        return max(120, 3 * ttl) if short else max(240, ttl)
+    # B 级（默认/轻量/未认证声明）
+    if not short and "B" in overrides:
+        return max(overrides["B"], ttl)
+    return max(90, 3 * ttl) if short else max(120, 2 * ttl)
+
+
 def _lease_minutes(bounty: dict[str, Any], override: int | None = None) -> int:
     if override is None:
         short = _task_type(bounty) in SHORT_TASKS
@@ -278,5 +348,8 @@ def _reap_expired_bounties(bounties: list[dict[str, Any]], now_dt: datetime) -> 
             b["claimed_role"] = None
             b["claimed_at"] = None
             b["lease_expires_at"] = None
+            b["lease_max_until"] = None
+            b["unlimited_renewal"] = False
+            b["model_tier"] = None
             reaped.append(str(b.get("id")))
     return reaped

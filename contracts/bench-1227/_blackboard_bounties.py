@@ -8,8 +8,8 @@ from typing import Any
 
 from _blackboard_common import (
     VALID_PRIORITIES, VALID_ROLES, _atomic_write_json, _atomic_write_text, _cross_platform_lock,
-    _format_iso, _is_bounty_expired, _lease_minutes, _parse_iso, _reap_expired_bounties,
-    _requires_double_review, _safe_id, _task_type,
+    _format_iso, _is_bounty_expired, _lease_minutes, _max_lease_minutes, _parse_iso,
+    _reap_expired_bounties, _requires_double_review, _resolve_model_tier, _safe_id, _task_type,
 )
 
 
@@ -71,6 +71,7 @@ class _BountyMixin:
         *,
         ttl_minutes: int | None = None,
         can_curate: bool = False,
+        model_tier: str | None = None,
     ) -> dict[str, Any]:
         """按 4 种生态位异步认领悬赏（带锁防撞单 + 自动回收过期租约）。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -104,9 +105,13 @@ class _BountyMixin:
             ttl = _lease_minutes(target, ttl_minutes) if ttl_minutes is not None else tier
             if not can_curate:
                 ttl = min(ttl, tier)
+            norm_tier = _resolve_model_tier(explicit_tier=model_tier)
+            max_mins = _max_lease_minutes(target, norm_tier, ttl)
             target["claim_generation"] = target.get("claim_generation", 0) + 1
+            target["model_tier"] = norm_tier
             target["lease_ttl_minutes"] = ttl
-            target["lease_max_until"] = _format_iso(now_dt + timedelta(minutes=max(3 * tier, ttl)))
+            target["unlimited_renewal"] = max_mins is None
+            target["lease_max_until"] = None if max_mins is None else _format_iso(now_dt + timedelta(minutes=max_mins))
             target.pop("last_heartbeat", None)
             exp_str = _format_iso(now_dt + timedelta(minutes=ttl))
             target["status"] = "claimed"
@@ -156,16 +161,20 @@ class _BountyMixin:
                 raise RuntimeError(
                     f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
                 )
-            horizon = _parse_iso(target.get("lease_max_until"))
-            if horizon is None:  # Pre-upgrade claims did not persist the tier ceiling.
-                start = _parse_iso(target.get("claimed_at"))
-                if start is None:
-                    raise RuntimeError("缺少租约起始时间")
-                horizon = start + timedelta(minutes=3 * _lease_minutes(target))
-            if now >= horizon:
-                raise RuntimeError("已达到累计租期上限")
             ttl = _lease_minutes(target, target.get("lease_ttl_minutes"))
-            target["lease_expires_at"] = _format_iso(min(horizon, max(expiry, now + timedelta(minutes=ttl))))
+            if target.get("unlimited_renewal") is True:
+                # S 级模型：只要在心跳窗口内持续上报进展，不设累计总时长上限；停干超时仍会被回收。
+                target["lease_expires_at"] = _format_iso(max(expiry, now + timedelta(minutes=ttl)))
+            else:
+                horizon = _parse_iso(target.get("lease_max_until"))
+                if horizon is None:  # Pre-upgrade claims did not persist the tier ceiling.
+                    start = _parse_iso(target.get("claimed_at"))
+                    if start is None:
+                        raise RuntimeError("缺少租约起始时间")
+                    horizon = start + timedelta(minutes=3 * _lease_minutes(target))
+                if now >= horizon:
+                    raise RuntimeError("已达到累计租期上限")
+                target["lease_expires_at"] = _format_iso(min(horizon, max(expiry, now + timedelta(minutes=ttl))))
             target["last_heartbeat"] = {
                 "at": _format_iso(now),
                 "progress_note": progress_note.strip()[:500],

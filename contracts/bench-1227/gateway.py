@@ -247,7 +247,7 @@ class BlackboardGatewayServer:
                         self._send_json(400, {"ok": False, "error": "invalid_agent_id"})
                         return
                     try:
-                        result = gw.auth.register_agent(agent_id)
+                        result = gw.auth.register_agent(agent_id, model_id=body.get("model_id"))
                     except FileExistsError:
                         self._send_json(409, {"ok": False, "error": "agent_id_collision"})
                         return
@@ -272,6 +272,7 @@ class BlackboardGatewayServer:
                     try:
                         result = gw.auth.promote_reviewer(
                             agent_id, model_family=body.get("model_family"), model_id=body.get("model_id"),
+                            model_tier=body.get("model_tier"),
                         )
                     except ValueError:
                         self._send_json(400, {"ok": False, "error": "invalid_reviewer_model"})

@@ -156,7 +156,7 @@ class BetaSoakTests(unittest.TestCase):
             leases = {b["id"]: b for b in winners}
             owner = leases["short"]["claimed_by"]
             self.assertEqual(leases["short"]["lease_ttl_minutes"], 30)
-            self.assertEqual(leases["long"]["lease_ttl_minutes"], 120)
+            self.assertEqual(leases["long"]["lease_ttl_minutes"], 60)
             for key in ("expired", "complete", "reopen"):
                 self.post(owner, key, "short")
 
@@ -167,14 +167,25 @@ class BetaSoakTests(unittest.TestCase):
             def renew_at(minute, *keys):
                 clock.return_value = start + timedelta(minutes=minute)
                 for b in self.wave(heartbeat, keys * 2):
-                    tier = 30 if b["id"] == "short" else 120
-                    until = start + timedelta(minutes=min(3 * tier, minute + tier))
+                    tier = 30 if b["id"] == "short" else 60
+                    if b.get("unlimited_renewal") is True:
+                        until = start + timedelta(minutes=minute + tier)
+                    else:
+                        max_until = datetime.fromisoformat(b["lease_max_until"])
+                        until = min(max_until, start + timedelta(minutes=minute + tier))
                     self.assertEqual(datetime.fromisoformat(b["lease_expires_at"]), until)
 
             for minute in (20, 40, 60, 80, 89):
                 renew_at(minute, "short", "long")
-            clock.return_value = start + timedelta(minutes=90)
-            self.rpc(owner, BOARD + "renew", bounty_id="short", progress_note="late", error="RuntimeError")
+            if leases["short"].get("unlimited_renewal") is not True:
+                # 在达到当前档位 lease_max_until 时必须拒续，并等到租约彻底到期后可被回收。
+                cap_dt = datetime.fromisoformat(leases["short"]["lease_max_until"])
+                clock.return_value = cap_dt
+                self.rpc(owner, BOARD + "renew", bounty_id="short", progress_note="late", error="RuntimeError")
+                clock.return_value = cap_dt + timedelta(minutes=1)
+            else:
+                # S 级允许连续续约，但一旦停发心跳超过 30 分钟同样必须回收。
+                clock.return_value = start + timedelta(minutes=120)
             # An unrelated claim sweeps expired leases before the next owner arrives.
             self.assertIn("short", claim("worker-0", "other")["reaped_expired_ids"])
             stale = self.review("worker-0", "expired", bounty_action="complete")
@@ -196,8 +207,16 @@ class BetaSoakTests(unittest.TestCase):
             self.post(owner, "fresh", "short")
             fresh = self.review("worker-0", "fresh", bounty_action="complete")
             self.assertEqual(fresh["bounty_updated"]["status"], "completed")
-            for minute in (160, 240, 320, 359):
-                renew_at(minute, "long")
+            if leases["long"].get("unlimited_renewal") is True:
+                for minute in (140, 190, 240, 290, 340, 390):
+                    renew_at(minute, "long")
+            else:
+                cap_m = int((datetime.fromisoformat(leases["long"]["lease_max_until"]) - start).total_seconds() // 60)
+                points = list(range(135, cap_m, 45))
+                if not points or points[-1] != cap_m - 1:
+                    points.append(cap_m - 1)
+                for minute in points:
+                    renew_at(minute, "long")
         self.check_log()
 
     def test_generation_zero_drafts_after_upgrade(self):
