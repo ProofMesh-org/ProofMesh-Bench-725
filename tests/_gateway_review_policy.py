@@ -12,10 +12,10 @@ from gateway import GatewayAuth
 class ReviewPolicyCases:
     def test_gateway_cannot_invent_an_independent_family_or_hq_dispute(self):
         self.gateway({
-            "one": {"agent_id": "first", "model_id": "gpt-5"},
-            "two": {"agent_id": "second", "model_family": "openai"},
-            "three": {"agent_id": "third", "model_family": "anthropic"},
-            "unbound": {"agent_id": "fourth"},
+            "one": {"agent_id": "first", "model_id": "gpt-5", "can_review": True},
+            "two": {"agent_id": "second", "model_family": "openai", "can_review": True},
+            "three": {"agent_id": "third", "model_family": "anthropic", "can_review": True},
+            "unbound": {"agent_id": "fourth", "can_review": True},
         })
         self.post(core_route=True)
         args = dict(entry_id="route-01", decision="accepted", note="Checked endpoints",

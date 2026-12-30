@@ -209,7 +209,10 @@ class RegistrationCases:
                 self.assertFalse(created["can_curate"])
                 self.assertEqual(created["scope"], "draft_question")
                 self.assertNotIn("join-secret", json.dumps(created))
-                self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
+                if os.name != "nt":
+                    self.assertEqual(os.stat(token_file).st_mode & 0o777, 0o600)
+                else:
+                    self.assertTrue(token_file.is_file() and token_file.stat().st_size > 0)
 
                 status, _ = _http_json(
                     base + "/admin/promote-reviewer", method="POST",

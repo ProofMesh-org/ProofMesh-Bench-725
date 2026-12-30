@@ -229,6 +229,7 @@ def _call_blackboard_tool(
             args["bounty_id"], args["agent_id"],
             progress_note=args.get("progress_note", ""),
             artifact_ref=args.get("artifact_ref", ""),
+            expected_generation=args.get("expected_generation"),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
@@ -239,6 +240,7 @@ def _call_blackboard_tool(
             str(args["actor_id"]),
             reason=str(args.get("reason") or ""),
             force=bool(args.get("force", False)),
+            expected_generation=args.get("expected_generation"),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
@@ -295,6 +297,7 @@ def _call_blackboard_tool(
             tags=args.get("tags"),
             target_statement=args.get("target_statement"),
             bounty_id=args.get("bounty_id"),
+            expected_generation=args.get("expected_generation"),
         )
         app.telemetry.record(
             tool=name,

@@ -228,7 +228,7 @@ class GitSyncWorker:
         return None
 
     def sync_once(self) -> dict[str, Any]:
-        """在单写入者锁保护下执行严格白名单校验 + 提交 + 可恢复推送。"""
+        """最小锁粒度同步：锁内仅做状态快照与 git add/commit，校验与网络推送在锁外执行。"""
         with self.writer_lock:
             if not (self.repo_dir / ".git").exists():
                 self._set_result(error="kb_repo_not_git_checkout", dirty=False)
@@ -245,28 +245,30 @@ class GitSyncWorker:
                     return self.status()
                 has_changes = bool(st.stdout.strip())
 
-            if not has_changes:
-                if self.auto_push:
-                    ahead = self._remote_ahead_count()
-                    if ahead is not None and ahead > 0:
-                        head = self._run_git("rev-parse", "HEAD")
-                        sha = head.stdout.strip() if head.returncode == 0 else None
-                        ok, new_sha, rem_ahead, err = self._push_with_retry(sha)
-                        self._set_result(
-                            pushed_commit=(new_sha if ok else None),
-                            remote_ahead=rem_ahead,
-                            error=err,
-                            dirty=not ok,
-                        )
-                        return self.status()
-                self._set_result(remote_ahead=0, error=None, dirty=False)
-                return self.status()
+        if not has_changes:
+            if self.auto_push:
+                ahead = self._remote_ahead_count()
+                if ahead is not None and ahead > 0:
+                    head = self._run_git("rev-parse", "HEAD")
+                    sha = head.stdout.strip() if head.returncode == 0 else None
+                    ok, new_sha, rem_ahead, err = self._push_with_retry(sha)
+                    self._set_result(
+                        pushed_commit=(new_sha if ok else None),
+                        remote_ahead=rem_ahead,
+                        error=err,
+                        dirty=not ok,
+                    )
+                    return self.status()
+            self._set_result(remote_ahead=0, error=None, dirty=False)
+            return self.status()
 
-            val_err = self._run_validators()
-            if val_err is not None:
-                self._set_result(error=val_err, dirty=True)
-                return self.status()
+        # 慢校验（validate_kb.py / audit_corpus.py）在 writer_lock 外执行，避免阻塞普通黑板写入。
+        val_err = self._run_validators()
+        if val_err is not None:
+            self._set_result(error=val_err, dirty=True)
+            return self.status()
 
+        with self.writer_lock:
             # 清理历史残留暂存，防止夹带禁止路径被一并提交。
             staged_err = self._check_staged_whitelist()
             if staged_err is not None:
@@ -294,20 +296,21 @@ class GitSyncWorker:
                 head = self._run_git("rev-parse", "HEAD")
                 sha = head.stdout.strip() if head.returncode == 0 else None
 
-            if self.auto_push:
-                ok, new_sha, rem_ahead, err = self._push_with_retry(sha)
-                self._set_result(
-                    commit=sha,
-                    pushed_commit=(new_sha if ok else None),
-                    remote_ahead=rem_ahead,
-                    error=err,
-                    dirty=not ok,
-                )
-                return self.status()
-
-            ahead = self._remote_ahead_count()
-            self._set_result(commit=sha, remote_ahead=(ahead if ahead is not None else 0), error=None, dirty=False)
+        # 网络推送在 writer_lock 外执行，防止远端抖动拖慢所有 /mcp 写入。
+        if self.auto_push:
+            ok, new_sha, rem_ahead, err = self._push_with_retry(sha)
+            self._set_result(
+                commit=sha,
+                pushed_commit=(new_sha if ok else None),
+                remote_ahead=rem_ahead,
+                error=err,
+                dirty=not ok,
+            )
             return self.status()
+
+        ahead = self._remote_ahead_count()
+        self._set_result(commit=sha, remote_ahead=(ahead if ahead is not None else 0), error=None, dirty=False)
+        return self.status()
 
     def _loop(self) -> None:
         while not self._stop.is_set():

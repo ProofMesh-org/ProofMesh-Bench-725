@@ -192,6 +192,7 @@ class _DraftMixin:
         next_steps: list[str] | None = None,
         title: str | None = None,
         bounty_id: str | None = None,
+        expected_generation: int | None = None,
         depends_on: list[str] | None = None,
         derived_from: list[str] | None = None,
         supersedes: list[str] | None = None,
@@ -251,8 +252,16 @@ class _DraftMixin:
             if draft_path.is_file():
                 raise FileExistsError(f"草稿已存在：{eid}，请换新 entry_id 或先完成复核")
             linked = self._linked_bounty(card["bounty_id"])
+            if expected_generation is not None:
+                if linked is None:
+                    raise KeyError(f"悬赏不存在：{card['bounty_id']}")
+                if int(linked.get("claim_generation", 0)) != int(expected_generation):
+                    raise RuntimeError(
+                        f"stale_claim_generation: expected={expected_generation}, current={linked.get('claim_generation', 0)}"
+                    )
             if linked:
                 card["core_route"] = core_route or _requires_double_review(linked)
+                card["bounty_revision"] = int(linked.get("bounty_revision") or 1)
                 if linked.get("status") == "open" or (
                     linked.get("status") == "claimed" and linked.get("claimed_by") == aid
                     and not _is_bounty_expired(linked, self._now_utc())
@@ -363,18 +372,27 @@ class _DraftMixin:
         rel_out = ""
         lean_receipt: dict[str, Any] | None = None
 
-        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
-            if not draft_path.is_file():
-                raise FileNotFoundError(f"草稿不存在：{eid}")
-            doc = json.loads(draft_path.read_text(encoding="utf-8"))
-            author_id = str(doc.get("author_id") or "").strip()
+        has_lean_input = lean_source is not None or lean_declaration is not None
+        need_lean_outside_lock = False
+        draft_snapshot_sha = ""
+        frozen_target_for_lean = ""
+        cat_for_lean = ""
+        bounty_id: str | None = None
+        pending: str | None = None
+        result_state = "draft"
+        doc: dict[str, Any] = {}
+        review_record: dict[str, Any] = {}
+        refute_targets: list[str] = []
+
+        def _prepare_and_gate(locked_doc: dict[str, Any]) -> tuple[str | None, dict[str, Any], list[str]]:
+            author_id = str(locked_doc.get("author_id") or "").strip()
             if not author_id:
                 raise ValueError(f"草稿缺少 author_id，拒绝复核：{eid}")
             if rid == author_id:
                 raise PermissionError(f"严禁自审晋级（reviewer_id == author_id == {rid!r}）")
 
             now = self._now_iso()
-            review_record = {
+            rec = {
                 "reviewer_id": rid,
                 "author_id": author_id,
                 "decision": dec,
@@ -391,11 +409,11 @@ class _DraftMixin:
                 if detail is not None:
                     if not isinstance(detail, str) or _review_placeholder(detail):
                         raise ValueError(f"{key} 必须提供可复核的具体证据")
-                    review_record[key] = detail.strip()
-                    doc.setdefault("hq_reason", key)
-            linked = self._linked_bounty(doc.get("bounty_id"))
+                    rec[key] = detail.strip()
+                    locked_doc.setdefault("hq_reason", key)
+            linked = self._linked_bounty(locked_doc.get("bounty_id"))
             if core_route or (linked and _requires_double_review(linked)):
-                doc["core_route"] = True
+                locked_doc["core_route"] = True
             # 双审绑定首审材料（目标命题、Lean 摘要、声明名、反驳对象），防止次审静默替换。
             norm_lean_sha = (
                 hashlib.sha256(lean_source.replace("\r\n", "\n").encode("utf-8")).hexdigest()
@@ -406,16 +424,16 @@ class _DraftMixin:
             norm_target = (
                 expected_type.replace("\r\n", "\n").strip()
                 if isinstance(expected_type, str) and expected_type.strip()
-                else (str(doc.get("target_statement")).strip() if doc.get("target_statement") else None)
+                else (str(locked_doc.get("target_statement")).strip() if locked_doc.get("target_statement") else None)
             )
-            if doc.get("target_statement") and expected_type is not None:
-                if expected_type.replace("\r\n", "\n").strip() != str(doc["target_statement"]).strip():
+            if locked_doc.get("target_statement") and expected_type is not None:
+                if expected_type.replace("\r\n", "\n").strip() != str(locked_doc["target_statement"]).strip():
                     raise ValueError("expected_type 与草稿冻结的 target_statement 不一致")
-            refute_targets: list[str] = list(doc.get("refutes") or [])
+            ref_targets: list[str] = list(locked_doc.get("refutes") or [])
             if refutes_entry_id:
-                refute_targets.append(_safe_id(refutes_entry_id, "refutes_entry_id"))
-            refute_targets = list(dict.fromkeys(refute_targets))
-            existing_binding = doc.get("review_binding")
+                ref_targets.append(_safe_id(refutes_entry_id, "refutes_entry_id"))
+            ref_targets = list(dict.fromkeys(ref_targets))
+            existing_binding = locked_doc.get("review_binding")
             if isinstance(existing_binding, dict):
                 if norm_lean_sha and existing_binding.get("lean_source_sha256") and norm_lean_sha != existing_binding["lean_source_sha256"]:
                     raise ValueError("双审 lean_source 摘要与首审绑定不一致")
@@ -423,19 +441,131 @@ class _DraftMixin:
                     raise ValueError("双审 lean_declaration 与首审绑定不一致")
                 if norm_target and existing_binding.get("target_statement") and norm_target != existing_binding["target_statement"]:
                     raise ValueError("双审 target_statement 与首审绑定不一致")
-                if refute_targets != list(existing_binding.get("refutes") or []) and dec == "refuted":
+                if ref_targets != list(existing_binding.get("refutes") or []) and dec == "refuted":
                     raise ValueError("双审 refutes 目标与首审绑定不一致")
-            elif _is_core(doc):
-                doc["review_binding"] = {
+            elif _is_core(locked_doc):
+                locked_doc["review_binding"] = {
                     "target_statement": norm_target,
                     "lean_source_sha256": norm_lean_sha,
                     "lean_declaration": norm_decl,
-                    "refutes": refute_targets,
+                    "refutes": ref_targets,
                 }
-            pending = _review_gate(doc, review_record)
-            doc["needs_hq_review"] = bool(doc.get("hq_reason"))
-            doc["review_history"] = [*(doc.get("review_history") or []), review_record]
-            doc["review"] = review_record
+            pend = _review_gate(locked_doc, rec)
+            locked_doc["needs_hq_review"] = bool(locked_doc.get("hq_reason"))
+            locked_doc["review_history"] = [*(locked_doc.get("review_history") or []), rec]
+            locked_doc["review"] = rec
+            return pend, rec, ref_targets
+
+        def _commit_promoted_locked(
+            locked_doc: dict[str, Any],
+            rec: dict[str, Any],
+            ref_targets: list[str],
+            verified_res: dict[str, Any] | None,
+        ) -> tuple[str, str, dict[str, Any] | None, list[str], dict[str, Any]]:
+            if self._find_formal_path(eid) is not None:
+                raise FileExistsError(f"正式卡片已存在，禁止覆盖：{eid}")
+
+            artifact_paths = [str(p).replace("\\", "/") for p in (locked_doc.get("artifact_paths") or []) if str(p).strip()]
+            artifact_hashes = dict(locked_doc.get("artifact_hashes") or {})
+            delivery_kind = str(locked_doc.get("delivery_kind") or "research_handoff")
+            evidence_level = str(locked_doc.get("evidence_level") or "analytical")
+            raw_assumptions = [str(x).strip() for x in (locked_doc.get("assumptions") or []) if str(x).strip()]
+            conditionality = str(locked_doc.get("conditionality") or ("conditional" if raw_assumptions else "unconditional"))
+            pending_lean_write: tuple[Path, str] | None = None
+            receipt: dict[str, Any] | None = None
+
+            if dec == "accepted":
+                cat = target_category or str(locked_doc.get("category") or "handoffs")
+                if cat not in VALID_CATEGORIES:
+                    raise ValueError(f"非法卡片分类：{cat!r}")
+                if verified_res is not None:
+                    assert isinstance(lean_source, str) and isinstance(lean_declaration, str)
+                    frozen_target = str(locked_doc.get("target_statement") or "").strip()
+                    axioms = list(verified_res.get("axioms") or [])
+                    norm_src = lean_source.replace("\r\n", "\n")
+                    src_sha = hashlib.sha256(norm_src.encode("utf-8")).hexdigest()
+                    lean_rel = f"kb/v3/{cat}/{eid}.lean"
+                    lean_path = self.root / lean_rel
+                    pending_lean_write = (lean_path, norm_src)
+                    if lean_rel not in artifact_paths:
+                        artifact_paths.append(lean_rel)
+                    artifact_hashes[lean_rel] = src_sha
+                    qualified_decl = str(verified_res.get("declaration") or lean_declaration.strip())
+                    receipt = {
+                        "status": "kernel_checked",
+                        "exit_code": 0,
+                        "declaration": qualified_decl,
+                        "axioms": axioms,
+                        "stdout": str(verified_res.get("stdout") or "").strip(),
+                        "stderr": str(verified_res.get("stderr") or ""),
+                        "source_sha256": src_sha,
+                        "source_path": lean_rel,
+                        "target_statement": frozen_target,
+                        "target_matched": bool(verified_res.get("target_matched", True)),
+                        "lean_version": verified_res.get("lean_version"),
+                    }
+                    rec["lean_receipt"] = receipt
+                    r_state = "verified"
+                    if delivery_kind == "research_handoff":
+                        delivery_kind = "formal_certificate"
+                    if evidence_level == "analytical":
+                        evidence_level = "lean_kernel_checked"
+                else:
+                    r_state = "reviewed"
+            else:
+                # 统一反例与自身被驳倒语义，确保磁盘、pm-atlas 与 audit_corpus.py 完全一致：
+                # 1. 有 refutes 目标：确认该反例卡自身有效 (reviewed + counterexample + refutes 边)；
+                # 2. 无 refutes 目标：本卡自身命题错误 (refuted + barriers + statement_false)。
+                locked_doc["refutation_note"] = note.strip()
+                locked_doc["refutes"] = ref_targets
+                if ref_targets:
+                    cat = target_category or "counterexamples"
+                    conditionality = "counterexample"
+                    rec["decision"] = "accepted"
+                    rec["verdict"] = "counterexample_confirmed"
+                    r_state = "reviewed"
+                else:
+                    cat = target_category or "barriers"
+                    conditionality = "refuted"
+                    rec["decision"] = "needs_revision"
+                    rec["statement_false"] = True
+                    r_state = "refuted"
+
+            edge_source = dict(locked_doc, refutes=ref_targets)
+            edges = self._validate_promotion_edges(eid, edge_source)
+            if pending_lean_write is not None:
+                _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
+            final_doc = self._build_canonical_promoted_doc(
+                entry_id=eid,
+                category=cat,
+                doc=locked_doc,
+                trust_state=r_state,
+                conditionality=conditionality,
+                edges=edges,
+                assumptions=raw_assumptions,
+                artifact_paths=artifact_paths,
+                artifact_hashes=artifact_hashes,
+                delivery_kind=delivery_kind,
+                evidence_level=evidence_level,
+                review_record=rec,
+            )
+
+            out_rel = f"kb/v3/{cat}/{eid}.json"
+            _atomic_write_json(self.root / out_rel, final_doc)
+            draft_path.unlink()
+
+            stale: list[str] = []
+            if dec == "refuted":
+                stale = self._propagate_refutation(eid, ref_targets if ref_targets else [eid])
+            return out_rel, r_state, receipt, stale, final_doc
+
+        # 阶段 1（短锁）：读取草稿并校验门卫；非 Lean 晋级直接落盘，Lean 校验放到锁外执行。
+        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+            if not draft_path.is_file():
+                raise FileNotFoundError(f"草稿不存在：{eid}")
+            raw_bytes = draft_path.read_bytes()
+            doc = json.loads(raw_bytes.decode("utf-8"))
+            pending, review_record, refute_targets = _prepare_and_gate(doc)
             bounty_id = doc.get("bounty_id")
             if pending:
                 doc["trust_state"] = "draft"
@@ -443,123 +573,68 @@ class _DraftMixin:
                 _atomic_write_json(draft_path, doc)
                 rel_out = f"kb/v3/_drafts/{eid}.json"
                 result_state = "draft"
-            else:
+            elif dec == "accepted" and has_lean_input:
                 if self._find_formal_path(eid) is not None:
                     raise FileExistsError(f"正式卡片已存在，禁止覆盖：{eid}")
-
-                artifact_paths = [str(p).replace("\\", "/") for p in (doc.get("artifact_paths") or []) if str(p).strip()]
-                artifact_hashes = dict(doc.get("artifact_hashes") or {})
-                delivery_kind = str(doc.get("delivery_kind") or "research_handoff")
-                evidence_level = str(doc.get("evidence_level") or "analytical")
-                raw_assumptions = [str(x).strip() for x in (doc.get("assumptions") or []) if str(x).strip()]
-                conditionality = str(doc.get("conditionality") or ("conditional" if raw_assumptions else "unconditional"))
-                pending_lean_write: tuple[Path, str] | None = None
-
-                if dec == "accepted":
-                    cat = target_category or str(doc.get("category") or "handoffs")
-                    if cat not in VALID_CATEGORIES:
-                        raise ValueError(f"非法卡片分类：{cat!r}")
-                    if lean_source is not None or lean_declaration is not None:
-                        if not (isinstance(lean_source, str) and lean_source.strip() and isinstance(lean_declaration, str) and lean_declaration.strip()):
-                            raise ValueError("启用 Lean 内核晋级必须同时提供非空 lean_source 与 lean_declaration")
-                        frozen_target = doc.get("target_statement")
-                        if not isinstance(frozen_target, str) or not frozen_target.strip():
-                            raise ValueError("启用 Lean verified 晋级必须在草稿中冻结非空 target_statement")
-                        verify_res = self._run_lean_verify(
-                            lean_source,
-                            lean_declaration.strip(),
-                            lean_command=lean_command,
-                            expected_type=frozen_target.strip(),
-                        )
-                        axioms = list(verify_res.get("axioms") or [])
-                        non_std = [a for a in axioms if a not in STANDARD_LEAN_AXIOMS]
-                        if verify_res.get("status") != "kernel_checked" or verify_res.get("exit_code") != 0 or non_std:
-                            raise RuntimeError(
-                                f"Lean 内核核验未通过（status={verify_res.get('status')}, "
-                                f"reason={verify_res.get('reason')}, "
-                                f"exit_code={verify_res.get('exit_code')}, non_standard_axioms={non_std}）"
-                            )
-                        norm_src = lean_source.replace("\r\n", "\n")
-                        src_bytes = norm_src.encode("utf-8")
-                        src_sha = hashlib.sha256(src_bytes).hexdigest()
-                        lean_rel = f"kb/v3/{cat}/{eid}.lean"
-                        lean_path = self.root / lean_rel
-                        pending_lean_write = (lean_path, norm_src)
-                        if lean_rel not in artifact_paths:
-                            artifact_paths.append(lean_rel)
-                        artifact_hashes[lean_rel] = src_sha
-                        qualified_decl = str(verify_res.get("declaration") or lean_declaration.strip())
-                        lean_receipt = {
-                            "status": "kernel_checked",
-                            "exit_code": 0,
-                            "declaration": qualified_decl,
-                            "axioms": axioms,
-                            "stdout": str(verify_res.get("stdout") or "").strip(),
-                            "stderr": str(verify_res.get("stderr") or ""),
-                            "source_sha256": src_sha,
-                            "source_path": lean_rel,
-                            "target_statement": frozen_target.strip(),
-                            "target_matched": bool(verify_res.get("target_matched", True)),
-                            "lean_version": verify_res.get("lean_version"),
-                        }
-                        review_record["lean_receipt"] = lean_receipt
-                        result_state = "verified"
-                        if delivery_kind == "research_handoff":
-                            delivery_kind = "formal_certificate"
-                        if evidence_level == "analytical":
-                            evidence_level = "lean_kernel_checked"
-                    else:
-                        result_state = "reviewed"
-                else:
-                    # 统一反例与自身被驳倒语义，确保磁盘、pm-atlas 与 audit_corpus.py 完全一致：
-                    # 1. 有 refutes 目标：确认该反例卡自身有效 (reviewed + counterexample + refutes 边)；
-                    # 2. 无 refutes 目标：本卡自身命题错误 (refuted + barriers + statement_false)。
-                    doc["refutation_note"] = note.strip()
-                    doc["refutes"] = refute_targets
-                    if refute_targets:
-                        cat = target_category or "counterexamples"
-                        conditionality = "counterexample"
-                        review_record["decision"] = "accepted"
-                        review_record["verdict"] = "counterexample_confirmed"
-                        result_state = "reviewed"
-                    else:
-                        cat = target_category or "barriers"
-                        conditionality = "refuted"
-                        review_record["decision"] = "needs_revision"
-                        review_record["statement_false"] = True
-                        result_state = "refuted"
-
-                edge_source = dict(doc, refutes=refute_targets)
-                edges = self._validate_promotion_edges(eid, edge_source)
-                if pending_lean_write is not None:
-                    _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
-                doc = self._build_canonical_promoted_doc(
-                    entry_id=eid,
-                    category=cat,
-                    doc=doc,
-                    trust_state=result_state,
-                    conditionality=conditionality,
-                    edges=edges,
-                    assumptions=raw_assumptions,
-                    artifact_paths=artifact_paths,
-                    artifact_hashes=artifact_hashes,
-                    delivery_kind=delivery_kind,
-                    evidence_level=evidence_level,
-                    review_record=review_record,
+                cat_for_lean = target_category or str(doc.get("category") or "handoffs")
+                if cat_for_lean not in VALID_CATEGORIES:
+                    raise ValueError(f"非法卡片分类：{cat_for_lean!r}")
+                if not (isinstance(lean_source, str) and lean_source.strip() and isinstance(lean_declaration, str) and lean_declaration.strip()):
+                    raise ValueError("启用 Lean 内核晋级必须同时提供非空 lean_source 与 lean_declaration")
+                frozen_target = doc.get("target_statement")
+                if not isinstance(frozen_target, str) or not frozen_target.strip():
+                    raise ValueError("启用 Lean verified 晋级必须在草稿中冻结非空 target_statement")
+                draft_snapshot_sha = hashlib.sha256(raw_bytes).hexdigest()
+                frozen_target_for_lean = frozen_target.strip()
+                need_lean_outside_lock = True
+            else:
+                rel_out, result_state, lean_receipt, marked_stale, doc = _commit_promoted_locked(
+                    doc, review_record, refute_targets, None
                 )
 
-                rel_out = f"kb/v3/{cat}/{eid}.json"
-                target_path = self.root / rel_out
-                _atomic_write_json(target_path, doc)
-                draft_path.unlink()
-
-                if dec == "refuted":
-                    marked_stale = self._propagate_refutation(eid, refute_targets if refute_targets else [eid])
+        # 阶段 2（锁外）：执行耗时 Lean 内核核验，不阻塞并发 post_card / list_drafts / 其他复核。
+        if need_lean_outside_lock:
+            assert isinstance(lean_source, str) and isinstance(lean_declaration, str)
+            verify_res = self._run_lean_verify(
+                lean_source,
+                lean_declaration.strip(),
+                lean_command=lean_command,
+                expected_type=frozen_target_for_lean,
+            )
+            axioms = list(verify_res.get("axioms") or [])
+            non_std = [a for a in axioms if a not in STANDARD_LEAN_AXIOMS]
+            if verify_res.get("status") != "kernel_checked" or verify_res.get("exit_code") != 0 or non_std:
+                raise RuntimeError(
+                    f"Lean 内核核验未通过（status={verify_res.get('status')}, "
+                    f"reason={verify_res.get('reason')}, "
+                    f"exit_code={verify_res.get('exit_code')}, non_standard_axioms={non_std}）"
+                )
+            # 阶段 3（短锁）：复核草稿字节摘要未发生变化后原子提交晋级。
+            with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+                if not draft_path.is_file():
+                    raise RuntimeError(f"Lean 核验期间草稿已被处理或删除：{eid}")
+                cur_bytes = draft_path.read_bytes()
+                if hashlib.sha256(cur_bytes).hexdigest() != draft_snapshot_sha:
+                    raise RuntimeError(f"Lean 核验期间草稿发生变化，拒绝晋级：{eid}")
+                doc = json.loads(cur_bytes.decode("utf-8"))
+                pending, review_record, refute_targets = _prepare_and_gate(doc)
+                bounty_id = doc.get("bounty_id")
+                if pending:
+                    doc["trust_state"] = "draft"
+                    doc["verification_status"] = pending
+                    _atomic_write_json(draft_path, doc)
+                    rel_out = f"kb/v3/_drafts/{eid}.json"
+                    result_state = "draft"
+                else:
+                    rel_out, result_state, lean_receipt, marked_stale, doc = _commit_promoted_locked(
+                        doc, review_record, refute_targets, verify_res
+                    )
 
         if bounty_id and bounty_action and pending not in ("needs_second_review", "disputed"):
             if bounty_action != "complete" or result_state in ("reviewed", "verified"):
                 bounty_updated = self._update_bounty_after_review(
                     str(bounty_id), bounty_action, rid, doc.get("claim_generation"), doc.get("claim_status"),
+                    expected_revision=doc.get("bounty_revision"),
                 )
 
         return {
