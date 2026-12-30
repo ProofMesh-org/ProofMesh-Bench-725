@@ -16,7 +16,8 @@ from .scorer import score
 from .workspace import seal_baton, start_baton
 
 PROP = "∀ f : Nat → Nat, f 0 = 0 → (∀ n, f (Nat.succ n) = Nat.succ (f n)) → ∀ n, f n = n"
-UPSTREAM = """theorem stepResult : ∀ f : Nat → Nat, (∀ n, f (Nat.succ n) = Nat.succ (f n)) → ∀ n, f n = f 0 + n := by
+STEP_PROP = "∀ f : Nat → Nat, (∀ n, f (Nat.succ n) = Nat.succ (f n)) → ∀ n, f n = f 0 + n"
+UPSTREAM = f"""theorem stepResult : {STEP_PROP} := by
   intro f h n
   induction n with
   | zero => rfl
@@ -73,6 +74,7 @@ def sample_observation(arm: str, index: int, first: str) -> dict:
                               barriers="Base case required.", evidence=["See attached proof or notes."],
                               next_steps=["Check the base case."])
         if index == 0:
+            obs["handoff"]["target_statement"] = STEP_PROP
             obs["review_files"].append("Step.lean")
             obs["review"].update(lean_path="Step.lean", declaration="stepResult")
         elif index == 1:

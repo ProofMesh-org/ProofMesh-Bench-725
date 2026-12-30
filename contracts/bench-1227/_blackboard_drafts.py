@@ -505,7 +505,7 @@ class _DraftMixin:
                         "source_sha256": src_sha,
                         "source_path": lean_rel,
                         "target_statement": frozen_target,
-                        "target_matched": bool(verified_res.get("target_matched", True)),
+                        "target_matched": verified_res["target_matched"],
                         "lean_version": verified_res.get("lean_version"),
                     }
                     if replay_res is not None:
@@ -615,7 +615,8 @@ class _DraftMixin:
             )
             axioms = list(verify_res.get("axioms") or [])
             non_std = [a for a in axioms if a not in STANDARD_LEAN_AXIOMS]
-            if verify_res.get("status") != "kernel_checked" or verify_res.get("exit_code") != 0 or non_std:
+            if (verify_res.get("status") != "kernel_checked" or verify_res.get("exit_code") != 0
+                    or verify_res.get("target_matched") is not True or non_std):
                 raise RuntimeError(
                     f"Lean 内核核验未通过（status={verify_res.get('status')}, "
                     f"reason={verify_res.get('reason')}, "

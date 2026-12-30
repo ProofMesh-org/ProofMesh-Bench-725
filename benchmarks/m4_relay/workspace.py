@@ -260,13 +260,15 @@ def _publish(work: Path, record: dict) -> None:
             raw = (work / review["lean_path"]).read_bytes()
             require(checked_lean(audit_source(raw.decode("utf-8"))), "cannot promote without a clean Lean audit")
             artifact = (review["lean_path"], raw, review["declaration"])
-            state = record["trust_state"] = "verified"
+            if item.target_statement:
+                state = "verified"
         path = handoff.promote_draft_to_kb_v3(
             kb, baton, reviewer_id=review["reviewer_id"], author_id=item.author_id,
             decision="accepted" if decision == "accepted" else "needs_revision",
             statement_false=decision == "refuted", review_note=review["note"],
             lean_artifact=artifact, lean_command=lean_command() if artifact else None)
         require(load_json(path)["trust_state"] == state, "inconsistent promotion")
+        record["trust_state"] = state
     record["needs_recheck"] = atlas_state(kb, [baton, *item.depends_on])
 
 

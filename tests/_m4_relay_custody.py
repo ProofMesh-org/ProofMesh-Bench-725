@@ -25,6 +25,37 @@ from _m4_relay_fixtures import NEED_TOOLS, REAL_TOOLS, alter
 
 
 class BatonCustodyCases:
+    def test_frozen_goal_cannot_be_replaced_by_a_handoff_type(self):
+        obs = demo.sample_observation("C", 2, now())
+        obs["claims"] = [dict(path="Result.lean", declaration="conclusion", goal_id="identity")]
+        validated = workspace.validate_observation(obs, "C", "alice", self.plan)
+        self.assertEqual(validated["handoff"]["target_statement"], demo.PROP)
+        obs["handoff"]["target_statement"] = "True"
+        with self.assertRaisesRegex(ValueError, "target_statement conflicts"):
+            workspace.validate_observation(obs, "C", "alice", self.plan)
+
+    @unittest.skipUnless(REAL_TOOLS, NEED_TOOLS)
+    def test_seal_checks_the_frozen_lean_type(self):
+        for i, target in enumerate(("∀ n : Nat, n = 0", "(0 : Nat) = 0", None)):
+            with self.subTest(target=target):
+                self.root = self.base / f"binding-{i}"
+                self.plan = demo.init_sample(self.root)
+                work = self.start("C")
+                obs = self.obs(work, "C")
+                (work / "Step.lean").write_bytes(b"theorem fixedZero : (0 : Nat) = 0 := rfl")
+                obs["review_files"].append("Step.lean")
+                obs["review"].update(lean_path="Step.lean", declaration="fixedZero")
+                obs["handoff"].pop("target_statement", None)
+                if target:
+                    obs["handoff"]["target_statement"] = target
+                if i == 0:
+                    with self.assertRaisesRegex(ValueError, "target_type_mismatch"):
+                        self.seal("C", 0, obs)
+                    self.assertFalse(workspace.seal_dir(self.root, "C", "one-hop").exists())
+                else:
+                    result = self.seal("C", 0, obs)
+                    self.assertEqual(result["trust_state"], "verified" if target else "reviewed")
+
     def test_p1_6_late_handoff_and_its_dependent_do_not_propagate(self):
         self.root = self.base / "late"
         self.plan = demo.init_sample(self.root, synthetic=False)
