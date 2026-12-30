@@ -109,7 +109,8 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(self.rpc(SUBMIT, dict(fields, evidence_summary="LGTM"))["attempts_remaining"], 1)
         self.assertFalse(self.identity()["can_review"])
         self.assertEqual(self.rpc(SUBMIT, fields), {"ok": True, "can_review": True, "can_curate": False})
-        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.server.auth = GatewayAuth.from_json_file(self.path)
         identity = self.identity()
         self.assertTrue(identity["can_review"])

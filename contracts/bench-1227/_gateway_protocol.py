@@ -49,13 +49,14 @@ _WRITE_TOOLS = frozenset(
         "pm1227_blackboard_release",
         "pm1227_blackboard_renew",
         "pm1227_blackboard_post",
-        "pm1227_blackboard_review",
         "pm1227_blackboard_curate",
         "pm1227_pm_submit_handoff",
         "pm1227_pm_review",
         "pm1227_atlas_refresh",
     }
 )
+# review_draft 自带草稿锁且 Lean 内核核验可能耗时较长，不占用全局 writer_lock，但成功后仍触发同步。
+_SYNC_TRIGGER_TOOLS = _WRITE_TOOLS | frozenset({"pm1227_blackboard_review"})
 
 
 def _now_iso() -> str:
@@ -84,7 +85,7 @@ def _check_and_bind_identity(
     args = dict(arguments or {})
     agent_id = identity["agent_id"]
     can_curate = bool(identity.get("can_curate", False))
-    can_review = bool(identity.get("can_review", True))
+    can_review = bool(identity.get("can_review", False))
     scope = str(identity.get("scope") or "full").strip().lower()
     if scope != "full" and tool_name not in _SCOPED_TOOLS.get(scope, ()):
         return args, "当前令牌仅允许只读查询、草稿/问题提交及已授予的复核操作"

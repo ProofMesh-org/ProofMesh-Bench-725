@@ -45,7 +45,7 @@ try:
         REGISTRATION_GLOBAL_LIMIT, REGISTRATION_GLOBAL_WINDOW_SECS,
         REGISTRATION_MAX_IP_KEYS, REGISTRATION_PER_IP_LIMIT, REGISTRATION_WINDOW_SECS,
         _DRAFT_QUESTION_TOOLS, _LOOPBACK_HOSTS, _REGISTER_AGENT_RE,
-        _RESERVED_AGENT_PREFIXES, _SCOPED_TOOLS, _WRITE_TOOLS,
+        _RESERVED_AGENT_PREFIXES, _SCOPED_TOOLS, _SYNC_TRIGGER_TOOLS, _WRITE_TOOLS,
         _check_and_bind_identity, _now_iso, _safe_int_header,
     )
     from _gateway_sync import GitSyncWorker
@@ -365,12 +365,12 @@ class BlackboardGatewayServer:
                 if tool_name in _WRITE_TOOLS:
                     with gw.writer_lock:
                         resp = gw.app.handle_jsonrpc(msg, meta=meta)
-                    if resp is not None and gw.git_sync is not None:
-                        res_obj = resp.get("result") or {}
-                        if not res_obj.get("isError", False):
-                            gw.git_sync.mark_dirty()
                 else:
                     resp = gw.app.handle_jsonrpc(msg, meta=meta)
+                if tool_name in _SYNC_TRIGGER_TOOLS and resp is not None and gw.git_sync is not None:
+                    res_obj = resp.get("result") or {}
+                    if not res_obj.get("isError", False):
+                        gw.git_sync.mark_dirty()
 
                 if resp is None:
                     self._send_json(204, {})

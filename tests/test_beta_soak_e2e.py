@@ -49,7 +49,7 @@ class BetaSoakTests(unittest.TestCase):
         self.tokens = root / "tokens.json"
         self.log = root / "calls.jsonl"
         self.actors = {
-            f"worker-{i}": {"agent_id": f"worker-{i}", "model_id": model}
+            f"worker-{i}": {"agent_id": f"worker-{i}", "model_id": model, "can_review": True}
             for i, model in enumerate(("gpt-5", "codex-mini", "claude-4", "gemini-pro") * 5)
         }
         auth = GatewayAuth({**self.actors, "editor": {"agent_id": "hq", "can_curate": True}},
@@ -247,7 +247,8 @@ class BetaSoakTests(unittest.TestCase):
 
     def records(self):
         with self.tokens.open(encoding="utf-8") as stream:
-            self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o777, 0o600)
             return json.load(stream)
 
     def test_malformed_credentials_before_rate_limiting(self):

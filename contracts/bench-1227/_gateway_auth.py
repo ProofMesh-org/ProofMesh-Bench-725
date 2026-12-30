@@ -61,7 +61,7 @@ class GatewayAuth:
                 "model_id": info.get("model_id"),
                 "model_family": provisioned_family(info),
                 "role": str(info.get("role") or "explorer").strip().lower(),
-                "can_review": bool(info.get("can_review", True)),
+                "can_review": bool(info.get("can_review", False)),
                 "can_curate": bool(info.get("can_curate", False)),
                 "scope": str(info.get("scope") or "full").strip().lower(),
             }
@@ -118,7 +118,8 @@ class GatewayAuth:
         fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                os.fchmod(stream.fileno(), 0o600)
+                if os.name != "nt" and hasattr(os, "fchmod"):
+                    os.fchmod(stream.fileno(), 0o600)
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())

@@ -292,12 +292,19 @@ class GatewayTelemetryCases:
         self.gateway()
         before = self.app.telemetry.summary()
         self.assertEqual(before["total_calls"], 2001)
+        # 顶层与 total_calls 同分母（全量累计）；滚动窗口单独置于 rolling_window。
+        self.assertEqual(before["input_tokens"], 2008)
+        self.assertEqual(before["error_calls"], 1)
+        self.assertAlmostEqual(before["error_rate"], 1 / 2001)
+        win = before["rolling_window"]
+        self.assertEqual(win["window_calls"], 2000)
+        self.assertEqual(win["window_capacity"], 2000)
+        self.assertEqual(win["window_input_tokens"], 2000)
+        self.assertEqual(win["window_error_calls"], 0)
         self.assertEqual(before["by_tool"], {"kept": 2000})
-        self.assertEqual(before["input_tokens"], 2000)
         self.assertEqual(before["by_model"], {})
         self.assertEqual(before["by_agent"], {})
         self.assertEqual(before["token_header_missing_rate"], 1 / 2001)
-        self.assertEqual(before["error_calls"], 0)
         original = Path.open
         reads = []
 

@@ -116,11 +116,15 @@ async function tick() {
       ['HQ 证据预警', ov.hq_alert_count || 0],
       ['开放/已认领悬赏', (ov.open_bounties || []).length + ' / ' + (ov.claimed_bounties_count || 0)],
       ['可回收过期租约', ov.expired_reclaimable_count || 0],
-      ['总调用', tel.total_calls || 0],
+      ['总调用（全量累计）', tel.total_calls || 0],
+      ['全量错误数 / 错误率', (tel.error_calls || 0) + ' / ' + ((tel.error_rate || 0) * 100).toFixed(1) + '%'],
+      ['全量 Token 累计', tel.total_tokens || 0],
+      ['滚动窗口样本 (≤' + ((tel.rolling_window && tel.rolling_window.window_capacity) || 2000) + ')', (tel.rolling_window && tel.rolling_window.window_calls) || 0],
+      ['窗口错误 / Token', ((tel.rolling_window && tel.rolling_window.window_error_calls) || 0) + ' / ' + ((tel.rolling_window && tel.rolling_window.window_tokens) || 0)],
       ['Token 头缺失率', ((tel.token_header_missing_rate || 0) * 100).toFixed(1) + '%'],
       ['平均耗时 (ms)', tel.avg_duration_ms || 0],
       ['累计重试', tel.total_retries || 0],
-      ['遥测写入失败', tel.telemetry_write_errors || 0],
+      ['遥测写入失败（持久化）', tel.telemetry_write_errors || 0],
     ];
     document.getElementById('kpis').innerHTML = kpis.map(([l,v]) =>
       `<div class="card"><div class="label">${esc(l)}</div><div class="kpi">${esc(v)}</div></div>`

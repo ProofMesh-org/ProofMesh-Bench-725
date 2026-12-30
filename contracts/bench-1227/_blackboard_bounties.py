@@ -23,7 +23,7 @@ class _BountyMixin:
 
     def _update_bounty_after_review(
         self, bounty_id: str, action: str, actor_id: str, generation: int | None,
-        claim_status: str | None,
+        claim_status: str | None, expected_revision: int | None = None,
     ) -> dict[str, Any] | None:
         if action not in ("complete", "reopen"):
             raise ValueError(f"非法 bounty_action：{action!r}，可选 ('complete', 'reopen')")
@@ -33,6 +33,9 @@ class _BountyMixin:
             bounties = list(doc.get("bounties") or [])
             target = next((b for b in bounties if b.get("id") == bounty_id), None)
             if target is None or generation is None or target.get("claim_generation", 0) != generation:
+                return None
+            current_rev = int(target.get("bounty_revision") or 1)
+            if expected_revision is not None and current_rev != int(expected_revision):
                 return None
             # Even generation zero can represent a pre-#128 lease. Release/reaping
             # preserves the generation, so only an explicit open snapshot proves eligibility.
@@ -128,6 +131,7 @@ class _BountyMixin:
         *,
         progress_note: str = "",
         artifact_ref: str = "",
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         """仅允许当前租户凭进展续租。窗口从本次心跳起算，不叠加剩余时间。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -148,6 +152,10 @@ class _BountyMixin:
                 raise RuntimeError(f"悬赏 {bid} 无有效租约")
             if target.get("claimed_by") != aid:
                 raise PermissionError(f"仅当前认领者可续租悬赏 {bid}")
+            if expected_generation is not None and int(target.get("claim_generation", 0)) != int(expected_generation):
+                raise RuntimeError(
+                    f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
+                )
             horizon = _parse_iso(target.get("lease_max_until"))
             if horizon is None:  # Pre-upgrade claims did not persist the tier ceiling.
                 start = _parse_iso(target.get("claimed_at"))
@@ -174,6 +182,7 @@ class _BountyMixin:
         *,
         reason: str = "",
         force: bool = False,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         """主动退单或由编辑部强制释放悬赏，使其回到 `open` 状态。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -190,6 +199,10 @@ class _BountyMixin:
             owner = target.get("claimed_by")
             if not force and owner != aid:
                 raise PermissionError(f"仅认领者 {owner} 或编辑部（force=True）可释放悬赏 {bid}")
+            if not force and expected_generation is not None and int(target.get("claim_generation", 0)) != int(expected_generation):
+                raise RuntimeError(
+                    f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
+                )
             now_str = self._now_iso()
             target["status"] = "open"
             target["last_released_by"] = aid
@@ -270,6 +283,7 @@ class _BountyMixin:
                             "task_type": _task_type(item),
                             "requires_double_review": _requires_double_review(item),
                             "claim_generation": 0,
+                            "bounty_revision": 1,
                             "priority": priority,
                             "status": "open",
                             "claimed_by": None,

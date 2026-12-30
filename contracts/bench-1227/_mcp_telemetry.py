@@ -19,6 +19,7 @@ class _TelemetryStats:
     def __init__(self) -> None:
         self.calls = self.missing = self.timed = self.retries = 0
         self.elapsed = 0.0
+        self.total_errors = self.total_inputs = self.total_outputs = 0
         self.window: deque[dict[str, Any]] = deque(maxlen=2000)
         self.tools: Counter[str] = Counter()
         self.agents: Counter[str] = Counter()
@@ -60,6 +61,9 @@ class _TelemetryStats:
             "input_tokens": count("input_tokens"), "output_tokens": count("output_tokens"),
         }
         self.calls += 1
+        self.total_errors += int(not row["ok"])
+        self.total_inputs += row["input_tokens"]
+        self.total_outputs += row["output_tokens"]
         present = event.get("token_headers_present")
         if present is None:  # Old logs predate the presence flag.
             present = all(event.get(k) is not None for k in ("input_tokens", "output_tokens"))
@@ -74,18 +78,35 @@ class _TelemetryStats:
         self.window.append(row)
 
     def snapshot(self) -> dict[str, Any]:
+        win_calls = len(self.window)
         return {
+            # 全量无截断累计（同一分母 total_calls）
             "total_calls": self.calls,
+            "error_calls": self.total_errors,
+            "error_rate": self.total_errors / self.calls if self.calls else 0.0,
+            "input_tokens": self.total_inputs,
+            "output_tokens": self.total_outputs,
+            "total_tokens": self.total_inputs + self.total_outputs,
             "token_telemetry_mode": "reference_only",
             "token_header_missing_rate": self.missing / self.calls if self.calls else 0.0,
             "avg_duration_ms": round(self.elapsed / self.timed, 3) if self.timed else 0.0,
-            "total_retries": self.retries, "error_calls": self.errors,
-            "input_tokens": self.inputs, "output_tokens": self.outputs,
-            "total_tokens": self.inputs + self.outputs,
+            "total_retries": self.retries,
+            # 最近 2000 条滚动窗口明细（独立分母 window_calls）
+            "rolling_window": {
+                "window_calls": win_calls,
+                "window_capacity": self.window.maxlen,
+                "window_error_calls": self.errors,
+                "window_error_rate": self.errors / win_calls if win_calls else 0.0,
+                "window_input_tokens": self.inputs,
+                "window_output_tokens": self.outputs,
+                "window_tokens": self.inputs + self.outputs,
+                "window_start_ts": self.window[0].get("ts") if win_calls else None,
+                "window_end_ts": self.window[-1].get("ts") if win_calls else None,
+            },
             "by_tool": dict(self.tools.most_common(12)),
             "by_model": {k: v.copy() for k, v in self.models.items()},
             "by_agent": dict(self.agents.most_common(20)),
-            "recent": [self.window[-i].copy() for i in range(1, min(15, len(self.window)) + 1)],
+            "recent": [self.window[-i].copy() for i in range(1, min(15, win_calls) + 1)],
         }
 
 
@@ -99,8 +120,26 @@ class TelemetryLogger:
         self._file_id: tuple[int, int] | None = None
         self._offset = 0
         self._mtime = 0
-        self.telemetry_write_errors = 0
+        self._errors_path = self.path.with_name(self.path.name + ".errors.json")
+        self.telemetry_write_errors = self._load_write_errors()
         self._refresh()
+
+    def _load_write_errors(self) -> int:
+        try:
+            data = json.loads(self._errors_path.read_text(encoding="utf-8"))
+            val = data.get("telemetry_write_errors", 0)
+            return int(val) if type(val) is int and val >= 0 else 0
+        except (OSError, ValueError, TypeError, AttributeError):
+            return 0
+
+    def _persist_write_errors(self) -> None:
+        try:
+            self._errors_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._errors_path.with_name(self._errors_path.name + ".tmp")
+            tmp.write_text(json.dumps({"telemetry_write_errors": self.telemetry_write_errors}) + "\n", encoding="utf-8")
+            tmp.replace(self._errors_path)
+        except OSError:
+            pass
 
     def _refresh(self) -> None:
         """Read only new bytes, rebuilding on replacement or truncation."""
@@ -195,3 +234,4 @@ class TelemetryLogger:
             except Exception:
                 # Do not turn a committed tool call into an error or retry logging it.
                 self.telemetry_write_errors += 1
+                self._persist_write_errors()
