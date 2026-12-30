@@ -138,9 +138,13 @@ class Research1227App:
             if name in ("pm1227_list_variant_subgoals", "pm1227_verify_variant_submission"):
                 if name == "pm1227_list_variant_subgoals":
                     res = {"variants": variant_matrix.list_variant_subgoals()}
+                    extra = None
                 else:
                     res = variant_matrix.verify_variant_submission(args.get("variant_id"), args.get("answer"))
-                self.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000, meta=meta)
+                    extra = {"variant_id": args.get("variant_id"), "passed": bool(res.get("passed"))}
+                self.telemetry.record(
+                    tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000, extra=extra, meta=meta
+                )
                 return _mcp_tool_result(res)
 
             if name == "pm1227_atlas_query":
@@ -152,6 +156,12 @@ class Research1227App:
                 root = self.kb_v3_root
                 if root is None and self.blackboard is not None:
                     root = self.blackboard.root / "kb" / "v3"
+                m = meta or {}
+                audit_ctx = {
+                    k: m[k]
+                    for k in ("request_id", "agent_id", "baton_id", "arm", "role")
+                    if m.get(k) is not None
+                }
                 res = query_atlas(
                     self._require_atlas(), root,
                     str(args["query"]),
@@ -166,6 +176,7 @@ class Research1227App:
                     include_drafts=args.get("include_drafts", False),
                     min_trust=args.get("min_trust"),
                     limit=int(args.get("limit", 10)),
+                    audit_context=audit_ctx or None,
                 )
                 retrieval_status = str(res.get("retrieval_status") or "query_failed")
                 ok = bool(res.get("ok", False))

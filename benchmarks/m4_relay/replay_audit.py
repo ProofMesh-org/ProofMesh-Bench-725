@@ -108,6 +108,8 @@ def audit_arm(root: Path, arm: str) -> dict:
                    lean_files=proofs, lean_clean=clean, claims=claims, sources=sources,
                    handover_ms=millis(e["started_at"], first) if first and rows else None,
                    known_barrier_repeats=repeats, attempted_routes=e["attempted_routes"])
+        if e.get("source_traceability_warning"):
+            row["source_traceability_warning"] = e["source_traceability_warning"]
         rows.append(row)
         if baton not in excluded and (e["trust_state"] == "refuted" or
                                       (accepted and e.get("handoff", {}).get("delivery_kind") == "barrier_report")):
@@ -124,9 +126,16 @@ def audit_arm(root: Path, arm: str) -> dict:
 def source_metrics(rows: list[dict]) -> dict:
     refs = [s for row in rows for s in row["sources"]]
     traced = sum(s["traced"] for s in refs)
+    missing_batons = [
+        row["baton_id"] for row in rows
+        if row.get("source_traceability_warning") == "legacy_observation_without_sources"
+    ]
     return dict(unreviewed_used_as_fact_count=sum(s["contamination"] for s in refs),
                 upstream_traceability_rate=traced / len(refs) if refs else None,
-                traced_sources=traced, sources_total=len(refs))
+                traced_sources=traced, sources_total=len(refs),
+                missing_sources_count=len(missing_batons),
+                missing_sources_batons=missing_batons,
+                source_telemetry_missing=bool(missing_batons))
 
 
 def read_audit(root: Path, plan: dict, arm: str) -> dict:

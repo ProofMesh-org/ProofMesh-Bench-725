@@ -190,6 +190,13 @@ def markdown(report: dict) -> str:
             keys = ("n", "handover_comprehension_min", "known_deadend_repeat_rate",
                     "cross_agent_verified_reuse_rate", "tokens_used", "cumulative_baton_ms", "elapsed_wall_clock_ms")
             lines.append(f"| {a} | " + " | ".join(_fmt(row[k]) for k in keys) + " |")
+        missing_rows = [
+            f"{a}: {', '.join(row['missing_sources_batons'])}"
+            for a, row in report[key]["arms"].items()
+            if row.get("source_telemetry_missing")
+        ]
+        if missing_rows:
+            lines += ["", f"Missing `sources` telemetry: {'; '.join(missing_rows)}."]
     lines += ["", "## Paired costs", "", "| Baton | Primary | B tokens | C tokens | Baton ms | Wall ms |",
               "|---|:---:|---:|---:|---:|---:|"]
     for pair in report["paired_telemetry"]:
