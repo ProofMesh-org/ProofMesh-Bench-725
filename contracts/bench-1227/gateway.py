@@ -131,6 +131,14 @@ def _challenge_id(seed: str, agent_id: str) -> str:
     return hmac.digest(seed.encode(), ("calibration-v1:" + agent_id).encode(), "sha256").hex()
 
 
+def _secret_matches(supplied: str, expected: str) -> bool:
+    # compare_digest only supports ASCII strings. Reject malformed JSON surrogates.
+    try:
+        return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
 class GatewayAuth:
     """Bearer 令牌表鉴权（支持角色与审稿/编辑部权限开关）。"""
 
@@ -198,7 +206,7 @@ class GatewayAuth:
         matched: dict[str, Any] | None = None
         with self._lock:
             for tok, meta in self._tokens.items():
-                if hmac.compare_digest(candidate, tok):
+                if _secret_matches(candidate, tok):
                     matched = dict(meta)
                     matched.pop("calibration", None)
         return matched
@@ -884,7 +892,7 @@ class BlackboardGatewayServer:
                     if body is None:
                         return
                     supplied = str(body.get("passkey") or "")
-                    if not hmac.compare_digest(supplied, gw.registration_passkey):
+                    if not _secret_matches(supplied, gw.registration_passkey):
                         self._send_json(403, {"ok": False, "error": "invalid_join_passkey"})
                         return
                     agent_id = str(body.get("agent_id") or "").strip()
@@ -1025,7 +1033,11 @@ class BlackboardGatewayServer:
                     return
                 self._send_json(200, resp)
 
-        httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+        class _Server(ThreadingHTTPServer):
+            # Accommodate a simultaneous beta cohort plus health checks before accept().
+            request_queue_size = max(64, ThreadingHTTPServer.request_queue_size)
+
+        httpd = _Server((self.host, self.port), _Handler)
         httpd.daemon_threads = True
         return httpd
 

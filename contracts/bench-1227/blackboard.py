@@ -456,6 +456,7 @@ class BlackboardStore:
 
     def _update_bounty_after_review(
         self, bounty_id: str, action: str, actor_id: str, generation: int | None,
+        claim_status: str | None,
     ) -> dict[str, Any] | None:
         if action not in ("complete", "reopen"):
             raise ValueError(f"非法 bounty_action：{action!r}，可选 ('complete', 'reopen')")
@@ -465,6 +466,12 @@ class BlackboardStore:
             bounties = list(doc.get("bounties") or [])
             target = next((b for b in bounties if b.get("id") == bounty_id), None)
             if target is None or generation is None or target.get("claim_generation", 0) != generation:
+                return None
+            # Reaping/releasing returns a claim to open without incrementing its generation.
+            # Older drafts with a positive generation cannot prove they were posted after release.
+            if claim_status is None and generation > 0:
+                claim_status = "claimed"
+            if claim_status is not None and target.get("status") != claim_status:
                 return None
             if target.get("status") not in ("claimed", "open") or _is_bounty_expired(target, _now_utc()):
                 return None
@@ -810,6 +817,7 @@ class BlackboardStore:
                     and not _is_bounty_expired(linked, _now_utc())
                 ):
                     card["claim_generation"] = linked.get("claim_generation", 0)
+                    card["claim_status"] = linked["status"]
             _atomic_write_json(draft_path, card)
 
         rel = f"kb/v3/_drafts/{eid}.json"
@@ -1022,7 +1030,7 @@ class BlackboardStore:
         if bounty_id and bounty_action and pending not in ("needs_second_review", "disputed"):
             if bounty_action != "complete" or result_state in ("reviewed", "verified"):
                 bounty_updated = self._update_bounty_after_review(
-                    str(bounty_id), bounty_action, rid, doc.get("claim_generation"),
+                    str(bounty_id), bounty_action, rid, doc.get("claim_generation"), doc.get("claim_status"),
                 )
 
         return {
