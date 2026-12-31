@@ -3044,6 +3044,7 @@ mod tests {
 
         let normal = eng.query(&ResidentQuery {
             query: "cex_uncond_tok".into(),
+            include_barriers: true,
             limit: 5,
             ..Default::default()
         });
@@ -3053,6 +3054,7 @@ mod tests {
 
         let strict = eng.query(&ResidentQuery {
             query: "cex_uncond_tok".into(),
+            include_barriers: true,
             unconditional_only: true,
             limit: 5,
             ..Default::default()
