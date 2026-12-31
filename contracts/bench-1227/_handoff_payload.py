@@ -219,7 +219,7 @@ class _HandoffPayload:
             "goal": self.goal.strip(),
             "findings": self.findings.strip(),
             "assumptions": [a.strip() for a in self.assumptions if a.strip()],
-            "evidence": [e.strip() for e in self.evidence if e.strip()],
+            "evidence": [e for e in self.evidence if e.strip()],
             "barriers": self.barriers.strip(),
             "next_steps": [s.strip() for s in self.next_steps if s.strip()],
             "conditionality": self.conditionality,
