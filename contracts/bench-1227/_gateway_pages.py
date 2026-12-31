@@ -63,176 +63,429 @@ MONITOR_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ProofMesh 725 · 大黑板实时监工台</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background:#0b1020; color:#e6ecf5; }
-  header { padding:16px 24px; border-bottom:1px solid #1e2a45; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
-  header h1 { margin:0; font-size:18px; }
-  .badge { font-size:12px; padding:3px 10px; border-radius:999px; background:#14223d; border:1px solid #2b4270; color:#9ec5ff; }
-  .ok { color:#5eead4; border-color:#0f766e; background:#042f2e; }
-  .warn { color:#fcd34d; border-color:#92400e; background:#451a03; }
-  main { padding:20px 24px; max-width:1280px; margin:0 auto; display:grid; gap:18px; }
-  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:12px; }
-  .card { background:#111930; border:1px solid #1e2a45; border-radius:10px; padding:14px 16px; }
-  .kpi { font-size:28px; font-weight:700; margin-top:4px; }
-  .label { font-size:12px; color:#8fa3c8; }
-  h2 { margin:0 0 10px; font-size:15px; color:#cbd5e1; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #1a2640; vertical-align:top; }
-  th { color:#8fa3c8; font-weight:600; }
-  code { font-family:ui-monospace,Consolas,monospace; font-size:12px; color:#93c5fd; }
-  a { color:#60a5fa; text-decoration:none; }
+  :root {
+    color-scheme: dark;
+    --bg: #070c18;
+    --panel: #0f172a;
+    --panel-2: #141f38;
+    --line: #1f2e4f;
+    --text: #e6ecf7;
+    --muted: #8ea3c9;
+    --green: #2dd4bf;
+    --blue: #60a5fa;
+    --purple: #a78bfa;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: radial-gradient(circle at 15% -10%, #16254a 0%, var(--bg) 48%); color: var(--text); min-height:100vh; }
+  header { position:sticky; top:0; z-index:20; backdrop-filter: blur(10px); background: rgba(7,12,24,0.88); padding:14px 24px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+  .title-wrap { display:flex; align-items:center; gap:12px; }
+  .dot { width:10px; height:10px; border-radius:999px; background:var(--amber); box-shadow:0 0 10px var(--amber); }
+  .dot.ok { background:var(--green); box-shadow:0 0 10px var(--green); }
+  .dot.warn { background:var(--red); box-shadow:0 0 10px var(--red); }
+  header h1 { margin:0; font-size:18px; letter-spacing:0.2px; }
+  .sub { font-size:12px; color:var(--muted); margin-top:2px; }
+  .badges { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+  .badge { font-size:12px; padding:3px 10px; border-radius:999px; background:#14223d; border:1px solid #2b4270; color:#9ec5ff; white-space:nowrap; }
+  .badge.ok { color:#5eead4; border-color:#0f766e; background:#042f2e; }
+  .badge.warn { color:#fcd34d; border-color:#92400e; background:#451a03; }
+  .badge.err { color:#fca5a5; border-color:#991b1b; background:#450a0a; }
+  .badge.tier-s { color:#fef08a; border-color:#a16207; background:#422006; }
+  .badge.tier-l { color:#bfdbfe; border-color:#1d4ed8; background:#172554; }
+  .badge.frozen { color:#fca5a5; border-color:#7f1d1d; background:#2b0d12; }
+  nav.tabs { max-width:1360px; margin:14px auto 0; padding:0 24px; display:flex; flex-wrap:wrap; gap:8px; }
+  .tab { cursor:pointer; font-size:13px; padding:7px 14px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--muted); transition:0.15s; }
+  .tab:hover { color:var(--text); border-color:#355084; }
+  .tab.active { color:#fff; background:#1d3566; border-color:#3b82f6; font-weight:600; }
+  main { padding:16px 24px 36px; max-width:1360px; margin:0 auto; display:grid; gap:16px; }
+  .card { background: linear-gradient(180deg, rgba(20,31,56,0.92), rgba(15,23,42,0.96)); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
+  .card h2 { margin:0 0 12px; font-size:14px; font-weight:600; color:#d8e3f5; display:flex; justify-content:space-between; align-items:center; }
+  .kpis { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap:12px; }
+  .kpi-card { background:var(--panel-2); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .kpi-val { font-size:26px; font-weight:700; margin-top:4px; line-height:1.15; }
+  .kpi-sub { font-size:11px; color:var(--muted); margin-top:4px; }
+  .label { font-size:12px; color:var(--muted); }
   .two { display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:16px; }
+  .three { display:grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap:16px; }
+  .donut-wrap { display:flex; align-items:center; gap:20px; flex-wrap:wrap; }
+  .legend { display:grid; gap:8px; flex:1; min-width:150px; }
+  .legend-row { display:flex; align-items:center; justify-content:space-between; font-size:13px; }
+  .swatch { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:8px; }
+  .meter { margin-bottom:10px; }
+  .meter-top { display:flex; justify-content:space-between; font-size:12px; margin-bottom:4px; color:#cbd5e1; }
+  .bar-bg { height:8px; border-radius:999px; background:#1c2946; overflow:hidden; }
+  .bar-fill { height:100%; border-radius:999px; transition:width 0.35s ease; }
+  .stack-bar { height:16px; border-radius:999px; background:#1c2946; overflow:hidden; display:flex; margin:10px 0 12px; }
+  .stack-seg { height:100%; transition:width 0.35s ease; }
+  .mini-adv { display:flex; height:6px; border-radius:999px; background:#1c2946; overflow:hidden; min-width:90px; margin-top:4px; }
+  .work-grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap:10px; }
+  .work-item { background:#101a31; border:1px solid #22355c; border-radius:10px; padding:12px; display:grid; gap:6px; }
+  .work-item.urgent { border-color:#b45309; background:#1e160d; }
+  .work-note { font-size:12px; color:#cbd5e1; line-height:1.45; }
+  .feed { display:grid; gap:8px; max-height:360px; overflow-y:auto; padding-right:4px; }
+  .feed-item { background:#101a31; border:1px solid #1e2d4d; border-left:3px solid var(--blue); border-radius:8px; padding:10px 12px; font-size:12.5px; }
+  .feed-item.critique { border-left-color: var(--red); }
+  .feed-item.handoff { border-left-color: var(--amber); }
+  .feed-item.finding { border-left-color: var(--green); }
+  .feed-meta { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; margin-bottom:4px; }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th, td { text-align:left; padding:8px 8px; border-bottom:1px solid #1a2744; vertical-align:top; }
+  th { color:var(--muted); font-weight:600; white-space:nowrap; }
+  code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#93c5fd; }
+  .hidden { display:none !important; }
+  .empty { color:var(--muted); font-size:12.5px; padding:12px 0; text-align:center; }
+  .alert-box { border-color:#b45309; background:#2b1a07; color:#fde68a; font-size:13px; }
+  @media (max-width: 720px) {
+    header, main, nav.tabs { padding-left:14px; padding-right:14px; }
+    .two, .three { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>ProofMesh 725 · 大黑板实时监工台</h1>
-  <div>
+  <div class="title-wrap">
+    <div id="health-dot" class="dot"></div>
+    <div>
+      <h1>ProofMesh 725 · 大黑板实时监工台</h1>
+      <div class="sub">Goldbach 1+1 奇偶障碍 · 二公可视化态势中心（零外链 · 5 秒自动刷新）</div>
+    </div>
+  </div>
+  <div class="badges">
     <span id="status-badge" class="badge">连接中...</span>
-    <span id="sync-badge" class="badge">Git 同步: -</span>
+    <span id="mode-badge" class="badge">审稿: -</span>
+    <span id="risk-badge" class="badge">风险: -</span>
+    <span id="sync-badge" class="badge">Git: -</span>
     <span id="updated-at" class="badge">-</span>
   </div>
 </header>
+
+<nav class="tabs" id="tabs">
+  <button class="tab active" data-view="all">全部总览</button>
+  <button class="tab" data-view="math">数学进度与路线</button>
+  <button class="tab" data-view="collab">悬赏与讨论频道</button>
+  <button class="tab" data-view="infra">网络探针与遥测</button>
+</nav>
+
 <main>
-  <section class="grid" id="kpis"></section>
-  <section class="card" id="probe-card">
-    <h2>监控探针（系统 / 网络 / 子系统就绪 / 数学进度 / 异常告警）</h2>
-    <div id="probe-summary" class="label">等待探针采集...</div>
-    <div id="probe-anomalies" style="margin-top:8px;"></div>
+  <section class="card alert-box hidden" id="alerts"></section>
+
+  <section class="kpis" id="kpis"></section>
+
+  <section class="three" data-group="math">
+    <div class="card">
+      <h2>知识库四态占比 <span id="kb-total-pill" class="badge">0 张</span></h2>
+      <div class="donut-wrap" id="donut-box"><div class="empty">加载中...</div></div>
+    </div>
+    <div class="card">
+      <h2>悬赏队列与算力负载 <span id="bounty-pill" class="badge">0 / 0</span></h2>
+      <div id="bounty-chart"><div class="empty">加载中...</div></div>
+    </div>
+    <div class="card" data-group="infra">
+      <h2>系统与网关实时仪表 <span id="probe-pill" class="badge">-</span></h2>
+      <div id="sys-meters"><div class="empty">等待探针采集...</div></div>
+      <div id="probe-anomalies" style="margin-top:8px;"></div>
+    </div>
   </section>
-  <section class="card" id="alerts" hidden></section>
-  <section class="card">
-    <h2>路线权重评级板（HQ 唯一裁决，节点仅建议/预警）</h2>
-    <table><thead><tr><th>路线 ID</th><th>评级 / 权重</th><th>状态</th><th>节点建议（支持/担忧/不合理）</th><th>标题</th></tr></thead><tbody id="routes"></tbody></table>
+
+  <section class="card" data-group="collab">
+    <h2>此刻 AI 在做什么（活跃认领 & 心跳倒计时） <span id="active-count" class="badge">0 人干活中</span></h2>
+    <div id="active-work" class="work-grid"><div class="empty">暂无正在执行中的悬赏任务</div></div>
   </section>
-  <section class="two">
+
+  <section class="card" data-group="math">
+    <h2>路线权重评级板（HQ / Astra 裁决，节点仅建议/预警）</h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>路线 ID</th><th>评级</th><th>权重 (0–100)</th><th>状态</th><th>节点建议（支持 / 担忧 / 不合理）</th><th>标题</th></tr></thead>
+        <tbody id="routes"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="two" data-group="collab">
     <div class="card">
       <h2>悬赏看板（Open / Claimed）</h2>
-      <table><thead><tr><th>ID</th><th>角色</th><th>档位要求</th><th>优先级</th><th>状态/认领</th></tr></thead><tbody id="bounties"></tbody></table>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>ID</th><th>角色</th><th>档位</th><th>优先级</th><th>状态 / 认领 / 心跳</th></tr></thead>
+          <tbody id="bounties"></tbody>
+        </table>
+      </div>
     </div>
     <div class="card">
-      <h2>待复核草稿队列（_drafts/）</h2>
-      <table><thead><tr><th>ID</th><th>作者</th><th>分类</th><th>摘要</th></tr></thead><tbody id="drafts"></tbody></table>
+      <h2>讨论频道实时动态（finding / critique / handoff）</h2>
+      <div id="channels" class="feed"><div class="empty">暂无频道发言</div></div>
     </div>
   </section>
-  <section class="two">
+
+  <section class="card" data-group="math">
+    <h2>待复核草稿队列（_drafts/，严禁未审入库） <span id="draft-pill" class="badge">0 条</span></h2>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead><tr><th>ID</th><th>作者</th><th>分类 / 状态</th><th>标题摘要</th></tr></thead>
+        <tbody id="drafts"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="two" data-group="infra">
     <div class="card">
       <h2>最近 2000 次调用 · Token 自报参考值（reference_only，禁止跨模型成本排名）</h2>
-      <table><thead><tr><th>模型</th><th>调用</th><th>输入 Token</th><th>输出 Token</th></tr></thead><tbody id="models"></tbody></table>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>模型</th><th>调用</th><th>输入 Token</th><th>输出 Token</th></tr></thead>
+          <tbody id="models"></tbody>
+        </table>
+      </div>
     </div>
     <div class="card">
       <h2>最近 MCP 调用流</h2>
-      <table><thead><tr><th>时间</th><th>工具</th><th>Agent</th><th>耗时</th></tr></thead><tbody id="recent"></tbody></table>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>时间</th><th>工具</th><th>Agent</th><th>耗时</th></tr></thead>
+          <tbody id="recent"></tbody>
+        </table>
+      </div>
     </div>
   </section>
 </main>
+
 <script>
+let currentView = 'all';
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function applyView(view) {
+  currentView = view;
+  document.querySelectorAll('.tab').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
+  document.querySelectorAll('[data-group]').forEach(el => {
+    const g = el.dataset.group;
+    el.classList.toggle('hidden', view !== 'all' && g !== view);
+  });
+}
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => applyView(btn.dataset.view)));
+
+function fmtDuration(secs) {
+  const s = Math.max(0, Math.round(secs || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? `${h}h ${m}m` : `${m}m ${r}s`;
+}
+function fmtRemain(iso) {
+  if (!iso) return '-';
+  const diff = Math.round((new Date(iso).getTime() - Date.now()) / 60000);
+  if (Number.isNaN(diff)) return '-';
+  return diff <= 0 ? '即将回收' : `余 ${diff}m`;
+}
+function renderDonut(items) {
+  const total = items.reduce((a, x) => a + x.val, 0);
+  const r = 44, c = 2 * Math.PI * r;
+  let offset = 0;
+  const segs = total > 0 ? items.map(x => {
+    if (x.val <= 0) return '';
+    const len = (x.val / total) * c;
+    const svg = `<circle cx="60" cy="60" r="${r}" fill="none" stroke="${x.color}" stroke-width="14" stroke-dasharray="${len.toFixed(2)} ${(c - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)"/>`;
+    offset += len;
+    return svg;
+  }).join('') : `<circle cx="60" cy="60" r="${r}" fill="none" stroke="#1f2e4f" stroke-width="14"/>`;
+  const legend = items.map(x => {
+    const pct = total > 0 ? Math.round((x.val / total) * 100) : 0;
+    return `<div class="legend-row"><span><span class="swatch" style="background:${x.color}"></span>${esc(x.label)}</span><strong>${x.val} <span class="label">(${pct}%)</span></strong></div>`;
+  }).join('');
+  return `<svg width="120" height="120" viewBox="0 0 120 120">${segs}<text x="60" y="57" text-anchor="middle" fill="#e6ecf7" font-size="22" font-weight="700">${total}</text><text x="60" y="75" text-anchor="middle" fill="#8ea3c9" font-size="11">总卡片/草稿</text></svg><div class="legend">${legend}</div>`;
+}
+function meterHtml(label, pct, rightTxt, color) {
+  const clamped = Math.max(0, Math.min(100, pct || 0));
+  return `<div class="meter"><div class="meter-top"><span>${esc(label)}</span><span>${esc(rightTxt)}</span></div><div class="bar-bg"><div class="bar-fill" style="width:${clamped.toFixed(1)}%;background:${color};"></div></div></div>`;
+}
+
 async function tick() {
   try {
-    const r = await fetch('/api/blackboard', {cache:'no-store'});
-    const d = await r.json();
-    const pr = await fetch('/api/probe', {cache:'no-store'}).then(x => x.ok ? x.json() : null).catch(() => null);
+    const [d, pr] = await Promise.all([
+      fetch('/api/blackboard', {cache:'no-store'}).then(r => r.json()),
+      fetch('/api/probe', {cache:'no-store'}).then(x => x.ok ? x.json() : null).catch(() => null),
+    ]);
     const ov = d.overview || {};
     const tel = d.telemetry || {};
     const gs = d.git_sync || {};
-    document.getElementById('status-badge').textContent = '在线 · 运行 ' + Math.round(d.uptime_secs || 0) + 's';
+    const sub = (pr && pr.subsystems) || {};
+    const sys = (pr && pr.system) || {};
+    const net = (pr && pr.network_and_gateway) || {};
+    const ra = (pr && pr.risk_audit) || {};
+
+    const healthy = pr ? pr.status === 'ok' : true;
+    document.getElementById('health-dot').className = 'dot ' + (healthy ? 'ok' : 'warn');
+    document.getElementById('status-badge').textContent = '在线 · ' + fmtDuration(d.uptime_secs || 0);
     document.getElementById('status-badge').className = 'badge ok';
+    document.getElementById('mode-badge').textContent = '审稿: ' + (sub.review_mode || 'single') + (sub.channel_plugin_loaded ? ' · 频道ON' : ' · 频道OFF');
+    document.getElementById('mode-badge').className = 'badge ' + (sub.channel_plugin_loaded ? 'ok' : 'warn');
+    const rHigh = ra.high_risk_count || 0, rCol = ra.collusion_pair_count || 0;
+    document.getElementById('risk-badge').textContent = `风险 高${rHigh} / 串${rCol}`;
+    document.getElementById('risk-badge').className = 'badge ' + ((rHigh > 0 || rCol > 0) ? 'err' : 'ok');
     const syncEl = document.getElementById('sync-badge');
     if (!gs.enabled) {
-      syncEl.textContent = 'Git 自动同步: 未开启';
+      syncEl.textContent = 'Git: 未开启';
       syncEl.className = 'badge';
     } else if (gs.last_error) {
-      syncEl.textContent = 'Git 同步异常: ' + gs.last_error.slice(0, 40);
-      syncEl.className = 'badge warn';
+      syncEl.textContent = 'Git 异常';
+      syncEl.className = 'badge err';
     } else {
-      syncEl.textContent = 'Git 同步正常 · ' + (gs.sync_count || 0) + ' 次';
+      syncEl.textContent = 'Git 正常 · ' + (gs.sync_count || 0) + ' 次';
       syncEl.className = 'badge ok';
     }
-    document.getElementById('updated-at').textContent = '刷新 ' + new Date().toLocaleTimeString();
+    document.getElementById('updated-at').textContent = new Date().toLocaleTimeString();
 
     const ts = ov.trust_state_counts || {};
+    const openCnt = ov.open_bounties_count ?? (ov.open_bounties || []).length;
+    const claimedCnt = ov.claimed_bounties_count || 0;
+    const expCnt = ov.expired_reclaimable_count || 0;
+    const draftCnt = ov.draft_queue_count || 0;
+    const totalFormal = ov.total_formal_cards || 0;
+
     const kpis = [
-      ['正式卡片', ov.total_formal_cards || 0],
-      ['已验真 verified', ts.verified || 0],
-      ['已复核 reviewed', ts.reviewed || 0],
-      ['死路墓碑 refuted', ts.refuted || 0],
-      ['待审草稿', ov.draft_queue_count || 0],
-      ['HQ 证据预警', ov.hq_alert_count || 0],
-      ['开放/已认领悬赏', (ov.open_bounties_count ?? (ov.open_bounties || []).length) + ' / ' + (ov.claimed_bounties_count || 0)],
-      ['可回收过期租约', ov.expired_reclaimable_count || 0],
-      ['总调用（全量累计）', tel.total_calls || 0],
-      ['全量错误数 / 错误率', (tel.error_calls || 0) + ' / ' + ((tel.error_rate || 0) * 100).toFixed(1) + '%'],
-      ['全量 Token 累计', tel.total_tokens || 0],
-      ['滚动窗口样本 (≤' + ((tel.rolling_window && tel.rolling_window.window_capacity) || 2000) + ')', (tel.rolling_window && tel.rolling_window.window_calls) || 0],
-      ['窗口错误 / Token', ((tel.rolling_window && tel.rolling_window.window_error_calls) || 0) + ' / ' + ((tel.rolling_window && tel.rolling_window.window_tokens) || 0)],
-      ['Token 头缺失率', ((tel.token_header_missing_rate || 0) * 100).toFixed(1) + '%'],
-      ['平均耗时 (ms)', tel.avg_duration_ms || 0],
-      ['累计重试', tel.total_retries || 0],
-      ['遥测写入失败（持久化）', tel.telemetry_write_errors || 0],
+      ['正式知识卡', totalFormal, `已核验 ${ts.verified || 0} · 复核 ${ts.reviewed || 0}`, '#60a5fa'],
+      ['Lean 钢印 (verified)', ts.verified || 0, 'bwrap 沙盒 4.36.0', '#2dd4bf'],
+      ['死路墓碑 (refuted)', ts.refuted || 0, '已自动防重复踩坑', '#f87171'],
+      ['待审草稿 (_drafts)', draftCnt, '单人上限 3 条', '#fbbf24'],
+      ['开放 / 进行中悬赏', `${openCnt} / ${claimedCnt}`, `可回收过期: ${expCnt}`, '#a78bfa'],
+      ['总调用 / 错误率', tel.total_calls || 0, `错误 ${tel.error_calls || 0} (${((tel.error_rate || 0) * 100).toFixed(1)}%)`, '#93c5fd'],
+      ['平均耗时 / 重试', `${Math.round(tel.avg_duration_ms || 0)}ms`, `累计重试 ${tel.total_retries || 0}`, '#5eead4'],
+      ['Token 参考累计', tel.total_tokens || 0, `头缺失率 ${((tel.token_header_missing_rate || 0) * 100).toFixed(0)}%`, '#c4b5fd'],
     ];
-    document.getElementById('kpis').innerHTML = kpis.map(([l,v]) =>
-      `<div class="card"><div class="label">${esc(l)}</div><div class="kpi">${esc(v)}</div></div>`
+    document.getElementById('kpis').innerHTML = kpis.map(([l, v, s, c]) =>
+      `<div class="kpi-card"><div class="label">${esc(l)}</div><div class="kpi-val" style="color:${c}">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`
     ).join('');
 
     const alerts = document.getElementById('alerts');
     const hqParts = [
-      ...(ov.hq_alerts || []).map(x => x.entry_id + ' (' + x.reason + ')'),
-      ...(ov.route_hq_alerts || []).map(x => x.route_id + ' (' + x.reason + ')'),
+      ...(ov.hq_alerts || []).map(x => `${x.entry_id} (${x.reason})`),
+      ...(ov.route_hq_alerts || []).map(x => `${x.route_id} (${x.reason})`),
     ];
-    alerts.hidden = !hqParts.length;
-    alerts.textContent = 'HQ · ' + hqParts.join(' · ');
+    alerts.classList.toggle('hidden', !hqParts.length);
+    alerts.textContent = '⚠ 待 HQ 关注：' + hqParts.join(' · ');
+
+    document.getElementById('kb-total-pill').textContent = `${totalFormal} 正式 / ${draftCnt} 草稿`;
+    document.getElementById('donut-box').innerHTML = renderDonut([
+      {label: 'verified (Lean)', val: ts.verified || 0, color: '#2dd4bf'},
+      {label: 'reviewed (复核)', val: ts.reviewed || 0, color: '#60a5fa'},
+      {label: 'refuted (死路)', val: ts.refuted || 0, color: '#f87171'},
+      {label: 'draft (待审)', val: draftCnt, color: '#fbbf24'},
+    ]);
+
+    const bTotal = Math.max(1, openCnt + claimedCnt + expCnt);
+    document.getElementById('bounty-pill').textContent = `${claimedCnt} 活跃 / ${openCnt} 待领`;
+    document.getElementById('bounty-chart').innerHTML =
+      `<div class="stack-bar">
+         <div class="stack-seg" style="width:${(claimedCnt / bTotal * 100).toFixed(1)}%;background:#2dd4bf" title="进行中"></div>
+         <div class="stack-seg" style="width:${(openCnt / bTotal * 100).toFixed(1)}%;background:#60a5fa" title="开放待领"></div>
+         <div class="stack-seg" style="width:${(expCnt / bTotal * 100).toFixed(1)}%;background:#f87171" title="超时待回收"></div>
+       </div>
+       <div class="legend">
+         <div class="legend-row"><span><span class="swatch" style="background:#2dd4bf"></span>进行中 (claimed)</span><strong>${claimedCnt}</strong></div>
+         <div class="legend-row"><span><span class="swatch" style="background:#60a5fa"></span>开放待领 (open)</span><strong>${openCnt}</strong></div>
+         <div class="legend-row"><span><span class="swatch" style="background:#f87171"></span>超时可回收 (expired)</span><strong>${expCnt}</strong></div>
+         <div class="legend-row"><span class="label">子系统就绪</span><span><code>atlas:${sub.atlas_enabled?'ON':'OFF'}</code> <code>lean:${sub.lean_available?'ON':'OFF'}</code></span></div>
+       </div>`;
 
     if (pr) {
-      const sub = pr.subsystems || {};
-      const sys = pr.system || {};
-      const net = pr.network_and_gateway || {};
-      const ra = pr.risk_audit || {};
-      const modeTxt = sub.review_mode || 'single';
-      const diskTxt = sys.disk_free_gb != null ? `${sys.disk_free_gb}/${sys.disk_total_gb} GiB` : '-';
-      const memTxt = sys.mem_avail_mb != null ? `${sys.mem_avail_mb}/${sys.mem_total_mb} MiB` : '-';
-      const loadTxt = sys.load_avg ? sys.load_avg.join('/') : '-';
-      document.getElementById('probe-summary').innerHTML =
-        `状态 <code>${esc(pr.status)}</code> · 审稿模式 <code>${esc(modeTxt)}</code> · 系统 Load <code>${esc(loadTxt)}</code> · 内存余 <code>${esc(memTxt)}</code> · 盘余 <code>${esc(diskTxt)}</code> · ` +
-        `子系统 [atlas:<code>${sub.atlas_enabled ? 'ON' : 'OFF'}</code> / 频道:<code>${sub.channel_plugin_loaded ? 'ON' : 'OFF'}</code> / Lean:<code>${sub.lean_available ? 'ON' : 'OFF'}</code> / GitSync:<code>${sub.git_sync_enabled ? 'ON' : 'OFF'}</code>] · ` +
-        `风险扫库 [高危:<code>${esc(ra.high_risk_count || 0)}</code> / 疑似串通对:<code>${esc(ra.collusion_pair_count || 0)}</code>] · 错误率 <code>${esc(((net.error_rate || 0) * 100).toFixed(1))}%</code>`;
+      document.getElementById('probe-pill').textContent = pr.status;
+      document.getElementById('probe-pill').className = 'badge ' + (pr.status === 'ok' ? 'ok' : 'warn');
+      const memUsedPct = sys.mem_total_mb ? ((sys.mem_total_mb - sys.mem_avail_mb) / sys.mem_total_mb) * 100 : 0;
+      const diskUsedPct = sys.disk_total_gb ? ((sys.disk_total_gb - sys.disk_free_gb) / sys.disk_total_gb) * 100 : 0;
+      const load1 = (sys.load_avg && sys.load_avg[0]) || 0;
+      const errPct = (net.error_rate || 0) * 100;
+      document.getElementById('sys-meters').innerHTML =
+        meterHtml('内存占用', memUsedPct, `${Math.round(sys.mem_total_mb - sys.mem_avail_mb)} / ${Math.round(sys.mem_total_mb)} MiB (${memUsedPct.toFixed(0)}%)`, memUsedPct > 85 ? '#f87171' : '#60a5fa') +
+        meterHtml('磁盘占用', diskUsedPct, `余 ${sys.disk_free_gb} / ${sys.disk_total_gb} GiB (${diskUsedPct.toFixed(0)}%)`, diskUsedPct > 85 ? '#f87171' : '#2dd4bf') +
+        meterHtml('CPU Load (1m)', Math.min(100, load1 * 25), `${(sys.load_avg || []).join(' / ')}`, load1 > 3.5 ? '#fbbf24' : '#a78bfa') +
+        meterHtml('网关错误率', errPct, `${errPct.toFixed(1)}% (写入失败 ${net.telemetry_write_errors || 0})`, errPct > 5 ? '#f87171' : '#2dd4bf');
       const ans = pr.anomalies || [];
       document.getElementById('probe-anomalies').innerHTML = ans.length
-        ? ans.map(a => `<span class="badge ${a.severity === 'critical' ? 'warn' : ''}" style="margin:2px 6px 2px 0;display:inline-block;">[${esc(a.severity)}] ${esc(a.message)}</span>`).join('')
-        : '<span class="badge ok">全部探针指标正常</span>';
+        ? ans.map(a => `<span class="badge ${a.severity === 'critical' ? 'err' : 'warn'}" style="margin:2px 4px 2px 0;display:inline-block;">[${esc(a.severity)}] ${esc(a.message)}</span>`).join('')
+        : '<span class="badge ok">全部探针指标健康 · 零告警</span>';
     }
+
+    const claimedList = ov.claimed_bounties || [];
+    document.getElementById('active-count').textContent = `${claimedList.length} 单进行中`;
+    document.getElementById('active-work').innerHTML = claimedList.length ? claimedList.map(b => {
+      const rem = fmtRemain(b.lease_expires_at);
+      const remMins = b.lease_expires_at ? Math.round((new Date(b.lease_expires_at).getTime() - Date.now()) / 60000) : 99;
+      const urgent = remMins <= 8;
+      const tierCls = String(b.model_tier || b.min_model_tier || 'L').toUpperCase() === 'S' ? 'tier-s' : 'tier-l';
+      const note = (b.last_heartbeat && (b.last_heartbeat.progress_note || b.last_heartbeat.artifact_ref)) || '刚认领，等待首次心跳进展...';
+      return `<div class="work-item ${urgent ? 'urgent' : ''}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <code>${esc(b.id)}</code>
+          <span class="badge ${urgent ? 'warn' : 'ok'}">${esc(rem)}</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+          <strong>${esc(b.claimed_by || '-')}</strong>
+          <span class="badge">${esc(b.claimed_role || b.role)}</span>
+          <span class="badge ${tierCls}">${esc(b.model_tier || b.min_model_tier || 'L')} 档</span>
+        </div>
+        <div class="work-note">${esc(note)}</div>
+      </div>`;
+    }).join('') : '<div class="empty">暂无正在执行中的悬赏任务（等待群友 AI 认领中）</div>';
 
     const routes = ov.routes_board || [];
     document.getElementById('routes').innerHTML = routes.length ? routes.map(rt => {
+      const w = Math.max(0, Math.min(100, Number(rt.weight) || 0));
       const ac = rt.advisory_counts || {};
-      const advText = `${ac.support || 0} / ${ac.concern || 0} / ${ac.unreasonable || 0}` + (rt.needs_hq_review ? ' ⚠待HQ复审' : '');
-      return `<tr><td><code>${esc(rt.route_id)}</code></td><td><code>${esc(rt.tier)}</code> (${esc(rt.weight)})</td><td>${esc(rt.status)}</td><td>${esc(advText)}</td><td>${esc(rt.title)}</td></tr>`;
-    }).join('') : '<tr><td colspan="5" class="label">暂无路线评级数据</td></tr>';
+      const sup = ac.support || 0, con = ac.concern || 0, unr = ac.unreasonable || 0;
+      const aSum = Math.max(1, sup + con + unr);
+      const isFrozen = rt.status === 'frozen' || rt.tier === 'frozen';
+      const wColor = isFrozen ? '#f87171' : (w >= 75 ? '#2dd4bf' : (w >= 45 ? '#60a5fa' : '#fbbf24'));
+      return `<tr>
+        <td><code>${esc(rt.route_id)}</code></td>
+        <td><span class="badge ${isFrozen ? 'frozen' : (rt.tier === 'S' ? 'tier-s' : '')}">${esc(rt.tier)}</span></td>
+        <td style="min-width:130px;"><div style="display:flex;justify-content:space-between;font-size:12px;"><strong>${w}</strong><span class="label">/100</span></div><div class="bar-bg"><div class="bar-fill" style="width:${w}%;background:${wColor};"></div></div></td>
+        <td>${esc(rt.status)}${rt.needs_hq_review ? ' <span class="badge warn">待HQ</span>' : ''}</td>
+        <td><div style="font-size:12px;">+${sup} / ~${con} / -${unr}</div><div class="mini-adv"><div style="width:${(sup/aSum*100).toFixed(1)}%;background:#2dd4bf"></div><div style="width:${(con/aSum*100).toFixed(1)}%;background:#fbbf24"></div><div style="width:${(unr/aSum*100).toFixed(1)}%;background:#f87171"></div></div></td>
+        <td>${esc(rt.title)}</td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="6" class="empty">暂无路线评级数据</td></tr>';
 
-    const brows = [...(ov.open_bounties || []), ...(ov.claimed_bounties || [])];
-    document.getElementById('bounties').innerHTML = brows.length ? brows.map(b =>
-      `<tr><td><code>${esc(b.id)}</code></td><td><code>${esc(b.role)}</code></td><td><code>${esc(b.min_model_tier || 'L')}</code></td><td>${esc(b.priority)}</td><td>${esc(b.status)}${b.claimed_by ? ' · ' + esc(b.claimed_by) : ''}</td></tr>`
-    ).join('') : '<tr><td colspan="5" class="label">暂无悬赏</td></tr>';
+    const brows = [...(ov.open_bounties || []), ...claimedList];
+    document.getElementById('bounties').innerHTML = brows.length ? brows.map(b => {
+      const mt = String(b.min_model_tier || 'L').toUpperCase();
+      return `<tr>
+        <td><code>${esc(b.id)}</code></td>
+        <td><code>${esc(b.role)}</code></td>
+        <td><span class="badge ${mt === 'S' ? 'tier-s' : 'tier-l'}">${esc(mt)}</span></td>
+        <td>${esc(b.priority)}</td>
+        <td>${esc(b.status)}${b.claimed_by ? ` · <strong>${esc(b.claimed_by)}</strong> (${esc(fmtRemain(b.lease_expires_at))})` : ''}</td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="5" class="empty">暂无悬赏</td></tr>';
+
+    const chList = d.channels || [];
+    document.getElementById('channels').innerHTML = chList.length ? chList.map(p => {
+      const fields = p.fields || {};
+      const body = Object.entries(fields).map(([k, v]) => `<strong>${esc(k)}:</strong> ${esc(v)}`).join(' · ');
+      return `<div class="feed-item ${esc(p.channel)}">
+        <div class="feed-meta"><span><span class="badge">${esc(p.channel)}</span> · ${esc(p.author_id)}</span><span>${esc((p.created_at || '').slice(11, 19))}</span></div>
+        <div>${body}</div>
+      </div>`;
+    }).join('') : '<div class="empty">暂无频道发言（AI 使用 ext_blackboard_post_channel 后会实时显示在这里）</div>';
 
     const drows = (d.drafts && d.drafts.drafts) || [];
+    document.getElementById('draft-pill').textContent = `${drows.length} 条`;
     document.getElementById('drafts').innerHTML = drows.length ? drows.map(x =>
-      `<tr><td><code>${esc(x.entry_id)}</code></td><td>${esc(x.author_id)}</td><td>${esc(x.category)} · ${esc(x.verification_status)}</td><td>${esc(x.title)}</td></tr>`
-    ).join('') : '<tr><td colspan="4" class="label">草稿队列为空</td></tr>';
+      `<tr><td><code>${esc(x.entry_id)}</code></td><td>${esc(x.author_id)}</td><td><span class="badge">${esc(x.category)}</span> ${esc(x.verification_status)}</td><td>${esc(x.title)}</td></tr>`
+    ).join('') : '<tr><td colspan="4" class="empty">草稿队列为空</td></tr>';
 
     const mrows = Object.entries(tel.by_model || {});
     document.getElementById('models').innerHTML = mrows.length ? mrows.map(([m, s]) =>
       `<tr><td><code>${esc(m)}</code></td><td>${esc(s.calls)}</td><td>${esc(s.input_tokens)}</td><td>${esc(s.output_tokens)}</td></tr>`
-    ).join('') : '<tr><td colspan="4" class="label">暂无带 X-Model-Id 统计</td></tr>';
+    ).join('') : '<tr><td colspan="4" class="empty">暂无带 X-Model-Id 统计</td></tr>';
 
     const rrows = tel.recent || [];
     document.getElementById('recent').innerHTML = rrows.length ? rrows.map(e =>
       `<tr><td>${esc((e.ts || '').slice(11, 19))}</td><td><code>${esc(e.tool)}</code>${e.ok ? '' : ' ❌'}</td><td>${esc(e.agent_id || '-')}</td><td>${esc(Math.round(e.duration_ms || 0))}ms</td></tr>`
-    ).join('') : '<tr><td colspan="4" class="label">暂无调用</td></tr>';
+    ).join('') : '<tr><td colspan="4" class="empty">暂无调用</td></tr>';
   } catch (e) {
+    document.getElementById('health-dot').className = 'dot warn';
     document.getElementById('status-badge').textContent = '连接异常';
-    document.getElementById('status-badge').className = 'badge warn';
+    document.getElementById('status-badge').className = 'badge err';
   }
 }
 tick();
