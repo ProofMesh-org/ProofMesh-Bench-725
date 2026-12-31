@@ -112,6 +112,10 @@ class BlackboardGatewayServer:
             raise ValueError(
                 f"安全红线：绑定非回环地址 {self.host!r} 必须配置 Bearer 令牌表（--tokens-file），禁止裸奔启动。"
             )
+        if self.registration_passkey is not None and not self.auth.enabled:
+            raise ValueError(
+                "安全红线：启用入场口令时必须配置 Bearer 令牌表（--tokens-file），禁止无鉴权状态启动。"
+            )
         self.writer_lock = threading.RLock()
         self.git_sync = git_sync
         self.started_at = time.monotonic()
@@ -311,7 +315,7 @@ class BlackboardGatewayServer:
                     if gw.registration_passkey is None or gw.auth.token_file is None:
                         self._send_json(404, {"ok": False, "error": "registration_disabled"})
                         return
-                    if not gw._registration_allowed(self._client_ip()):
+                    if not gw._registration_allowed(self._client_ip(), consume_global=False):
                         self.close_connection = True
                         self._send_json(429, {"ok": False, "error": "registration_rate_limited"})
                         return
@@ -321,6 +325,10 @@ class BlackboardGatewayServer:
                     supplied = str(body.get("passkey") or "")
                     if not _secret_matches(supplied, gw.registration_passkey):
                         self._send_json(403, {"ok": False, "error": "invalid_join_passkey"})
+                        return
+                    if not gw._consume_global_registration():
+                        self.close_connection = True
+                        self._send_json(429, {"ok": False, "error": "registration_rate_limited"})
                         return
                     agent_id = str(body.get("agent_id") or "").strip()
                     if not _REGISTER_AGENT_RE.fullmatch(agent_id) or any(agent_id.casefold().startswith(p) for p in _RESERVED_AGENT_PREFIXES):
@@ -540,7 +548,7 @@ class BlackboardGatewayServer:
         httpd.daemon_threads = True
         return httpd
 
-    def _registration_allowed(self, ip: str) -> bool:
+    def _registration_allowed(self, ip: str, *, consume_global: bool = True) -> bool:
         with self._registration_lock:
             now = time.monotonic()
             for key, events in list(self._registration_by_ip.items()):
@@ -561,6 +569,18 @@ class BlackboardGatewayServer:
             if len(events) >= self._registration_per_ip_limit:
                 return False
             events.append(now)
+            if consume_global:
+                self._registration_global.append(now)
+            return True
+
+    def _consume_global_registration(self) -> bool:
+        """仅在 passkey 校验通过后扣除全局注册预算，防止错误口令耗尽正常名额。"""
+        with self._registration_lock:
+            now = time.monotonic()
+            while self._registration_global and now - self._registration_global[0] >= REGISTRATION_GLOBAL_WINDOW_SECS:
+                self._registration_global.popleft()
+            if len(self._registration_global) >= self._registration_global_limit:
+                return False
             self._registration_global.append(now)
             return True
 

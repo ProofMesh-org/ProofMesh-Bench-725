@@ -182,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     p_gw.add_argument("--public-url", default="", help="公开 HTTPS 反代域名（用于 GET /join.md）")
     p_gw.add_argument("--double-review", action="store_true", help="强制开启跨家族双审模式（默认单人非作者审核）")
     p_gw.add_argument("--freeform-models", action="store_true", help="关闭严格 PM 模型目录选择（默认强制从 GET /models 选择）")
+    p_gw.add_argument("--allow-unauthenticated", action="store_true", help="显式允许回环地址无令牌启动（仅限本地离线调试，严禁反代）")
+    p_gw.add_argument("--allow-unsandboxed-lean", action="store_true", help="显式允许在无 bwrap 沙盒时运行 Lean（不推荐）")
+    p_gw.add_argument("--disable-lean-verified", action="store_true", help="应急关闭 Lean verified 晋级与 pm1227_lean_verify")
 
     args = parser.parse_args(argv)
 
@@ -331,7 +334,18 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["PM1227_STRICT_MODEL_CATALOG"] = "0"
         elif "PM1227_STRICT_MODEL_CATALOG" not in os.environ:
             os.environ["PM1227_STRICT_MODEL_CATALOG"] = "1"
+        if args.disable_lean_verified:
+            os.environ["PM1227_DISABLE_LEAN_VERIFIED"] = "1"
+        if args.allow_unsandboxed_lean:
+            os.environ["PM1227_LEAN_REQUIRE_SANDBOX"] = "0"
+        elif os.name == "posix" and sys.platform == "linux" and "PM1227_LEAN_REQUIRE_SANDBOX" not in os.environ:
+            os.environ["PM1227_LEAN_REQUIRE_SANDBOX"] = "1"
+        if not args.tokens_file and not args.allow_unauthenticated:
+            raise SystemExit("安全红线：启动网关必须提供 --tokens-file（避免回环反代下无鉴权匿名 HQ 裁决）；纯本地调试请显式加 --allow-unauthenticated。")
         strict_model_catalog = os.environ.get("PM1227_STRICT_MODEL_CATALOG", "").strip().lower() in {"1", "true", "yes"}
+        lean_require_sandbox = os.environ.get("PM1227_LEAN_REQUIRE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
+        lean_verified_disabled = os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}
+        self_calibration_enabled = os.environ.get("PM1227_SELF_CALIBRATION", "1").strip().lower() not in {"0", "false", "no", "off"}
         review_mode = "double" if os.environ.get("PM1227_SINGLE_REVIEW_MODE", "").strip().lower() not in {"1", "true", "yes"} else "single"
         app = build_app_from_env()
         auth = GatewayAuth.from_json_file(args.tokens_file) if args.tokens_file else GatewayAuth()
@@ -362,6 +376,9 @@ def main(argv: list[str] | None = None) -> int:
             "certified_reviewer_families": auth.certified_reviewer_families(),
             "review_mode": review_mode,
             "strict_model_catalog": strict_model_catalog,
+            "lean_require_sandbox": lean_require_sandbox,
+            "lean_verified_disabled": lean_verified_disabled,
+            "self_calibration_enabled": self_calibration_enabled,
             "models_endpoint": "/models",
             "git_sync": bool(gw.git_sync),
             "registration_enabled": bool(gw.registration_passkey and auth.token_file is not None),
