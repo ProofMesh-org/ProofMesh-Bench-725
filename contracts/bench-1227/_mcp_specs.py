@@ -360,6 +360,23 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "pm1227_route_propose",
+        "description": "成员新建路线提案（需 S 级或持证审稿员权限；强制初始 40 分 C 级并标待 HQ 复审，每人非冻结上限 2 条；后续调权与冻结唯一归属中心 HQ）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["route_id", "agent_id", "title", "summary", "rationale"],
+            "properties": {
+                "route_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "rationale": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "evidence_ref": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "pm1227_hq_route_decide",
         "description": "指挥部（HQ）专属：调整路线权重（0–100）、冻结/恢复或新建数学路线（节点无权调用）。",
         "inputSchema": {

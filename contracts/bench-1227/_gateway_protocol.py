@@ -38,6 +38,7 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_blackboard_release",
     "pm1227_routes_overview",
     "pm1227_route_advise",
+    "pm1227_route_propose",
     "pm1227_blackboard_list_drafts",
     "pm1227_blackboard_get_draft",
     "pm1227_tools_list",
@@ -57,6 +58,7 @@ _WRITE_TOOLS = frozenset(
         "pm1227_blackboard_post",
         "pm1227_blackboard_curate",
         "pm1227_route_advise",
+        "pm1227_route_propose",
         "pm1227_hq_route_decide",
         "pm1227_pm_submit_handoff",
         "pm1227_pm_review",
@@ -114,6 +116,16 @@ def _check_and_bind_identity(
         if supplied and supplied != agent_id:
             return args, f"禁止冒名执行路线裁决（令牌归属 {agent_id}，请求 editor_id={supplied}）"
         args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_route_propose":
+        is_s_tier = str(identity.get("model_tier") or "").strip().upper() == "S"
+        if not (can_curate or can_review or is_s_tier):
+            return args, "新建路线提案需要 S 级模型或持证审稿员权限（可先考审稿证或在讨论频道发布新思路）"
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名新建路线提案（令牌归属 {agent_id}，请求 agent_id={supplied}）"
+        args["agent_id"] = agent_id
         return args, None
 
     if tool_name == "pm1227_route_advise":
