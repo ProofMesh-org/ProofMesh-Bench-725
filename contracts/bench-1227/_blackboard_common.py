@@ -213,8 +213,17 @@ def _is_core(doc: dict[str, Any]) -> bool:
     return bool(doc.get("core_route")) or any(str(tag).strip().casefold() in {"core", "analytic"} for tag in tags)
 
 
+def _is_single_review_mode() -> bool:
+    """单人非作者审核模式开关（网关默认开启；旧双审单测未设环境变量时保持兼容）。"""
+    return os.environ.get("PM1227_SINGLE_REVIEW_MODE", "").strip().lower() in {"1", "true", "yes"}
+
+
 def _review_gate(doc: dict[str, Any], record: dict[str, Any]) -> str | None:
-    """在写入前判定是否留在草稿队列。异源分歧交由 HQ，后续投票不能覆盖。"""
+    """在写入前判定是否留在草稿队列。单审模式下不强制跨品牌第二审。"""
+    if _is_single_review_mode():
+        if record["decision"] == "needs_revision":
+            return "needs_revision"
+        return None
     history = doc.get("review_history") or []
     core = _is_core(doc) or doc.get("verification_status") in ("needs_second_review", "disputed")
     family = _verified_family(record)
@@ -262,6 +271,8 @@ def _task_type(bounty: dict[str, Any]) -> str:
 
 
 def _requires_double_review(bounty: dict[str, Any]) -> bool:
+    if _is_single_review_mode():
+        return False
     return _task_type(bounty) == "analytic" or _is_core(bounty) or bool(bounty.get("requires_double_review"))
 
 

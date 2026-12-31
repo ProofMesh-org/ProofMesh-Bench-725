@@ -11,6 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from _blackboard_common import _is_single_review_mode
+from _risk_audit import scan_kb_risk
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -79,6 +82,27 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
     sync_status = gw.git_sync.status() if gw.git_sync is not None else {"enabled": False}
     certified_fams = gw.auth.certified_reviewer_families() if hasattr(gw.auth, "certified_reviewer_families") else []
     double_review_cnt = _count_double_review_bounties(bb)
+    review_mode = "single" if (_is_single_review_mode() or double_review_cnt == 0) else "double"
+    risk_summary: dict[str, Any] = {
+        "high_risk_count": 0,
+        "medium_risk_count": 0,
+        "collusion_pair_count": 0,
+        "stale_recheck_count": 0,
+        "unconditional_unverified_count": 0,
+    }
+    if bb is not None:
+        try:
+            rrep = scan_kb_risk(bb.root, sample_size=5)
+            tc = rrep.get("tier_counts") or {}
+            risk_summary = {
+                "high_risk_count": int(tc.get("high", 0)),
+                "medium_risk_count": int(tc.get("medium", 0)),
+                "collusion_pair_count": len(rrep.get("collusion_pairs") or []),
+                "stale_recheck_count": len(rrep.get("stale_recheck_ids") or []),
+                "unconditional_unverified_count": len(rrep.get("unconditional_unverified_ids") or []),
+            }
+        except Exception:
+            pass
 
     disk_target = bb.root if bb is not None else Path.cwd()
     disk_free_gb, disk_total_gb = _read_disk_gb(disk_target)
@@ -99,6 +123,7 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
         "lean_available": bool(lean_bin),
         "certified_reviewer_families": certified_fams,
         "double_review_bounties_count": double_review_cnt,
+        "review_mode": review_mode,
     }
 
     system = {
@@ -141,11 +166,23 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
     anomalies: list[dict[str, str]] = []
     if not subsystems["blackboard_enabled"]:
         anomalies.append({"severity": "critical", "code": "blackboard_disabled", "message": "未挂载知识大仓，黑板功能不可用"})
-    if double_review_cnt > 0 and len(certified_fams) < 2:
+    if review_mode == "double" and len(certified_fams) < 2:
         anomalies.append({
             "severity": "warn",
             "code": "insufficient_certified_families",
             "message": f"存在 {double_review_cnt} 个双审悬赏，但当前已认证审稿家族仅 {len(certified_fams)} 个（需 ≥2）",
+        })
+    if risk_summary["high_risk_count"] > 0:
+        anomalies.append({
+            "severity": "warn",
+            "code": "high_risk_cards_detected",
+            "message": f"风险扫库发现 {risk_summary['high_risk_count']} 张高风险正式卡待 HQ 抽查",
+        })
+    if risk_summary["collusion_pair_count"] > 0:
+        anomalies.append({
+            "severity": "warn",
+            "code": "collusion_pairs_detected",
+            "message": f"风险扫库发现 {risk_summary['collusion_pair_count']} 组同对高频互审（≥3 次）疑似串通",
         })
     if not subsystems["atlas_enabled"]:
         anomalies.append({"severity": "warn", "code": "atlas_disabled", "message": "pm-atlas 常驻检索引擎未加载"})
@@ -203,5 +240,6 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
         "subsystems": subsystems,
         "network_and_gateway": network_and_gateway,
         "math_progress": math_progress,
+        "risk_audit": risk_summary,
         "anomalies": anomalies,
     }
