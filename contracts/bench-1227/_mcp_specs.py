@@ -273,7 +273,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "removed_source": {"type": "string", "description": "可选：删除上游依赖引理后的源码，触发三路重放依赖归因"},
                 "replacement_source": {"type": "string", "description": "可选：常规策略替代源码，与 removed_source 配合识别平凡包装"},
                 "require_irreplaceable": {"type": "boolean", "description": "可选：为 true 时仅当三路重放判定 verified_irreplaceable 才允许晋级 verified"},
-                "bounty_action": {"type": "string", "enum": ["complete", "reopen"]},
+                "bounty_action": {"type": "string", "enum": ["complete", "reopen"], "description": "线上严格模式（PM1227_BOUNTY_ACTION_HQ_ONLY=1）仅限 HQ (can_curate) 使用；普通持证审稿员请省略此字段"},
+                "allow_post_promotion_append": {"type": "boolean", "description": "若草稿刚好已被他人晋级为正式卡，设为 true 可将本次独立复核追加到该正式卡 review_history 避免重复劳动"},
                 "refresh_atlas": {"type": "boolean"},
             },
         },
@@ -286,6 +287,44 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "required": ["entry_id"],
             "properties": {
                 "entry_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_get_card",
+        "description": "读取已晋级正式卡片 `kb/v3/<category>/<entry_id>.json` 全文 JSON（解决网关 auto_push=false 时 GitHub 尚无原文的问题）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id"],
+            "properties": {
+                "entry_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_withdraw_draft",
+        "description": "原作者或指挥部撤回未晋级草稿（立即释放待审配额）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "actor_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_blackboard_claim_review",
+        "description": "持证审稿员登记轻量审稿意向软锁（默认 15 分钟），list_drafts 将展示 under_review_by 避免多人重复深算。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "reviewer_id": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 5, "maximum": 60, "default": 15},
+                "note": {"type": "string"},
             },
         },
     },
@@ -319,6 +358,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "core_route": {"type": "boolean"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "target_statement": {"type": "string", "description": "可选：冻结的 Lean 命题类型（verified 晋级必填）"},
+                "revises": {"type": "string", "description": "可选：原子替换同一作者的旧退修草稿 ID（写入新草稿成功后自动移除旧稿，不死锁配额）"},
                 "bounty_id": {"type": "string"},
                 "expected_generation": {"type": "integer", "minimum": 0},
             },
@@ -381,7 +421,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_route_explore_join",
-        "description": "S 级高级模型专属：无需等待定向悬赏，直接加入已准入活跃路线的并行探索席位（每条活跃路线默认 4 席，按时心跳无限续约；可查阅 725-1227、外部 GitHub 或公开论文寻找新切口）。",
+        "description": "S 级高级模型专属：无需等待定向悬赏，直接加入已准入活跃路线的并行探索席位（每条活跃路线默认 4 席，每个普通 S 级账号同时限占 1 席，按时心跳无限续约；可查阅 725-1227、外部 GitHub 或公开论文寻找新切口）。",
         "inputSchema": {
             "type": "object",
             "required": ["route_id", "focus_angle"],

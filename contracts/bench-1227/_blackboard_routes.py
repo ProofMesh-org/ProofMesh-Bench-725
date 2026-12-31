@@ -119,18 +119,22 @@ class _RouteMixin:
             doc["routes"] = []
         return doc
 
-    def routes_overview(self) -> dict[str, Any]:
+    def routes_overview(self, *, agent_id: str | None = None) -> dict[str, Any]:
         """读取 `blackboard/routes_board.json` 摘要、探索准入状态、活跃探索席位与待 HQ 复审预警列表。"""
         doc = self._load_routes_board()
         now_dt = self._now_utc()
         max_seats = _max_route_explore_seats()
         items: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []
+        my_active_route_id: str | None = None
+        caller_id = str(agent_id or "").strip()
         for route in doc.get("routes") or []:
             if not isinstance(route, dict) or not route.get("route_id"):
                 continue
             counts = _summarize_assessments(route.get("assessments") or {})
             active_exp, _ = _active_explorers_for_route(route, now_dt)
+            if caller_id and any(str(e.get("agent_id") or "") == caller_id for e in active_exp):
+                my_active_route_id = str(route["route_id"])
             admitted = _is_route_exploration_admitted(route)
             indep_sup = _independent_support_count(route)
             row = {
@@ -172,6 +176,8 @@ class _RouteMixin:
             "updated_at": doc.get("updated_at"),
             "last_hq_eval_at": doc.get("last_hq_eval_at"),
             "count": len(items),
+            "max_seats_per_agent": 1,
+            "my_active_route_id": my_active_route_id,
             "hq_alert_count": len(alerts),
             "hq_alerts": alerts,
             "routes": items,
