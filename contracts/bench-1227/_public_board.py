@@ -205,8 +205,20 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
     ts_counts = ov.get("trust_state_counts") or {}
     raw_routes = list(routes_ov.get("routes") or [])
     routes: list[dict[str, Any]] = []
+    route_explorers: list[dict[str, Any]] = []
     for rt in raw_routes:
         ac = rt.get("advisory_counts") or {}
+        for ex in (rt.get("active_explorers") or []):
+            route_explorers.append(
+                {
+                    "route_id": str(rt.get("route_id") or ""),
+                    "route_title": _sanitize_public_text(rt.get("title") or "", 120, actor_map=actor_map),
+                    "assignee_label": _anonymize_actor(ex.get("agent_id"), actor_map),
+                    "focus_angle": _sanitize_public_text(ex.get("focus_angle") or "", 240, actor_map=actor_map),
+                    "progress_note": _sanitize_public_text(ex.get("progress_note") or ex.get("artifact_ref") or "", 220, actor_map=actor_map),
+                    "remain_minutes": _remain_minutes(ex.get("lease_expires_at"), now_dt),
+                }
+            )
         routes.append(
             {
                 "route_id": str(rt.get("route_id") or ""),
@@ -219,6 +231,11 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
                 "needs_hq_review": bool(rt.get("needs_hq_review", False)),
                 "is_member_proposal": bool(rt.get("proposed_by")),
                 "proposer_label": _anonymize_actor(rt.get("proposed_by"), actor_map) if rt.get("proposed_by") else None,
+                "exploration_admitted": bool(rt.get("exploration_admitted", False)),
+                "independent_support_count": int(rt.get("independent_support_count", 0)),
+                "exploration_admission_threshold": int(rt.get("exploration_admission_threshold", 7)),
+                "active_explorers_count": int(rt.get("active_explorers_count", 0)),
+                "max_explorers": int(rt.get("max_explorers", 4)),
                 "advisory_counts": {
                     "support": int(ac.get("support", 0)),
                     "concern": int(ac.get("concern", 0)),
@@ -316,6 +333,7 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
             "total_calls": int(tel_health.get("total_calls", 0)),
         },
         "routes": routes,
+        "route_explorers": route_explorers,
         "bounties": {
             "claimed": claimed,
             "open": open_list,

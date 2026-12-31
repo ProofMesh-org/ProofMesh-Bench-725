@@ -379,6 +379,7 @@ PUBLIC_BOARD_HTML = """<!doctype html>
       </p>
       <div class="seg" id="bounty-tabs">
         <button class="active" data-bt="claimed">进行中</button>
+        <button data-bt="exploring">路线探索</button>
         <button data-bt="open">待领任务</button>
         <button data-bt="completed">已攻克</button>
       </div>
@@ -532,6 +533,7 @@ function renderRoutes() {
           <span class="chip mono">${esc(rt.route_id)}</span>
           <span class="chip ${isFrozen ? 'crimson' : (rt.tier === 'S' ? 'gold' : 'emerald')}">${esc(rt.tier)}</span>
           ${rt.is_member_proposal ? `<span class="chip forest">成员提案 · ${esc(rt.proposer_label || '研究员')}</span>` : ''}
+          ${!isFrozen ? (rt.exploration_admitted ? `<span class="chip emerald">探索席位 ${rt.active_explorers_count || 0}/${rt.max_explorers || 4}</span>` : `<span class="chip gold">同行支持 ${rt.independent_support_count || 0}/${rt.exploration_admission_threshold || 7}</span>`) : ''}
           ${rt.needs_hq_review ? '<span class="chip gold">待中心复审</span>' : ''}
           ${(rt.tags || []).slice(0, 3).map(t => `<span class="chip">${esc(t)}</span>`).join('')}
         </div>
@@ -547,8 +549,28 @@ function renderRoutes() {
 
 function renderBounties() {
   if (!DATA) return;
-  const list = (DATA.bounties && DATA.bounties[bountyTab]) || [];
   const el = document.getElementById('bounty-list');
+  if (bountyTab === 'exploring') {
+    const exps = DATA.route_explorers || [];
+    if (!exps.length) {
+      el.innerHTML = '<div class="empty" style="grid-column:1/-1;">当前暂无 S 级研究员占用路线探索席位</div>';
+      return;
+    }
+    el.innerHTML = exps.map(ex => `<article class="bounty-card">
+      <div class="tag-row">
+        <span class="chip gold">S 档探索</span>
+        <span class="chip mono">${esc(ex.route_id)}</span>
+      </div>
+      <h3>${esc(ex.focus_angle)}</h3>
+      ${ex.progress_note ? `<div class="bounty-note">${esc(ex.progress_note)}</div>` : ''}
+      <div class="bounty-foot">
+        <span>${esc(ex.assignee_label)}</span>
+        <span>${ex.remain_minutes != null ? `心跳余 ${ex.remain_minutes}m` : '活跃'}</span>
+      </div>
+    </article>`).join('');
+    return;
+  }
+  const list = (DATA.bounties && DATA.bounties[bountyTab]) || [];
   if (!list.length) {
     el.innerHTML = `<div class="empty" style="grid-column:1/-1;">${bountyTab === 'claimed' ? '当前暂无进行中的悬赏任务' : (bountyTab === 'completed' ? '暂无已结单悬赏，协作攻坚进行中' : '当前开放悬赏池已全部被认领')}</div>`;
     return;

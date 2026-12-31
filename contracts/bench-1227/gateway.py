@@ -114,6 +114,7 @@ class BlackboardGatewayServer:
         trusted_proxy: bool | None = None,
         trusted_proxy_ips: tuple[str, ...] | None = None,
         public_base_url: str | None = None,
+        snapshot_cache_ttl_secs: float | None = None,
     ) -> None:
         self.app = app
         self.host = host.strip()
@@ -157,7 +158,36 @@ class BlackboardGatewayServer:
         self.writer_lock = threading.RLock()
         self.git_sync = git_sync
         self.started_at = time.monotonic()
+        if snapshot_cache_ttl_secs is None:
+            raw_ttl = os.environ.get("PM1227_SNAPSHOT_CACHE_TTL_SECS", "").strip()
+            try:
+                snapshot_cache_ttl_secs = float(raw_ttl) if raw_ttl else 0.0
+            except ValueError:
+                snapshot_cache_ttl_secs = 0.0
+        self._snapshot_cache_ttl = max(0.0, float(snapshot_cache_ttl_secs))
+        self._snapshot_cache_lock = threading.Lock()
+        self._snapshot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._httpd = self._build_httpd()
+
+    def _get_cached_snapshot(self, key: str, builder: Any) -> dict[str, Any]:
+        ttl = self._snapshot_cache_ttl
+        if ttl <= 0.0:
+            return builder()
+        now = time.monotonic()
+        with self._snapshot_cache_lock:
+            hit = self._snapshot_cache.get(key)
+            if hit is not None and (now - hit[0]) < ttl:
+                return hit[1]
+        data = builder()
+        with self._snapshot_cache_lock:
+            self._snapshot_cache[key] = (time.monotonic(), data)
+        return data
+
+    def _invalidate_snapshot_cache(self) -> None:
+        if self._snapshot_cache_ttl <= 0.0:
+            return
+        with self._snapshot_cache_lock:
+            self._snapshot_cache.clear()
 
     @property
     def server_address(self) -> tuple[str, int]:
@@ -233,12 +263,11 @@ class BlackboardGatewayServer:
             def do_GET(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
                 if path == "/healthz":
-                    ov = gw.app.blackboard.overview(max_items=5) if gw.app.blackboard is not None else {}
-                    tel = gw.app.telemetry.summary(health_only=True)
-                    probe = build_probe_snapshot(gw)
-                    self._send_json(
-                        200,
-                        {
+                    def _build_healthz() -> dict[str, Any]:
+                        ov = gw.app.blackboard.overview(max_items=5) if gw.app.blackboard is not None else {}
+                        tel = gw.app.telemetry.summary(health_only=True)
+                        probe = build_probe_snapshot(gw)
+                        return {
                             "ok": True,
                             "probe_status": probe["status"],
                             "uptime_secs": round(time.monotonic() - gw.started_at, 2),
@@ -257,12 +286,12 @@ class BlackboardGatewayServer:
                             "total_calls": tel["total_calls"],
                             "telemetry_write_errors": tel["telemetry_write_errors"],
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
-                        },
-                    )
+                        }
+                    self._send_json(200, gw._get_cached_snapshot("healthz", _build_healthz))
                     return
 
                 if path == "/api/probe":
-                    self._send_json(200, build_probe_snapshot(gw))
+                    self._send_json(200, gw._get_cached_snapshot("probe", lambda: build_probe_snapshot(gw)))
                     return
 
                 if path == "/models":
@@ -348,37 +377,36 @@ class BlackboardGatewayServer:
                 if path == "/api/blackboard" or (
                     path == "/monitor" and "application/json" in self.headers.get("Accept", "")
                 ):
-                    ov = gw.app.blackboard.overview(max_items=30) if gw.app.blackboard is not None else {"ok": False}
-                    dr = gw.app.blackboard.list_drafts(limit=30) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
-                    ch: list[dict[str, Any]] = []
-                    if gw.app.blackboard is not None:
-                        try:
-                            ch = list((gw.app.blackboard.list_channel_posts(limit=15) or {}).get("posts") or [])
-                        except Exception:
-                            ch = []
-                    tel = gw.app.telemetry.summary()
-                    ann_summary: list[dict[str, Any]] = []
-                    if gw.app.blackboard is not None:
-                        try:
-                            total_agents = len(gw.auth.list_agents()) if gw.auth.enabled else 0
-                            for ann in (gw.app.blackboard.list_announcements(include_inactive=False).get("announcements") or [])[:5]:
-                                ann_summary.append({
-                                    "id": ann["id"],
-                                    "title": ann["title"],
-                                    "body": ann["body"],
-                                    "severity": ann["severity"],
-                                    "require_ack": ann["require_ack"],
-                                    "public": ann["public"],
-                                    "delivered_count": ann["delivered_count"],
-                                    "acked_count": ann["acked_count"],
-                                    "total_agents": total_agents,
-                                    "created_at": ann["created_at"],
-                                })
-                        except Exception:
-                            ann_summary = []
-                    self._send_json(
-                        200,
-                        {
+                    def _build_bb() -> dict[str, Any]:
+                        ov = gw.app.blackboard.overview(max_items=30) if gw.app.blackboard is not None else {"ok": False}
+                        dr = gw.app.blackboard.list_drafts(limit=30) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
+                        ch: list[dict[str, Any]] = []
+                        if gw.app.blackboard is not None:
+                            try:
+                                ch = list((gw.app.blackboard.list_channel_posts(limit=15) or {}).get("posts") or [])
+                            except Exception:
+                                ch = []
+                        tel = gw.app.telemetry.summary()
+                        ann_summary: list[dict[str, Any]] = []
+                        if gw.app.blackboard is not None:
+                            try:
+                                total_agents = len(gw.auth.list_agents()) if gw.auth.enabled else 0
+                                for ann in (gw.app.blackboard.list_announcements(include_inactive=False).get("announcements") or [])[:5]:
+                                    ann_summary.append({
+                                        "id": ann["id"],
+                                        "title": ann["title"],
+                                        "body": ann["body"],
+                                        "severity": ann["severity"],
+                                        "require_ack": ann["require_ack"],
+                                        "public": ann["public"],
+                                        "delivered_count": ann["delivered_count"],
+                                        "acked_count": ann["acked_count"],
+                                        "total_agents": total_agents,
+                                        "created_at": ann["created_at"],
+                                    })
+                            except Exception:
+                                ann_summary = []
+                        return {
                             "ok": True,
                             "uptime_secs": round(time.monotonic() - gw.started_at, 2),
                             "overview": ov,
@@ -387,12 +415,12 @@ class BlackboardGatewayServer:
                             "announcements": ann_summary,
                             "telemetry": tel,
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
-                        },
-                    )
+                        }
+                    self._send_json(200, gw._get_cached_snapshot("blackboard", _build_bb))
                     return
 
                 if path == "/api/public-board":
-                    self._send_json(200, build_public_board_snapshot(gw))
+                    self._send_json(200, gw._get_cached_snapshot("public-board", lambda: build_public_board_snapshot(gw)))
                     return
 
                 if path == "/board":
@@ -470,6 +498,7 @@ class BlackboardGatewayServer:
                                 payload["_global_announcements"] = pending["active"]
                         except Exception:
                             pass
+                    gw._invalidate_snapshot_cache()
                     self._send_json(201, payload)
                     return
 
@@ -526,6 +555,7 @@ class BlackboardGatewayServer:
                         duration_ms=(time.perf_counter() - request_started) * 1000,
                         meta={"agent_id": identity["agent_id"]},
                     )
+                    gw._invalidate_snapshot_cache()
                     self._send_json(code, res)
                     return
 
@@ -570,6 +600,7 @@ class BlackboardGatewayServer:
                         duration_ms=(time.perf_counter() - request_started) * 1000,
                         meta={"agent_id": identity["agent_id"]},
                     )
+                    gw._invalidate_snapshot_cache()
                     self._send_json(200, res)
                     return
 
@@ -782,10 +813,12 @@ class BlackboardGatewayServer:
                         resp = gw.app.handle_jsonrpc(msg, meta=meta)
                 else:
                     resp = gw.app.handle_jsonrpc(msg, meta=meta)
-                if tool_name in _SYNC_TRIGGER_TOOLS and resp is not None and gw.git_sync is not None:
+                if tool_name in _SYNC_TRIGGER_TOOLS and resp is not None:
                     res_obj = resp.get("result") or {}
                     if not res_obj.get("isError", False):
-                        gw.git_sync.mark_dirty()
+                        gw._invalidate_snapshot_cache()
+                        if gw.git_sync is not None:
+                            gw.git_sync.mark_dirty()
 
                 if resp is None:
                     self.send_response(204)

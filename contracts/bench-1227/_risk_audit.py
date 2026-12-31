@@ -213,6 +213,12 @@ def _now_iso() -> str:
     return _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _is_hq_actor(actor_id: str | None) -> bool:
+    if not actor_id:
+        return False
+    return actor_id in _BASELINE_ACTORS or actor_id.casefold().startswith("hq-")
+
+
 def _load_seed_ids(kb_v3: Path) -> set[str]:
     manifest = kb_v3 / "seed-v1.txt"
     if not manifest.is_file():
@@ -288,9 +294,11 @@ def scan_kb_risk(
                     if pid and pid != eid:
                         dependents[pid].add(eid)
 
-            # 无向对统计（同时拦截 A→B 与 B→A 双向交替互审）；豁免官方基线策展卡。
+            # 无向对统计（同时拦截 A→B 与 B→A 双向交替互审）；豁免官方基线策展卡与指挥部 (hq-*) 正常审稿。
             if (
                 not is_baseline
+                and not _is_hq_actor(author_id)
+                and not _is_hq_actor(reviewer_id)
                 and author_id
                 and reviewer_id
                 and author_id != reviewer_id
