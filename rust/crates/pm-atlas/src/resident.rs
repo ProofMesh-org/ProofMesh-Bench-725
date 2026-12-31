@@ -3034,7 +3034,7 @@ mod tests {
         )
         .unwrap();
 
-        let eng = ResidentEngine::new(ResidentConfig {
+        let eng = ResidentEngine::open(ResidentConfig {
             lean_roots: vec![],
             kb_v3_roots: vec![dir.clone()],
             include_ledger: false,
