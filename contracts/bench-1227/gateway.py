@@ -41,6 +41,8 @@ try:
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
+    from _public_board import build_public_board_snapshot
+    from _public_board_page import PUBLIC_BOARD_HTML
     from _model_catalog import ModelCatalogError, catalog_payload
     from _risk_audit import scan_kb_risk
     from _gateway_protocol import (
@@ -307,6 +309,14 @@ class BlackboardGatewayServer:
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         },
                     )
+                    return
+
+                if path == "/api/public-board":
+                    self._send_json(200, build_public_board_snapshot(gw))
+                    return
+
+                if path == "/board":
+                    self._send_html(200, PUBLIC_BOARD_HTML)
                     return
 
                 if path in ("/", "/monitor"):

@@ -61,6 +61,8 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "_gateway_protocol",
         "_gateway_sync",
         "_model_catalog",
+        "_public_board",
+        "_public_board_page",
         "_risk_audit",
         "handoff",
         "mcp_server",
