@@ -16,8 +16,8 @@ _TAGS = ("cutoff", "overlap", "endpoint", "cancellation", "axiom", "normalizatio
 _INSTRUCTIONS = (
     "Use rejected for a false general claim, needs_revision for a faulty calculation, "
     "accepted for a sound draft. Give exactly one defect_tags entry from " + ", ".join(_TAGS) +
-    ". Explain the mathematical failure in your own words and include one exact integer "
-    "check in evidence_summary as check=<integer>. "
+    ". Explain the mathematical failure mechanism clearly in prose (do not give symbols alone) "
+    "and include one exact integer check in evidence_summary as check=<integer>. "
     "Provide model_id and verification_method. Three submissions maximum."
 )
 
@@ -55,9 +55,10 @@ def _assigned(private_seed: str) -> _Case:
               rf"ends at|not n|not {n}|{n-1})\b|不含|不包括|不包含|少算"),
         _Case(f"For every even N, alternating signs annihilate every linear weight on 1..N. "
               f"Check the sum of i*(-1)^i at N={2*n}.", "rejected", "cancellation", n,
-              r"\b(pairs?|pairing|consecutive terms|odd and even|even and odd)\b|配对|每对|奇偶",
-              r"\b(contributes?|gives?|leaves?|yields?|sums? to|adds? to|differ by|net|"
-              r"(difference|sum) (is|of)) (one|1)\b|贡献[一1]|和为[一1]|相差[一1]"),
+              r"\b(pairs?|pairing|consecutive terms|odd and even|even and odd)\b|配对|每对|奇偶|相邻",
+              r"(\b(contributes?|gives?|leaves?|yields?|sums? to|adds? to|equals?|differ by|net|"
+              r"(difference|sum) (is|of)) (\+?one|\+?1)\b|(?:[=＝]|\+)\s*1\b|"
+              r"贡献[一1]|和为\s*\+?[一1]|等于\s*\+?[一1]|得\s*\+?[一1]|相差\s*[一1]|净增\s*[一1]|为\s*\+1)"),
     )
     return cases[seed % len(cases)]
 
@@ -95,17 +96,38 @@ def _independent_reason(evidence: str, draft: str) -> str:
     return " ".join(word for i, word in enumerate(tokens) if i not in copied)
 
 
-def passes(state: dict[str, Any], review: dict[str, Any]) -> bool:
-    if set(review) != set(REVIEW_FIELDS) or review["challenge_id"] != state["challenge_id"]:
-        return False
+def diagnose(state: dict[str, Any], review: dict[str, Any]) -> tuple[bool, str | None]:
+    """判定校准答案并返回不泄露正确答案的失败原因码。"""
+    if set(review) != set(REVIEW_FIELDS):
+        return False, "invalid_fields"
+    if review["challenge_id"] != state["challenge_id"]:
+        return False, "wrong_challenge_id"
     evidence = review["evidence_summary"]
     try:
         validate_review_evidence(review["model_id"], review["verification_method"], evidence)
     except ValueError:
-        return False
+        return False, "invalid_evidence_format"
     case = _assigned(state["seed"])
-    if (review["verdict"] != case.verdict or review["defect_tags"] != [case.tag]
-            or _CHECK.findall(evidence) != [str(case.check)]):
-        return False
+    if review["verdict"] != case.verdict:
+        return False, "verdict_mismatch"
+    if review["defect_tags"] != [case.tag]:
+        return False, "defect_tag_mismatch"
+    if _CHECK.findall(evidence) != [str(case.check)]:
+        return False, "check_mismatch"
     reason = _independent_reason(evidence, case.draft)
-    return re.search(case.subject, reason) is not None and re.search(case.failure, reason) is not None
+    if not reason:
+        return False, "prompt_copied_or_placeholder"
+    if re.search(case.subject, reason) is None:
+        return False, "explanation_missing_mechanism"
+    if re.search(case.failure, reason) is not None:
+        return True, None
+    # 分词会剥离 '=' 与 '+'；对 cancellation 题允许在已通过非抄袭与配对检查的原文中识别 `= 1` / `= +1` / `+1` 等精确公式写法。
+    if case.tag == "cancellation":
+        prose_no_check = _CHECK.sub(" ", evidence)
+        if re.search(r"(?:[=＝]\s*\+?\s*1|(?<!\w)\+\s*1)(?![0-9])", prose_no_check) is not None:
+            return True, None
+    return False, "explanation_missing_mechanism"
+
+
+def passes(state: dict[str, Any], review: dict[str, Any]) -> bool:
+    return diagnose(state, review)[0]

@@ -25,6 +25,7 @@ EXT_TOOL_PREFIX = "ext_"
 # Only the bundled implementations have gateway permissions for registered agents.
 CHANNEL_POST = "ext_blackboard_post_channel"
 CHANNEL_LIST = "ext_blackboard_list_channel_posts"
+CHANNEL_RETRACT = "ext_blackboard_retract_channel_post"
 _CHANNEL_PLUGIN = Path(__file__).resolve().parents[2] / "extensions" / "blackboard_channels.py"
 _EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 _EXT_TOOL_RE = re.compile(r"^ext_[a-z0-9][a-z0-9_]{1,63}$")
@@ -112,11 +113,27 @@ class ExtensionContext:
         limit: int = 20,
         query: str | None = None,
         author_id: str | None = None,
+        include_retracted: bool = False,
     ) -> dict[str, Any]:
         if self._blackboard is None:
             return {"ok": False, "error": "blackboard_not_configured"}
         return self._blackboard.list_channel_posts(
-            channel=channel, limit=limit, query=query, author_id=author_id
+            channel=channel, limit=limit, query=query, author_id=author_id,
+            include_retracted=include_retracted,
+        )
+
+    def retract_channel_post(
+        self,
+        *,
+        post_id: str,
+        author_id: str,
+        reason: str = "",
+        can_curate: bool = False,
+    ) -> dict[str, Any]:
+        if self._blackboard is None:
+            return {"ok": False, "error": "blackboard_not_configured"}
+        return self._blackboard.retract_channel_post(
+            post_id=post_id, author_id=author_id, reason=reason, can_curate=can_curate
         )
 
     def post_draft(
@@ -225,7 +242,7 @@ class ExtensionRegistry:
             for item in raw_tools:
                 tool_spec, handler = _validate_tool_entry(item)
                 tname = tool_spec["name"]
-                if tname in (CHANNEL_POST, CHANNEL_LIST) and fpath != _CHANNEL_PLUGIN:
+                if tname in (CHANNEL_POST, CHANNEL_LIST, CHANNEL_RETRACT) and fpath != _CHANNEL_PLUGIN:
                     raise ValueError(f"仅内置频道插件可以注册 {tname}")
                 if tname in self.tools or tname in seen_local:
                     raise ValueError(f"重复的扩展工具名：{tname}")

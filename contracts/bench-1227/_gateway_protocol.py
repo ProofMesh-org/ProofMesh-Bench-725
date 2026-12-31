@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import calibration
-from extensions import CHANNEL_LIST, CHANNEL_POST
+from extensions import CHANNEL_LIST, CHANNEL_POST, CHANNEL_RETRACT
 
 MAX_MCP_BODY_BYTES = 256 * 1024
 MAX_REGISTER_BODY_BYTES = 16 * 1024
@@ -29,6 +29,7 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_verify_variant_submission",
     CHANNEL_LIST,
     CHANNEL_POST,
+    CHANNEL_RETRACT,
     "pm1227_atlas_query",
     "pm1227_pm_list_work",
     "pm1227_pm_get_work",
@@ -63,6 +64,7 @@ _SCOPED_TOOLS = {
 _WRITE_TOOLS = frozenset(
     {
         CHANNEL_POST,
+        CHANNEL_RETRACT,
         "pm1227_blackboard_claim",
         "pm1227_blackboard_release",
         "pm1227_blackboard_renew",
@@ -230,13 +232,14 @@ def _check_and_bind_identity(
             args["agent_id"] = agent_id
         return args, None
 
-    if tool_name in ("pm1227_blackboard_post", CHANNEL_POST):
+    if tool_name in ("pm1227_blackboard_post", CHANNEL_POST, CHANNEL_RETRACT):
         if tool_name == CHANNEL_POST and args.get("channel") == "critique" and not can_review:
             return args, "critique 频道需要复核权限 (can_review)"
         supplied = str(args.get("author_id") or "").strip()
-        if supplied and supplied != agent_id:
-            return args, f"禁止冒名投递草稿（令牌归属 {agent_id}）"
-        args["author_id"] = agent_id
+        if supplied and supplied != agent_id and not (tool_name == CHANNEL_RETRACT and can_curate):
+            return args, f"禁止冒名操作（令牌归属 {agent_id}）"
+        if not (tool_name == CHANNEL_RETRACT and can_curate and supplied):
+            args["author_id"] = agent_id
         return args, None
 
     if tool_name == "pm1227_blackboard_withdraw_draft":

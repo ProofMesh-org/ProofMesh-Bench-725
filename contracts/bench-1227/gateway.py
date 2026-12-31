@@ -85,9 +85,9 @@ def _inject_announcements_into_response(resp: dict[str, Any], active_anns: list[
                 parsed = None
             if isinstance(parsed, dict):
                 merged = {
-                    "_global_announcements": active_anns,
-                    "_announcement_notice": "存在未签收的主办方全体公告，请先阅读并调用 pm1227_ack_announcement(announcement_id=\"all\") 签收。",
                     **parsed,
+                    "_announcement_notice": "存在未签收的主办方全体公告，请先阅读并调用 pm1227_ack_announcement(announcement_id=\"all\") 签收。",
+                    "_global_announcements": active_anns,
                 }
                 content[0] = {**content[0], "text": json.dumps(merged, ensure_ascii=False)}
 

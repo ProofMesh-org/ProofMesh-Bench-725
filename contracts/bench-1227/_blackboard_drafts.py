@@ -321,13 +321,16 @@ class _DraftMixin:
         else:
             resolved_cond = "unconditional"
             cleaned_assumptions = []
+        raw_title = (title or goal).strip()
+        title_truncated = len(raw_title) > 240
+        stored_title = raw_title[:240]
         card: dict[str, Any] = {
             "core_route": core_route,
             "tags": [t.strip() for t in tags or [] if t.strip()],
             "schema_version": 1,
             "entry_id": eid,
             "category": cat,
-            "title": (title or goal).strip()[:120],
+            "title": stored_title,
             "author_id": aid,
             "trust_state": "draft",
             "verification_status": "draft",
@@ -357,6 +360,7 @@ class _DraftMixin:
             if draft_path.is_file():
                 raise FileExistsError(f"草稿已存在：{eid}，请换新 entry_id 或先完成复核")
             revises_path: Path | None = None
+            rev_doc: dict[str, Any] | None = None
             if revises_id is not None:
                 cand_rev = self._drafts_dir() / f"{revises_id}.json"
                 if cand_rev.is_symlink():
@@ -369,6 +373,11 @@ class _DraftMixin:
                     raise PermissionError(f"仅原作者或指挥部可替换草稿：{revises_id}")
                 revises_path = cand_rev
                 card["revises"] = revises_id
+                prev_hist = list(rev_doc.get("previous_review_history") or []) + list(rev_doc.get("review_history") or [])
+                if prev_hist:
+                    card["previous_review_history"] = prev_hist
+                if not card["bounty_id"] and rev_doc.get("bounty_id"):
+                    card["bounty_id"] = _safe_id(str(rev_doc["bounty_id"]), "bounty_id")
 
             if max_pending_drafts is not None and max_pending_drafts > 0 and not can_curate:
                 pending_for_author = 0
@@ -410,16 +419,29 @@ class _DraftMixin:
             if linked:
                 card["core_route"] = core_route or _requires_double_review(linked)
                 card["bounty_revision"] = int(linked.get("bounty_revision") or 1)
-                if linked.get("status") == "open" or (
-                    linked.get("status") == "claimed" and linked.get("claimed_by") == aid
+                linked_status = str(linked.get("status") or "")
+                linked_gen = int(linked.get("claim_generation", 0))
+                rev_gen_matches = (
+                    rev_doc is not None
+                    and int(rev_doc.get("claim_generation") or 0) > 0
+                    and int(rev_doc.get("claim_generation") or 0) == linked_gen
+                )
+                if linked_status == "open" or (
+                    linked_status == "claimed" and linked.get("claimed_by") == aid
                     and not _is_bounty_expired(linked, self._now_utc())
                 ):
-                    card["claim_generation"] = linked.get("claim_generation", 0)
-                    card["claim_status"] = linked["status"]
+                    card["claim_generation"] = linked_gen
+                    card["claim_status"] = linked_status
+                elif linked_status == "in_review" and (
+                    linked.get("delivered_by") == aid or linked.get("claimed_by") == aid or rev_gen_matches
+                ):
+                    card["claim_generation"] = linked_gen
+                    card["claim_status"] = "claimed"
             _atomic_write_json(draft_path, card)
             if revises_path is not None:
                 revises_path.unlink(missing_ok=True)
                 replaced_draft_id = revises_id
+                self._record_replaced_draft(revises_id, eid, aid)
 
         rel = f"kb/v3/_drafts/{eid}.json"
         out: dict[str, Any] = {
@@ -431,10 +453,34 @@ class _DraftMixin:
             "local_draft_only": True,
             "read_via": "pm1227_blackboard_get_draft",
             "github_url": None,
+            "title_truncated": title_truncated,
         }
+        if title_truncated:
+            out["original_title_length"] = len(raw_title)
+            out["title_limit"] = 240
         if replaced_draft_id is not None:
             out["replaced_draft_id"] = replaced_draft_id
         return out
+
+    def _replaced_drafts_path(self) -> Path:
+        return self.root / "blackboard" / "replaced_drafts.json"
+
+    def _record_replaced_draft(self, old_id: str, new_id: str, author_id: str) -> None:
+        rp = self._replaced_drafts_path()
+        try:
+            doc = json.loads(rp.read_text(encoding="utf-8")) if rp.is_file() else {}
+        except Exception:
+            doc = {}
+        mapping = doc.get("replacements") if isinstance(doc.get("replacements"), dict) else {}
+        mapping[old_id] = {
+            "replaced_by": new_id,
+            "replaced_at": self._now_iso(),
+            "author_id": author_id,
+        }
+        if len(mapping) > 500:
+            ordered = sorted(mapping.items(), key=lambda kv: str((kv[1] or {}).get("replaced_at") or ""))
+            mapping = dict(ordered[-500:])
+        _atomic_write_json(rp, {"schema_version": 1, "replacements": mapping})
 
     def _draft_summaries(self) -> list[dict[str, Any]]:
         draft_dir = self._drafts_dir()
@@ -452,16 +498,29 @@ class _DraftMixin:
                 rel = f"kb/v3/_drafts/{p.name}"
                 rev_exp = _parse_iso(doc.get("review_lease_expires_at"))
                 lease_active = rev_exp is not None and rev_exp > now_dt
+                rev_hist = doc.get("review_history") or []
+                last_rev = rev_hist[-1] if rev_hist and isinstance(rev_hist[-1], dict) else None
+                last_reviewed_at = last_rev.get("reviewed_at") if last_rev else None
+                updated_at = doc.get("updated_at") or doc.get("submitted_at")
+                revised_since_last_review = (last_reviewed_at is None) or (
+                    bool(updated_at) and str(updated_at) > str(last_reviewed_at)
+                )
+                ver_status = str(doc.get("verification_status") or "draft")
+                awaiting_author_revision = (ver_status == "needs_revision") and (not revised_since_last_review)
                 items.append(
                     {
                         "entry_id": eid,
                         "category": str(doc.get("category") or ""),
                         "author_id": str(doc.get("author_id") or ""),
-                        "title": str(doc.get("title") or doc.get("goal") or eid)[:120],
+                        "title": str(doc.get("title") or doc.get("goal") or eid)[:240],
                         "submitted_at": doc.get("submitted_at"),
+                        "updated_at": updated_at,
+                        "last_reviewed_at": last_reviewed_at,
+                        "revised_since_last_review": revised_since_last_review,
+                        "awaiting_author_revision": awaiting_author_revision,
                         "bounty_id": doc.get("bounty_id"),
-                        "verification_status": doc.get("verification_status", "draft"),
-                        "review_count": len(doc.get("review_history") or []),
+                        "verification_status": ver_status,
+                        "review_count": len(rev_hist),
                         "under_review_by": doc.get("under_review_by") if lease_active else None,
                         "review_lease_expires_at": doc.get("review_lease_expires_at") if lease_active else None,
                         "core_route": _is_core(doc),
@@ -600,28 +659,58 @@ class _DraftMixin:
         *,
         ttl_minutes: int = 15,
         note: str = "",
+        can_curate: bool = False,
     ) -> dict[str, Any]:
-        """登记轻量审稿意向软锁（默认 15 分钟），避免多名审稿人同时深算同一份草稿。"""
+        """登记或释放轻量审稿意向软锁（传 ttl_minutes=0 主动释放；默认 15 分钟）。"""
         eid = _safe_id(entry_id, "entry_id")
         rid = _safe_id(reviewer_id, "reviewer_id")
-        if type(ttl_minutes) is bool or not isinstance(ttl_minutes, int) or not 5 <= ttl_minutes <= 60:
-            raise ValueError("ttl_minutes 必须是 5–60 的整数")
+        if type(ttl_minutes) is bool or not isinstance(ttl_minutes, int) or not (ttl_minutes == 0 or 5 <= ttl_minutes <= 60):
+            raise ValueError("ttl_minutes 必须是 0（释放软锁）或 5–60 的整数")
         draft_path = self._drafts_dir() / f"{eid}.json"
         if draft_path.is_symlink():
             raise ValueError(f"草稿路径禁止为符号链接：{eid}")
         now_dt = self._now_utc()
         now_iso = _format_iso(now_dt)
-        exp_iso = _format_iso(now_dt + timedelta(minutes=ttl_minutes))
         with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
             if not draft_path.is_file():
                 raise FileNotFoundError(f"草稿不存在：{eid}")
             doc = json.loads(draft_path.read_text(encoding="utf-8"))
+            cur_holder = str(doc.get("under_review_by") or "").strip()
+            cur_exp = _parse_iso(doc.get("review_lease_expires_at"))
+            lease_active = bool(cur_holder and cur_exp is not None and cur_exp > now_dt)
+            if ttl_minutes == 0:
+                if not lease_active:
+                    if cur_holder:
+                        _strip_review_lock(doc)
+                        _atomic_write_json(draft_path, doc)
+                    return {
+                        "ok": True,
+                        "entry_id": eid,
+                        "released": True,
+                        "was_locked": False,
+                        "under_review_by": None,
+                        "review_lease_expires_at": None,
+                    }
+                if cur_holder != rid and not can_curate:
+                    raise PermissionError(
+                        f"仅当前审稿锁持有者 ({cur_holder}) 或指挥部可释放软锁：{eid}"
+                    )
+                _strip_review_lock(doc)
+                _atomic_write_json(draft_path, doc)
+                return {
+                    "ok": True,
+                    "entry_id": eid,
+                    "released": True,
+                    "was_locked": True,
+                    "under_review_by": None,
+                    "review_lease_expires_at": None,
+                    "reason": str(note or "").strip()[:200],
+                }
+            exp_iso = _format_iso(now_dt + timedelta(minutes=ttl_minutes))
             author_id = str(doc.get("author_id") or "").strip()
             if rid == author_id:
                 raise PermissionError(f"严禁自审认领（reviewer_id == author_id == {rid!r}）")
-            cur_holder = str(doc.get("under_review_by") or "").strip()
-            cur_exp = _parse_iso(doc.get("review_lease_expires_at"))
-            if cur_holder and cur_holder != rid and cur_exp is not None and cur_exp > now_dt:
+            if lease_active and cur_holder != rid:
                 raise RuntimeError(
                     f"草稿 {eid} 正由 {cur_holder} 审稿中（软锁至 {doc.get('review_lease_expires_at')}）；请先选其他待审草稿"
                 )
@@ -631,15 +720,29 @@ class _DraftMixin:
             if str(note or "").strip():
                 doc["review_claim_note"] = str(note).strip()[:200]
             _atomic_write_json(draft_path, doc)
-        return {
+            rev_hist = doc.get("review_history") or []
+            last_rev = rev_hist[-1] if rev_hist and isinstance(rev_hist[-1], dict) else None
+            last_reviewed_at = last_rev.get("reviewed_at") if last_rev else None
+            updated_at = doc.get("updated_at") or doc.get("submitted_at")
+            revised_since = (last_reviewed_at is None) or (
+                bool(updated_at) and str(updated_at) > str(last_reviewed_at)
+            )
+            awaiting_rev = (str(doc.get("verification_status") or "draft") == "needs_revision") and (not revised_since)
+        out: dict[str, Any] = {
             "ok": True,
             "entry_id": eid,
             "under_review_by": rid,
             "review_lease_expires_at": exp_iso,
         }
+        if awaiting_rev:
+            out["awaiting_author_revision"] = True
+            out["last_reviewed_at"] = last_reviewed_at
+            out["last_review_note"] = str((last_rev or {}).get("note") or "")[:240]
+            out["warning"] = "该草稿已被退修且自上次复核以来未更新；若无需重复复核，可立即传 ttl_minutes=0 释放软锁"
+        return out
 
     def get_draft(self, entry_id: str) -> dict[str, Any]:
-        """读取单条待审草稿全文（若已晋级为正式卡，则明确返回 status=promoted 并附带正式卡内容）。"""
+        """读取单条待审草稿全文（若已晋级为正式卡，返回 status=promoted；若已被 revises 替换，返回 status=replaced）。"""
         eid = _safe_id(entry_id, "entry_id")
         draft_path = self._drafts_dir() / f"{eid}.json"
         if draft_path.is_symlink():
@@ -663,6 +766,35 @@ class _DraftMixin:
                     "card": card_doc,
                     "draft": card_doc,
                 }
+            rp = self._replaced_drafts_path()
+            if rp.is_file():
+                try:
+                    rmap = (json.loads(rp.read_text(encoding="utf-8")) or {}).get("replacements") or {}
+                except Exception:
+                    rmap = {}
+                if eid in rmap:
+                    cur = eid
+                    rec: dict[str, Any] = {}
+                    for _ in range(10):
+                        nxt = rmap.get(cur)
+                        if not isinstance(nxt, dict) or not nxt.get("replaced_by"):
+                            break
+                        rec = nxt
+                        nxt_id = str(nxt["replaced_by"])
+                        if nxt_id == cur:
+                            break
+                        cur = nxt_id
+                    if cur != eid:
+                        is_formal = self._find_formal_path(cur) is not None
+                        return {
+                            "ok": True,
+                            "entry_id": eid,
+                            "status": "replaced",
+                            "replaced_by": cur,
+                            "replaced_at": rec.get("replaced_at"),
+                            "read_via": "pm1227_blackboard_get_card" if is_formal else "pm1227_blackboard_get_draft",
+                            "notice": f"该草稿已被修订版 {cur} 原子替换，请改查 {cur}。",
+                        }
             raise FileNotFoundError(f"草稿不存在：{eid}")
         doc = json.loads(draft_path.read_text(encoding="utf-8"))
         return {

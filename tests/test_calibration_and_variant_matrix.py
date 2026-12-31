@@ -141,7 +141,15 @@ class CalibrationTests(unittest.TestCase):
         fields = self.submission()
         copied = "Placeholder " + challenge["instructions"] + " " + challenge["draft"]
         result = self.rpc(SUBMIT, dict(fields, evidence_summary=copied + " " + fields["evidence_summary"]))
-        self.assertEqual(result, {"ok": False, "error": "calibration_failed", "attempts_remaining": 2})
+        self.assertEqual(
+            result,
+            {
+                "ok": False,
+                "error": "calibration_failed",
+                "failure_reason": "prompt_copied_or_placeholder",
+                "attempts_remaining": 2,
+            },
+        )
         self.server.auth = GatewayAuth.from_json_file(self.path)
         self.assertFalse(self.identity()["can_review"])
         self.assertEqual(self.rpc(GET)["attempts_remaining"], 2)
