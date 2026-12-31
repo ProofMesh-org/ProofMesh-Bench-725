@@ -14,6 +14,11 @@ from _blackboard_common import (
     validate_review_evidence,
 )
 
+_EVIDENCE_PLACEHOLDERS = frozenset({
+    "none", "n/a", "na", "nil", "null", "tbd", "todo", "lgtm", "ok",
+    "无", "暂无", "待补", "略", "-",
+})
+
 
 class _DraftMixin:
     def _find_formal_path(self, entry_id: str) -> Path | None:
@@ -202,6 +207,9 @@ class _DraftMixin:
         target_statement: str | None = None,
         delivery_kind: str | None = None,
         evidence_level: str | None = None,
+        max_pending_drafts: int | None = None,
+        require_evidence: bool = False,
+        can_curate: bool = False,
     ) -> dict[str, Any]:
         """将结构化 6 字段卡片强制以 `draft` 门卫状态投递至 `kb/v3/_drafts/`。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -212,6 +220,17 @@ class _DraftMixin:
         for fname, val in (("goal", goal), ("findings", findings), ("barriers", barriers)):
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"字段 {fname} 必须是非空字符串")
+
+        cleaned_evidence = [str(x).strip() for x in (evidence or []) if str(x).strip()]
+        if require_evidence and not can_curate:
+            substantive = [
+                item for item in cleaned_evidence
+                if len(item) >= 3 and item.lower() not in _EVIDENCE_PLACEHOLDERS
+            ]
+            if not substantive:
+                raise ValueError(
+                    "提交正式草稿时 evidence 至少需包含 1 条可核验依据（精确算例/推导步骤/反例见证/文献定理号）；未成型灵感请先发讨论频道"
+                )
 
         draft_path = self._drafts_dir() / f"{eid}.json"
         if self._find_formal_path(eid) is not None:
@@ -235,7 +254,7 @@ class _DraftMixin:
             "goal": goal.strip(),
             "findings": findings.strip(),
             "assumptions": [str(x).strip() for x in (assumptions or []) if str(x).strip()],
-            "evidence": [str(x).strip() for x in (evidence or []) if str(x).strip()],
+            "evidence": cleaned_evidence,
             "barriers": barriers.strip(),
             "next_steps": [str(x).strip() for x in (next_steps or []) if str(x).strip()],
             "depends_on": [str(x).strip() for x in (depends_on or []) if str(x).strip()],
@@ -251,6 +270,23 @@ class _DraftMixin:
         with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
             if draft_path.is_file():
                 raise FileExistsError(f"草稿已存在：{eid}，请换新 entry_id 或先完成复核")
+            if max_pending_drafts is not None and max_pending_drafts > 0 and not can_curate:
+                pending_for_author = 0
+                drafts_dir = self._drafts_dir()
+                if drafts_dir.is_dir():
+                    for p in drafts_dir.glob("*.json"):
+                        if not p.is_file():
+                            continue
+                        try:
+                            existing = json.loads(p.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if str(existing.get("author_id") or "").strip() == aid:
+                            pending_for_author += 1
+                if pending_for_author >= max_pending_drafts:
+                    raise RuntimeError(
+                        f"作者 {aid} 待审草稿已达上限 ({max_pending_drafts})，请先等待复核或将未成型灵感发至讨论频道"
+                    )
             linked = self._linked_bounty(card["bounty_id"])
             if expected_generation is not None:
                 if linked is None:

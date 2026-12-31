@@ -280,7 +280,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_post",
-        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。",
+        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。网关非 HQ 账号默认单人待审上限 3 条且须附至少 1 条可核验 `evidence`；半成品灵感请发讨论频道。",
         "inputSchema": {
             "type": "object",
             "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],

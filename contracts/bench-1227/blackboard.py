@@ -264,6 +264,7 @@ class BlackboardStore(_BountyMixin, _DraftMixin, _RouteMixin):
             "trust_state_counts": counts,
             "category_counts": {k: len(v) for k, v in by_cat.items() if v},
             "open_bounties": open_bounties[:limit],
+            "open_bounties_count": len(open_bounties),
             "claimed_bounties": claimed_bounties[:limit],
             "claimed_bounties_count": len(claimed_bounties),
             "expired_reclaimable_count": len(expired_list),

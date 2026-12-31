@@ -198,7 +198,7 @@ class BlackboardGatewayServer:
                             "auth_enabled": gw.auth.enabled,
                             "total_formal_cards": ov.get("total_formal_cards", 0),
                             "draft_queue_count": ov.get("draft_queue_count", 0),
-                            "open_bounties_count": len(ov.get("open_bounties") or []),
+                            "open_bounties_count": ov.get("open_bounties_count", len(ov.get("open_bounties") or [])),
                             "claimed_bounties_count": ov.get("claimed_bounties_count", 0),
                             "expired_reclaimable_count": ov.get("expired_reclaimable_count", 0),
                             "total_calls": tel["total_calls"],

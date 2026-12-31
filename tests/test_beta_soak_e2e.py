@@ -128,7 +128,8 @@ class BetaSoakTests(unittest.TestCase):
 
     def post(self, token, key, bounty=None):
         return self.rpc(token, BOARD + "post", entry_id=key, category="routes", goal="Test endpoint",
-                        findings="soakmarker at n=30", barriers="Missing bound", bounty_id=bounty)
+                        findings="soakmarker at n=30", barriers="Missing bound",
+                        evidence=["soak:n=30"], bounty_id=bounty)
 
     def review(self, token, key, decision="accepted", **args):
         return self.rpc(token, BOARD + "review", entry_id=key, decision=decision, note="Checked n=30",
@@ -430,7 +431,8 @@ class BetaSoakTests(unittest.TestCase):
         keys = [f"agree-{i}" for i in range(5)] + [f"dispute-{i}" for i in range(5)]
         self.rpc("editor", BOARD + "curate", add_bounties=[
             dict(id=key, title=key, role="explorer", task_type="analytic") for key in keys])
-        self.wave(lambda key: self.post(author, key, key), keys)
+        with patch.dict(os.environ, {"PM1227_MAX_PENDING_DRAFTS_PER_AUTHOR": "0"}):
+            self.wave(lambda key: self.post(author, key, key), keys)
 
         def first_pair(i):
             # GPT and Codex agree on one card. Claude and Gemini disagree on another.
@@ -467,7 +469,8 @@ class BetaSoakTests(unittest.TestCase):
             self.assertIn(history[2]["model_family"], ("anthropic", "google"))
             self.assertEqual(len({v["reviewer_id"] for v in history}), 3)
 
-        self.post(author, "gap-card")
+        with patch.dict(os.environ, {"PM1227_MAX_PENDING_DRAFTS_PER_AUTHOR": "0"}):
+            self.post(author, "gap-card")
         self.review("worker-2", "gap-card", "needs_revision", lemma_gap="TBD", error="ValueError")
         self.assertEqual(self.request("/api/blackboard")["overview"]["hq_alert_count"], 5)
         self.review("worker-2", "gap-card", "needs_revision", lemma_gap="Lemma 2 omits n=0")

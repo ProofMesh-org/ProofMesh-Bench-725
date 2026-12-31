@@ -127,7 +127,8 @@ class RegistrationCases:
         self.assertEqual(status, 200)
         self.assertFalse(response["result"]["isError"])
         status, response = call("pm1227_blackboard_post", entry_id="draft-01", category="problems",
-                                goal="Check endpoint", findings="Open question", barriers="Missing bound")
+                                goal="Check endpoint", findings="Open question", barriers="Missing bound",
+                                evidence=["boundary:n=0"])
         self.assertEqual(status, 200)
         self.assertFalse(response["result"]["isError"])
         self.assertEqual(gw.app.blackboard.list_drafts()["drafts"][0]["author_id"], "agent-new")

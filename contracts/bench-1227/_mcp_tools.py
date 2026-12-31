@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
@@ -284,6 +285,25 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_blackboard_post":
+        has_identity = bool(identity)
+        can_curate = identity.get("can_curate") is True
+        raw_cap = os.environ.get("PM1227_MAX_PENDING_DRAFTS_PER_AUTHOR")
+        if raw_cap is not None and raw_cap.strip() != "":
+            try:
+                max_pending_drafts: int | None = max(0, min(100, int(raw_cap.strip())))
+            except ValueError:
+                max_pending_drafts = 3
+        elif has_identity:
+            max_pending_drafts = 3
+        else:
+            max_pending_drafts = None
+
+        raw_req_ev = os.environ.get("PM1227_REQUIRE_DRAFT_EVIDENCE")
+        if raw_req_ev is not None and raw_req_ev.strip() != "":
+            require_evidence = raw_req_ev.strip().lower() not in {"0", "false", "no", "off"}
+        else:
+            require_evidence = has_identity
+
         res = app._require_blackboard().post_card(
             entry_id=str(args["entry_id"]),
             category=str(args["category"]),
@@ -302,6 +322,9 @@ def _call_blackboard_tool(
             target_statement=args.get("target_statement"),
             bounty_id=args.get("bounty_id"),
             expected_generation=args.get("expected_generation"),
+            max_pending_drafts=max_pending_drafts,
+            require_evidence=require_evidence,
+            can_curate=can_curate,
         )
         app.telemetry.record(
             tool=name,
