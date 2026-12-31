@@ -179,14 +179,44 @@ class GitSyncWorker:
         except ValueError:
             return None
 
+    def _rebase_in_progress(self) -> bool:
+        # Linked worktrees use a .git file and have their own rebase state.
+        git_dir = self._run_git("rev-parse", "--absolute-git-dir")
+        if git_dir.returncode != 0:
+            raise RuntimeError("git_dir_unavailable")
+        root = Path(git_dir.stdout.rstrip("\n"))
+        return any((root / name).exists() for name in ("rebase-merge", "rebase-apply"))
+
+    def _pull_for_retry(self) -> str | None:
+        with self.writer_lock:
+            if self._rebase_in_progress():
+                return "git_rebase_in_progress"
+            # A concurrent write during push must survive. Defer a dirty tree
+            # instead of risking a second conflict when Git reapplies a stash.
+            try:
+                pull = self._run_git("pull", "--rebase", "--no-autostash", "origin", self.branch, timeout=60.0)
+                if pull.returncode == 0:
+                    return None
+                error = (pull.stderr or pull.stdout).strip()
+            except subprocess.TimeoutExpired:
+                error = "timeout"
+            if self._rebase_in_progress():
+                # Never release the writer lock with our conflict markers in
+                # the live JSON. A failed abort must block subsequent commits.
+                abort = self._run_git("rebase", "--abort")
+                if abort.returncode != 0:
+                    return "git_rebase_abort_failed:" + (abort.stderr or abort.stdout).strip()
+                return f"git_push_failed:rebase_aborted:{error}"
+            return f"git_push_failed:pull_failed:{error}"
+
     def _push_with_retry(self, current_sha: str | None) -> tuple[bool, str | None, int, str | None]:
         """执行推送（冲突时在 writer_lock 下自动 rebase 重试一次），返回 (ok, sha, ahead, error)。"""
         push = self._run_git("push", "origin", self.branch, timeout=60.0)
         if push.returncode != 0:
-            with self.writer_lock:
-                pull = self._run_git("pull", "--rebase", "--autostash", "origin", self.branch, timeout=60.0)
-            if pull.returncode == 0:
-                push = self._run_git("push", "origin", self.branch, timeout=60.0)
+            error = self._pull_for_retry()
+            if error:
+                return False, current_sha, self._remote_ahead_count() or 1, error
+            push = self._run_git("push", "origin", self.branch, timeout=60.0)
         head = self._run_git("rev-parse", "HEAD")
         sha = head.stdout.strip() if head.returncode == 0 else current_sha
         if push.returncode != 0:
@@ -249,6 +279,10 @@ class GitSyncWorker:
                 self._set_result(error="kb_repo_not_git_checkout", dirty=False)
                 return self.status()
 
+            if self._rebase_in_progress():
+                self._set_result(error="git_rebase_in_progress", dirty=True)
+                return self.status()
+
             existing = [p for p in self.SYNC_PATHS if (self.repo_dir / p).exists()]
             pathspecs = [*existing, *_EXCLUDED_PATHSPECS] if existing else []
 
@@ -288,6 +322,10 @@ class GitSyncWorker:
             _cross_platform_lock(self.repo_dir / "kb" / "v3" / "_drafts" / ".drafts.lock"),
             _cross_platform_lock(self.repo_dir / "blackboard" / ".bounties.lock"),
         ):
+            # Validation ran outside the lock. A manual rebase may have started.
+            if self._rebase_in_progress():
+                self._set_result(error="git_rebase_in_progress", dirty=True)
+                return self.status()
             # 清理历史残留暂存，防止夹带禁止路径被一并提交。
             staged_err = self._check_staged_whitelist()
             if staged_err is not None:

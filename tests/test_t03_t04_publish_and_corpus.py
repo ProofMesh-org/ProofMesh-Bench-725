@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = REPO_ROOT / "contracts" / "bench-1227"
@@ -135,6 +136,105 @@ class T03PublishIsolationTests(unittest.TestCase):
             self.assertEqual(st2["last_pushed_commit"], local_head)
             remote_head = _git(remote, "rev-parse", "refs/heads/main").stdout.strip()
             self.assertEqual(remote_head, local_head)
+
+    def _diverged_board(self, *, conflict=True):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        work, remote = _init_repo_with_remote(base)
+        rel = "blackboard/bounties.json"
+        board = work / rel
+        board.parent.mkdir()
+        board.write_bytes(b'{"bounties":[]}\n')
+        self.assertEqual(_git(work, "add", rel).returncode, 0)
+        self.assertEqual(_git(work, "commit", "-m", "base").returncode, 0)
+        self.assertEqual(_git(work, "push").returncode, 0)
+        peer = base / "peer"
+        self.assertEqual(_git(base, "clone", str(remote), str(peer)).returncode, 0)
+        target = peer / (rel if conflict else "BLACKBOARD.md")
+        target.write_bytes(b'{"bounties":[{"id":"peer"}]}\n')
+        self.assertEqual(_git(peer, "-c", "user.name=Peer", "-c", "user.email=peer@example.invalid",
+                              "commit", "-am", "peer").returncode, 0)
+        self.assertEqual(_git(peer, "push").returncode, 0)
+        board.write_bytes(b'{"bounties":[{"id":"local"}]}\n')
+        worker = GitSyncWorker(work, writer_lock=threading.RLock(), auto_push=True)
+        return worker, board, remote
+
+    def test_conflicting_push_restores_board_and_keeps_commit_for_retry(self):
+        worker, board, remote = self._diverged_board()
+        work = worker.repo_dir
+        local = board.read_bytes()
+        upstream = _git(remote, "rev-parse", "main").stdout
+        for _ in range(2):  # Also cover a background retry without a new write.
+            result = worker.sync_once()
+            self.assertEqual(board.read_bytes(), local)
+            self.assertTrue(result["pending_dirty"])
+            self.assertIn("rebase_aborted", result["last_error"])
+            self.assertEqual(result["remote_ahead"], 1)
+            self.assertEqual(_git(work, "rev-parse", "HEAD").stdout.strip(), result["last_commit"])
+            self.assertEqual(_git(work, "symbolic-ref", "--short", "HEAD").stdout.strip(), "main")
+            self.assertFalse(_git(work, "ls-files", "--unmerged").stdout)
+            self.assertEqual(_git(remote, "rev-parse", "main").stdout, upstream)
+
+    def test_new_write_during_push_is_not_autostashed(self):
+        worker, board, remote = self._diverged_board(conflict=False)
+        upstream = _git(remote, "rev-parse", "main").stdout
+        run = worker._run_git
+        newer = b'{"bounties":[{"id":"newer"}]}\n'
+
+        def write_after_push(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if args[0] == "push":
+                board.write_bytes(newer)
+            return result
+
+        with patch.object(worker, "_run_git", side_effect=write_after_push):
+            result = worker.sync_once()
+        self.assertTrue(result["pending_dirty"])
+        self.assertIn("pull_failed", result["last_error"])
+        self.assertEqual(board.read_bytes(), newer)
+        self.assertEqual(_git(remote, "rev-parse", "main").stdout, upstream)
+        self.assertIsNone(worker.sync_once()["last_error"])
+        self.assertEqual(_git(remote, "show", "main:blackboard/bounties.json").stdout.encode(), newer)
+
+    def test_failed_abort_blocks_the_next_sync(self):
+        worker, board, _ = self._diverged_board()
+        run = worker._run_git
+
+        def fail_abort(*args, **kwargs):
+            if args == ("rebase", "--abort"):
+                return subprocess.CompletedProcess(args, 1, "", "abort failed")
+            return run(*args, **kwargs)
+
+        with patch.object(worker, "_run_git", side_effect=fail_abort):
+            result = worker.sync_once()
+        self.assertIn("git_rebase_abort_failed", result["last_error"])
+        self.assertTrue(result["pending_dirty"])
+        unmerged = _git(worker.repo_dir, "ls-files", "--unmerged").stdout
+        self.assertTrue(unmerged)
+        self.assertEqual(worker.sync_once()["last_error"], "git_rebase_in_progress")
+        self.assertEqual(_git(worker.repo_dir, "ls-files", "--unmerged").stdout, unmerged)
+
+    def test_clean_rebase_still_pushes_both_edits(self):
+        worker, board, remote = self._diverged_board(conflict=False)
+        result = worker.sync_once()
+        self.assertIsNone(result["last_error"])
+        self.assertFalse(result["pending_dirty"])
+        self.assertEqual(_git(remote, "rev-parse", "main").stdout.strip(), result["last_pushed_commit"])
+        self.assertIn("local", _git(remote, "show", "main:blackboard/bounties.json").stdout)
+        self.assertIn("peer", _git(remote, "show", "main:BLACKBOARD.md").stdout)
+
+    def test_existing_manual_rebase_is_left_alone(self):
+        worker, board, _ = self._diverged_board()
+        work = worker.repo_dir
+        self.assertEqual(_git(work, "commit", "-am", "manual").returncode, 0)
+        self.assertNotEqual(_git(work, "pull", "--rebase", "origin", "main").returncode, 0)
+        original = board.read_bytes(), _git(work, "ls-files", "--unmerged").stdout
+        self.assertTrue(original[1])
+        result = worker.sync_once()
+        self.assertTrue(result["pending_dirty"])
+        self.assertEqual(result["last_error"], "git_rebase_in_progress")
+        self.assertEqual((board.read_bytes(), _git(work, "ls-files", "--unmerged").stdout), original)
 
     def test_audit_corpus_gate_blocks_invalid_card(self) -> None:
         kb_src = _find_kb_repo()
