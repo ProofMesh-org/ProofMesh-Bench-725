@@ -21,6 +21,21 @@ _EVIDENCE_PLACEHOLDERS = _REVIEW_PLACEHOLDERS | frozenset({
 })
 
 
+def _returned_for_revision(doc: dict[str, Any]) -> bool:
+    """A recorded, independent return frees a slot. It never clears an HQ alert."""
+    history = doc.get("review_history")
+    last = doc.get("review")
+    return (
+        doc.get("trust_state") == "draft" and doc.get("verification_status") == "needs_revision"
+        and isinstance(history, list) and bool(history) and isinstance(last, dict) and history[-1] == last
+        and last.get("decision") == "needs_revision" and not last.get("statement_false")
+        and bool(doc.get("author_id")) and last.get("author_id") == doc["author_id"]
+        and bool(last.get("reviewer_id")) and last["reviewer_id"] != doc["author_id"]
+        and all(isinstance(last.get(k), str) and not _review_placeholder(last[k])
+                for k in ("model_id", "verification_method", "evidence_summary"))
+    )
+
+
 class _DraftMixin:
     def _find_formal_path(self, entry_id: str) -> Path | None:
         kb_v3 = self._kb_v3_dir()
@@ -283,7 +298,7 @@ class _DraftMixin:
                             existing = json.loads(p.read_text(encoding="utf-8"))
                         except Exception:
                             continue
-                        if str(existing.get("author_id") or "").strip() == aid:
+                        if str(existing.get("author_id") or "").strip() == aid and not _returned_for_revision(existing):
                             pending_for_author += 1
                 if pending_for_author >= max_pending_drafts:
                     raise RuntimeError(
