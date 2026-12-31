@@ -218,6 +218,57 @@ class SingleReviewAndRiskAuditTests(unittest.TestCase):
         self.assertEqual(proc_on.returncode, 0, f"STDOUT={proc_on.stdout}\nSTDERR={proc_on.stderr}")
         self.assertTrue(jsonl_on.is_file())
 
+    def test_undirected_alternating_collusion_null_args_schema_and_real_kb_zero_false_positive(self) -> None:
+        # 1. 双向交替互审（alice->bob 2次 + bob->alice 1次 = 无向3次）必须被无向串通检测捕获。
+        with patch.dict(os.environ, {"PM1227_SINGLE_REVIEW_MODE": "1", "PM1227_MAX_PENDING_DRAFTS_PER_AUTHOR": "0"}):
+            for idx, (author, reviewer) in enumerate((("alice", "bob"), ("alice", "bob"), ("bob", "alice")), 1):
+                self.bb.post_card(
+                    entry_id=f"alt-coll-{idx}",
+                    category="routes",
+                    author_id=author,
+                    goal=f"Alternating {idx}",
+                    findings="Finite note",
+                    barriers="Open",
+                    evidence=[f"exact-check:n={50 + idx}"],
+                )
+                self.bb.review_draft(
+                    f"alt-coll-{idx}", reviewer, "accepted", "Ok",
+                    model_id="local", verification_method="analytic_check",
+                    evidence_summary="Recomputed finite sample",
+                )
+        rep_alt = scan_kb_risk(self.repo, sample_size=5, seed=7)
+        self.assertEqual(len(rep_alt["collusion_pairs"]), 1)
+        self.assertEqual(rep_alt["collusion_pairs"][0]["agents"], ["alice", "bob"])
+        self.assertEqual(rep_alt["collusion_pairs"][0]["count"], 3)
+
+        # 2. POST /mcp 传 "arguments": null 必须正常返回 200（不再 400）。
+        st_null, resp_null = _http_json(
+            f"{self.base}/mcp",
+            method="POST",
+            headers={"Authorization": "Bearer tok-bob"},
+            body={
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": {"name": "pm1227_blackboard_overview", "arguments": None},
+            },
+        )
+        self.assertEqual(st_null, 200)
+        self.assertFalse(resp_null["result"]["isError"])
+
+        # 3. pm1227_blackboard_post Schema 必须含完整 10 个 category 枚举。
+        from _mcp_specs import TOOL_SPECS
+        post_spec = next(t for t in TOOL_SPECS if t["name"] == "pm1227_blackboard_post")
+        enum_vals = post_spec["inputSchema"]["properties"]["category"]["enum"]
+        self.assertEqual(len(enum_vals), 10)
+        self.assertIn("lemmas", enum_vals)
+        self.assertIn("counterexamples", enum_vals)
+
+        # 4. 对真实独立知识仓（若配置）运行 scan_kb_risk：基线零误报！
+        real_kb = os.environ.get("PM1227_KB_REPO_DIR", "").strip()
+        if real_kb and (Path(real_kb) / "kb" / "v3").is_dir():
+            rep_real = scan_kb_risk(Path(real_kb), sample_size=10, seed=42)
+            self.assertEqual(rep_real["tier_counts"]["high"], 0, rep_real)
+            self.assertEqual(rep_real["collusion_pairs"], [], rep_real)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from _blackboard_common import _cross_platform_lock
 from _gateway_protocol import _now_iso
 
 _URL_CREDS_RE = re.compile(r"(https?://)[^@\s/]+@", re.IGNORECASE)
@@ -282,7 +283,11 @@ class GitSyncWorker:
             self._set_result(error=val_err, dirty=True)
             return self.status()
 
-        with self.writer_lock:
+        with (
+            self.writer_lock,
+            _cross_platform_lock(self.repo_dir / "kb" / "v3" / "_drafts" / ".drafts.lock"),
+            _cross_platform_lock(self.repo_dir / "blackboard" / ".bounties.lock"),
+        ):
             # 清理历史残留暂存，防止夹带禁止路径被一并提交。
             staged_err = self._check_staged_whitelist()
             if staged_err is not None:

@@ -210,7 +210,7 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
         anomalies.append({
             "severity": "warn",
             "code": "hq_alerts_pending",
-            "message": f"有 {math_progress['hq_alert_count']} 条双审分歧/证据预警待 HQ 处理",
+            "message": f"有 {math_progress['hq_alert_count']} 条证据/复核预警待 HQ 处理",
         })
     if math_progress["route_hq_alert_count"] > 0:
         anomalies.append({

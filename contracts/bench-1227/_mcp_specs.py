@@ -297,7 +297,13 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],
             "properties": {
                 "entry_id": {"type": "string"},
-                "category": {"type": "string"},
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "problems", "routes", "lemmas", "conjectures", "barriers",
+                        "counterexamples", "experiments", "tools", "references", "handoffs",
+                    ],
+                },
                 "author_id": {"type": "string"},
                 "title": {"type": "string"},
                 "goal": {"type": "string"},

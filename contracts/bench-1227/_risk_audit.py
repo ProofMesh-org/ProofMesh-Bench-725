@@ -12,6 +12,7 @@ from typing import Any
 from _blackboard_common import VALID_CATEGORIES, _parse_iso
 
 _HIGH_IMPACT_CATEGORIES = frozenset({"lemmas", "routes", "conjectures"})
+_BASELINE_ACTORS = frozenset({"hq-curator", "seed-curator", "independent-audit-agent"})
 
 
 def _now_utc() -> datetime:
@@ -20,6 +21,21 @@ def _now_utc() -> datetime:
 
 def _now_iso() -> str:
     return _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _load_seed_ids(kb_v3: Path) -> set[str]:
+    manifest = kb_v3 / "seed-v1.txt"
+    if not manifest.is_file():
+        return set()
+    ids: set[str] = set()
+    try:
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                ids.add(Path(line).stem)
+    except Exception:
+        return set()
+    return ids
 
 
 def _extract_reviewer_info(doc: dict[str, Any]) -> tuple[str | None, bool, int]:
@@ -42,9 +58,10 @@ def scan_kb_risk(
     seed: int | None = None,
     recent_hours: int = 72,
 ) -> dict[str, Any]:
-    """Scan kb/v3/ formal cards, score risk factors (0-100), detect collusion pairs, and draw a weighted sample."""
+    """Scan kb/v3/ formal cards, score risk factors (0-100), detect undirected collusion pairs, and draw a weighted sample."""
     root = Path(kb_repo_dir).resolve()
     kb_v3 = root / "kb" / "v3"
+    seed_ids = _load_seed_ids(kb_v3)
     now = _now_utc()
     recent_cutoff = now - timedelta(hours=max(1, int(recent_hours)))
     k = max(1, min(int(sample_size), 100))
@@ -69,6 +86,11 @@ def scan_kb_risk(
             author_id = str(doc.get("author_id") or "").strip() or None
             reviewer_id, has_verified_fam, review_count = _extract_reviewer_info(doc)
             trust_state = str(doc.get("trust_state") or doc.get("verification_status") or "draft")
+            is_baseline = (
+                eid in seed_ids
+                or (author_id in _BASELINE_ACTORS)
+                or (reviewer_id in _BASELINE_ACTORS)
+            )
 
             for field in ("depends_on", "derived_from"):
                 for parent in (doc.get(field) or []):
@@ -76,8 +98,16 @@ def scan_kb_risk(
                     if pid and pid != eid:
                         dependents[pid].add(eid)
 
-            if author_id and reviewer_id and author_id != reviewer_id and trust_state in ("reviewed", "verified"):
-                pair_cards[(author_id, reviewer_id)].append(eid)
+            # 无向对统计（同时拦截 A→B 与 B→A 双向交替互审）；豁免官方基线策展卡。
+            if (
+                not is_baseline
+                and author_id
+                and reviewer_id
+                and author_id != reviewer_id
+                and trust_state in ("reviewed", "verified")
+            ):
+                undirected = tuple(sorted((author_id, reviewer_id)))
+                pair_cards[undirected].append(eid)
 
             cards.append({
                 "entry_id": eid,
@@ -88,6 +118,7 @@ def scan_kb_risk(
                 "conditionality": str(doc.get("conditionality") or ""),
                 "author_id": author_id,
                 "reviewer_id": reviewer_id,
+                "is_baseline": is_baseline,
                 "has_verified_fam": has_verified_fam,
                 "review_count": review_count,
                 "needs_recheck": bool(doc.get("needs_recheck", False)),
@@ -99,7 +130,13 @@ def scan_kb_risk(
 
     collusion_pair_set = {pair for pair, ids in pair_cards.items() if len(ids) >= 3}
     collusion_pairs = [
-        {"author_id": pair[0], "reviewer_id": pair[1], "count": len(pair_cards[pair]), "entry_ids": sorted(pair_cards[pair])[:20]}
+        {
+            "agents": [pair[0], pair[1]],
+            "author_id": pair[0],
+            "reviewer_id": pair[1],
+            "count": len(pair_cards[pair]),
+            "entry_ids": sorted(pair_cards[pair])[:20],
+        }
         for pair in sorted(collusion_pair_set, key=lambda pr: (-len(pair_cards[pr]), pr[0], pr[1]))
     ]
 
@@ -112,11 +149,18 @@ def scan_kb_risk(
         eid = c["entry_id"]
         trust = c["trust_state"]
         cond = c["conditionality"]
+        is_baseline = c["is_baseline"]
         dep_cnt = len(dependents.get(eid, ()))
         score = 0
         flags: list[str] = []
 
-        if cond == "unconditional" and trust != "verified":
+        # 文献卡、已证伪卡、以及官方种子历史卡不视为“无 Lean 的高危无条件新卡”。
+        if (
+            cond == "unconditional"
+            and trust not in ("verified", "refuted")
+            and c["category"] != "references"
+            and not is_baseline
+        ):
             score += 35
             flags.append("unconditional_without_lean")
             unconditional_unverified_ids.append(eid)
@@ -127,27 +171,38 @@ def scan_kb_risk(
         if c["hq_reason"]:
             score += 25
             flags.append("hq_alert_flagged")
-        if c["author_id"] and c["reviewer_id"] and (c["author_id"], c["reviewer_id"]) in collusion_pair_set:
+        if (
+            not is_baseline
+            and c["author_id"]
+            and c["reviewer_id"]
+            and tuple(sorted((c["author_id"], c["reviewer_id"]))) in collusion_pair_set
+        ):
             score += 25
             flags.append("collusion_pair_repeated")
-        if trust != "verified":
+        if trust not in ("verified", "refuted") and not is_baseline:
             if dep_cnt >= 2:
                 score += 25
                 flags.append("high_fanout_unverified")
             elif dep_cnt == 1:
                 score += 15
                 flags.append("high_fanout_unverified")
-        if trust != "verified" and c["review_count"] <= 1 and not c["has_verified_fam"] and c["reviewer_id"]:
+        if (
+            not is_baseline
+            and trust != "verified"
+            and c["review_count"] <= 1
+            and not c["has_verified_fam"]
+            and c["reviewer_id"]
+        ):
             score += 15
             flags.append("single_uncertified_review")
         if not c["evidence"] or all(len(ev) < 12 for ev in c["evidence"]):
             score += 15
             flags.append("thin_evidence")
-        if c["category"] in _HIGH_IMPACT_CATEGORIES and trust != "verified":
+        if c["category"] in _HIGH_IMPACT_CATEGORIES and trust not in ("verified", "refuted") and not is_baseline:
             score += 10
             flags.append("high_impact_unverified")
         ts = _parse_iso(c["reviewed_at"]) or _parse_iso(c["created_at"])
-        if ts is not None and ts >= recent_cutoff:
+        if not is_baseline and ts is not None and ts >= recent_cutoff:
             score += 10
             flags.append("recent_promotion")
 
@@ -175,18 +230,18 @@ def scan_kb_risk(
             "path": c["path"],
         })
 
-    # 风险加权抽样：优先抽高风险（最多占 sample_size 的 60%），剩余按 score 无放回加权抽样。
+    # 高危池内部同样采用按风险分加权无放回随机抽样（最多占 sample_size 的 60%），避免高分老卡永占抽样位。
     rng = random.Random(seed)
-    high_pool = sorted(
-        [x for x in scored if x["risk_tier"] == "high"],
-        key=lambda x: (-x["risk_score"], x["entry_id"]),
-    )
-    high_quota = max(1, int(k * 0.6)) if high_pool else 0
-    chosen = high_pool[: min(k, high_quota)]
+    high_pool = sorted([x for x in scored if x["risk_tier"] == "high"], key=lambda x: x["entry_id"])
+    high_quota = min(len(high_pool), max(1, int(k * 0.6))) if high_pool else 0
+    chosen: list[dict[str, Any]] = []
+    while len(chosen) < high_quota and high_pool:
+        h_weights = [max(1, int(x["risk_score"])) for x in high_pool]
+        pick = rng.choices(range(len(high_pool)), weights=h_weights, k=1)[0]
+        chosen.append(high_pool.pop(pick))
     chosen_ids = {x["entry_id"] for x in chosen}
 
-    remaining = [x for x in scored if x["entry_id"] not in chosen_ids]
-    remaining.sort(key=lambda x: x["entry_id"])
+    remaining = sorted([x for x in scored if x["entry_id"] not in chosen_ids], key=lambda x: x["entry_id"])
     while len(chosen) < k and remaining:
         weights = [max(1, int(x["risk_score"])) for x in remaining]
         pick = rng.choices(range(len(remaining)), weights=weights, k=1)[0]
