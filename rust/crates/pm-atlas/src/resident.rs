@@ -2508,10 +2508,16 @@ mod tests {
         let parseval_plain = doc_ids("小弧 Parseval");
         assert!(parseval_with_aux.len() >= 3 && parseval_plain.len() >= 3);
         assert_eq!(&parseval_with_aux[..3], &parseval_plain[..3]);
-        assert!(parseval_with_aux.iter().any(|id| id == "lemma-parseval-four"));
+        assert!(parseval_with_aux
+            .iter()
+            .any(|id| id == "lemma-parseval-four"));
         assert!(parseval_with_aux.iter().any(|id| id == "bar-minor-arc-l2"));
-        assert!(doc_ids("筛权法").iter().any(|id| id == "lemma-mobius-sieve-bounds"));
-        assert!(doc_ids("筛权").iter().any(|id| id == "lemma-mobius-sieve-bounds"));
+        assert!(doc_ids("筛权法")
+            .iter()
+            .any(|id| id == "lemma-mobius-sieve-bounds"));
+        assert!(doc_ids("筛权")
+            .iter()
+            .any(|id| id == "lemma-mobius-sieve-bounds"));
         for query in [
             "Hodge conjecture",
             "BSD rank parity for elliptic curves",
