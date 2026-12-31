@@ -37,6 +37,7 @@ sys.path.insert(0, _here)
 try:
     import calibration
     from blackboard import provisioned_family
+    from _blackboard_drafts import manage_archive
     from extensions import CHANNEL_LIST, CHANNEL_POST
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
@@ -557,6 +558,40 @@ class BlackboardGatewayServer:
                     )
                     gw._invalidate_snapshot_cache()
                     self._send_json(code, res)
+                    return
+
+                if path == "/admin/draft-archive":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate") or identity.get("scope") != "full":
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        result = manage_archive(gw.app.blackboard, identity, body)
+                        if body["action"] in ("archive", "reopen"):
+                            gw._invalidate_snapshot_cache()
+                        code = 200
+                    except PermissionError:
+                        code, result = 403, {"ok": False, "error": "archive_recusal_required"}
+                    except FileNotFoundError:
+                        code, result = 404, {"ok": False, "error": "draft_not_found"}
+                    except (ValueError, RuntimeError) as exc:
+                        code = 409 if isinstance(exc, RuntimeError) else 400
+                        result = {"ok": False, "error": "invalid_archive", "message": str(exc)}
+                    except OSError:
+                        code, result = 503, {"ok": False, "error": "archive_unavailable"}
+                    gw.app.telemetry.record(tool="admin/draft-archive", ok=code == 200,
+                                            duration_ms=(time.perf_counter() - request_started) * 1000,
+                                            meta={"agent_id": identity["agent_id"]})
+                    self._send_json(code, result)
                     return
 
                 if path == "/admin/risk-resolve":

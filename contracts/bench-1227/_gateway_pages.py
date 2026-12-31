@@ -135,6 +135,7 @@ MONITOR_HTML = """<!doctype html>
   th { color:var(--muted); font-weight:600; white-space:nowrap; }
   code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; color:#93c5fd; }
   .hidden { display:none !important; }
+  #archive-history { overflow-wrap:anywhere; }
   .empty { color:var(--muted); font-size:12.5px; padding:12px 0; text-align:center; }
   .alert-box { border-color:#b45309; background:#2b1a07; color:#fde68a; font-size:13px; }
   @media (max-width: 720px) {
@@ -170,6 +171,9 @@ MONITOR_HTML = """<!doctype html>
 
 <main>
   <section class="card alert-box hidden" id="alerts"></section>
+  <details class="card hidden" id="archived-alerts"><summary id="archive-count"></summary>
+    <p id="archive-history"></p>
+  </details>
   <section class="card alert-box hidden" id="ann-banner"></section>
 
   <section class="kpis" id="kpis"></section>
@@ -352,7 +356,7 @@ async function tick() {
       ['正式知识卡', totalFormal, `已核验 ${ts.verified || 0} · 复核 ${ts.reviewed || 0}`, '#60a5fa'],
       ['Lean 钢印 (verified)', ts.verified || 0, 'bwrap 沙盒 4.36.0', '#2dd4bf'],
       ['死路墓碑 (refuted)', ts.refuted || 0, '已自动防重复踩坑', '#f87171'],
-      ['待审草稿 (_drafts)', draftCnt, '单人上限 3 条', '#fbbf24'],
+      ['待审草稿 (_drafts)', draftCnt, `退修归档 ${ov.returned_archive_count || 0} · 已有后继 ${ov.superseded_archive_count || 0} · 历史 HQ ${ov.archived_hq_alert_count || 0}`, '#fbbf24'],
       ['开放 / 进行中悬赏', `${openCnt} / ${claimedCnt}`, `可回收过期: ${expCnt}`, '#a78bfa'],
       ['总调用 / 错误率', tel.total_calls || 0, `错误 ${tel.error_calls || 0} (${((tel.error_rate || 0) * 100).toFixed(1)}%)`, '#93c5fd'],
       ['平均耗时 / 重试', `${Math.round(tel.avg_duration_ms || 0)}ms`, `累计重试 ${tel.total_retries || 0}`, '#5eead4'],
@@ -369,6 +373,12 @@ async function tick() {
     ];
     alerts.classList.toggle('hidden', !hqParts.length);
     alerts.textContent = '⚠ 待 HQ 关注：' + hqParts.join(' · ');
+    const priorAlerts = ov.archived_hq_alerts || [];
+    document.getElementById('archived-alerts').classList.toggle('hidden', !priorAlerts.length);
+    document.getElementById('archive-count').textContent =
+      `已有正式更正稿的 HQ 预警 ${ov.archived_hq_alert_count || 0} 条（原稿保持退修）`;
+    document.getElementById('archive-history').textContent = priorAlerts.map(x =>
+      `${x.entry_id} (${x.reason}) → ${x.successor_id}`).join(' · ');
 
     const annList = d.announcements || [];
     const annEl = document.getElementById('ann-banner');

@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
 from _blackboard_common import (
     STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _REVIEW_PLACEHOLDERS,
     _atomic_write_json, _atomic_write_text, _cross_platform_lock, _is_bounty_expired, _is_core,
-    _requires_double_review, _review_gate, _review_placeholder, _safe_id, provisioned_family,
+    _parse_iso, _requires_double_review, _review_gate, _review_placeholder, _safe_id, provisioned_family,
     validate_review_evidence,
 )
 
@@ -34,6 +35,173 @@ def _returned_for_revision(doc: dict[str, Any]) -> bool:
         and all(isinstance(last.get(k), str) and not _review_placeholder(last[k])
                 for k in ("model_id", "verification_method", "evidence_summary"))
     )
+
+
+# HQ archive receipts live outside the formal graph. Never edit either card.
+def _archive_local(path: Path) -> Path:
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("归档路径禁止符号链接")
+    return path
+
+
+def _archive_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _archive_history(receipt):
+    if not _archive_local(receipt).exists():
+        return []
+    events = json.loads(receipt.read_bytes())
+    if not isinstance(events, list) or not events:
+        raise ValueError("回执损坏，禁止覆盖")
+    previous = None
+    for event in events:
+        if (not isinstance(event, dict) or event.get("previous") != previous
+                or event.get("receipt_id") != _archive_digest({k: v for k, v in event.items() if k != "receipt_id"})):
+            raise ValueError("回执损坏，禁止覆盖")
+        previous = event["receipt_id"]
+    return events
+
+
+def _archive_review(doc, decision):
+    history = doc.get("review_history")
+    if not isinstance(history, list) or not history or history[-1] != doc.get("review"):
+        raise ValueError("缺少一致的黑板审稿史")
+    for review in history:
+        if (not isinstance(review, dict) or review.get("decision") != decision
+                or review.get("author_id") != doc["author_id"] or review.get("statement_false")
+                or not review.get("reviewer_id") or review["reviewer_id"] == doc["author_id"]
+                or review.get("counterexample_ref")):
+            raise ValueError("复核记录无效或有其他争议")
+        validate_review_evidence(review.get("model_id"), review.get("verification_method"),
+                                 review.get("evidence_summary"))
+    return history
+
+
+def _archive_subject(store, path, raw, sid, actor):
+    eid = _safe_id(path.stem)
+    old = json.loads(raw)
+    if (not isinstance(old, dict) or old.get("entry_id") != eid
+            or old.get("trust_state") != "draft" or old.get("verification_status") != "needs_revision"
+            or old.get("hq_reason") not in (None, "lemma_gap") or old.get("pm_delivery_receipt")
+            or old.get("category") not in VALID_CATEGORIES or store._find_formal_path(eid)):
+        raise ValueError("只可归档未晋级、无额外争议的黑板退修稿")
+    author = _safe_id(old.get("author_id"), "author_id")
+    prior = _archive_review(old, "needs_revision")
+    if old.get("hq_reason") and not any(r.get("lemma_gap") for r in prior):
+        raise ValueError("缺少原始 lemma_gap 意见")
+    if actor == author or any(actor == r["reviewer_id"] for r in prior):
+        raise PermissionError("作者和原审稿人须回避归档")
+    result = {"entry_id": eid, "original_reason": old.get("hq_reason"),
+              "draft_sha256": hashlib.sha256(raw).hexdigest(), "state": "returned"}
+    if sid is None:
+        return result  # No successor. Keep every original HQ warning active.
+    sid = _safe_id(sid, "successor_id")
+    formal = _archive_local(store._kb_v3_dir() / old["category"] / f"{sid}.json")
+    if (sid == eid or not formal.is_file() or (path.parent / formal.name).exists()
+            or sum((store._kb_v3_dir() / c / formal.name).is_file() for c in VALID_CATEGORIES) != 1):
+        raise ValueError("缺少同类正式后继或同名草稿仍在队列")
+    data = formal.read_bytes()
+    new = json.loads(data)
+    if (not isinstance(new, dict) or new.get("entry_id") != sid or new.get("id", sid) != sid
+            or new.get("trust_state") not in ("reviewed", "verified")
+            or new.get("verification_status") != new["trust_state"]
+            or any(new.get(k) for k in ("needs_recheck", "invalidated_by", "hq_reason",
+                                         "needs_hq_review", "pm_delivery_receipt", "refutation_note"))
+            or any(new.get(k) != old.get(k) for k in ("author_id", "category", "bounty_id", "bounty_revision"))):
+        raise ValueError("后继须为同作者、同类、同悬赏版本且无待复查事项的正式通过稿")
+    accepted = _archive_review(new, "accepted")
+    if any(actor == r["reviewer_id"] for r in accepted):
+        raise PermissionError("后继审稿人须回避归档")
+    times = [_parse_iso(value) for value in (old.get("submitted_at"), prior[-1].get("reviewed_at"),
+             new.get("submitted_at"), accepted[-1].get("reviewed_at"))]
+    if None in times or times != sorted(times):
+        raise ValueError("更正稿必须在原稿退修后提交并获审通过")
+    # A formal supersedes edge cannot target a draft. Require the author's literal
+    # ID in the new text, never a version prefix, reviewer note or matching title.
+    token = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(eid) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
+    correction = re.compile(r"(?:^|[，。；：,;:\n])\s*(?:本(?:文|稿|版|卡)\s*)?"
+                            r"(?:替代|取代|更正|修订|修正|替换|[Rr]eplaces?\b|[Ss]upersedes?\b|[Cc]orrects?\b)")
+    fields = ("goal", "findings", "evidence", "barriers", "next_steps")
+    link = None
+    for key in fields:
+        for text in new[key] if isinstance(new.get(key), list) else [new.get(key)]:
+            if isinstance(text, str) and any((match := correction.search(line)) and token.search(line, match.end())
+                                             for line in re.split(r"[。；;\n]", text)):
+                link = key
+                break
+        if link:
+            break
+    if not link:
+        raise ValueError("后继的作者正文须明确写出替代关系和完整退修稿编号")
+    for key in ("depends_on", "derived_from", "refutes", "supersedes"):
+        if not isinstance(new.get(key, []), list):
+            raise ValueError("后继引用必须是数组")
+        for target in new.get(key, []):
+            _safe_id(target, key)
+    store._validate_promotion_edges(sid, new)
+    return dict(result, state="superseded", successor_id=sid, link_field=link,
+                successor_sha256=hashlib.sha256(data).hexdigest())
+
+
+def active_archive(store, path, raw):
+    """Fail open for visibility. Stale or broken receipts cannot hide an alert."""
+    receipt = path.with_suffix(".hq-archive")
+    if not receipt.is_file():
+        return None
+    try:
+        event = _archive_history(receipt)[-1]
+        if event["state"] in ("returned", "superseded"):
+            current = _archive_subject(store, _archive_local(path), raw, event.get("successor_id"), event["actor_id"])
+            if all(event.get(k) == v for k, v in current.items()):
+                return {"state": event["state"], "successor_id": event.get("successor_id"),
+                        "archived_at": event["at"]}
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, IndexError):
+        pass
+    return None
+
+
+def manage_archive(store, identity, body):
+    if identity.get("can_curate") is not True or identity.get("scope") != "full":
+        raise PermissionError("仅限已认证的完整 HQ 权限")
+    actor = _safe_id(identity.get("agent_id"), "actor_id")
+    action = body.get("action")
+    if action not in ("history", "preview", "archive", "reopen") or set(body) - {
+        "action", "entry_id", "successor_id", "binding", "note",
+    }:
+        raise ValueError("归档操作或参数无效，不接受客户端指定身份")
+    path = _archive_local(store._drafts_dir() / (_safe_id(body.get("entry_id")) + ".json"))
+    receipt = path.with_suffix(".hq-archive")
+    with _cross_platform_lock(_archive_local(path.parent / ".drafts.lock")):
+        history = _archive_history(receipt)
+        if action == "history":
+            return {"ok": True, "history": history}
+        previous = history[-1]["receipt_id"] if history else None
+        raw = path.read_bytes()
+        active = active_archive(store, path, raw)
+        if action == "reopen":
+            if not active or body.get("binding") != previous:
+                raise RuntimeError("无对应的有效归档")
+            _archive_subject(store, path, raw, active.get("successor_id"), actor)  # same recusal as archive
+            subject = {"entry_id": path.stem, "state": "reopened"}
+        else:
+            sid = body.get("successor_id")
+            if active and (active["state"] != "returned" or sid is None):
+                raise RuntimeError("该退修稿已经归档")
+            subject = _archive_subject(store, path, raw, sid, actor)
+            binding = _archive_digest([actor, previous, subject])
+            if action == "preview":
+                return {"ok": True, **subject, "binding": binding}
+            if body.get("binding") != binding:
+                raise RuntimeError("稿件或回执已变更，请重新预览核对")
+        note = body.get("note")
+        if not isinstance(note, str) or not 12 <= len(note.strip()) <= 800 or _review_placeholder(note):
+            raise ValueError("须填写 12–800 字具体更正依据或重开理由")
+        event = dict(subject, previous=previous, actor_id=actor, note=note.strip(), at=store._now_iso())
+        event["receipt_id"] = _archive_digest(event)
+        _archive_local(receipt.with_suffix(receipt.suffix + ".tmp"))
+        _atomic_write_json(receipt, history + [event])
+        return {"ok": True, "event": event}
 
 
 class _DraftMixin:
@@ -340,13 +508,16 @@ class _DraftMixin:
                 if not p.is_file():
                     continue
                 try:
-                    doc = json.loads(p.read_text(encoding="utf-8"))
+                    raw = p.read_bytes()
+                    doc = json.loads(raw)
                 except Exception:
                     continue
                 eid = str(doc.get("entry_id") or p.stem)
                 rel = f"kb/v3/_drafts/{p.name}"
+                archive = active_archive(self, p, raw)
                 items.append(
                     {
+                        **({"archive": archive} if archive else {}),
                         "entry_id": eid,
                         "category": str(doc.get("category") or ""),
                         "author_id": str(doc.get("author_id") or ""),
@@ -373,10 +544,13 @@ class _DraftMixin:
             raise ValueError(f"草稿路径禁止为符号链接：{eid}")
         if not draft_path.is_file():
             raise FileNotFoundError(f"草稿不存在：{eid}")
-        doc = json.loads(draft_path.read_text(encoding="utf-8"))
+        raw = draft_path.read_bytes()
+        doc = json.loads(raw)
+        archive = active_archive(self, draft_path, raw)
         return {
             "ok": True,
             "entry_id": eid,
+            **({"archive": archive} if archive else {}),
             "local_draft_only": True,
             "path": f"kb/v3/_drafts/{eid}.json",
             "draft": doc,
@@ -387,10 +561,14 @@ class _DraftMixin:
         lim = max(1, min(int(limit), 100))
         items = self._draft_summaries()
         items.sort(key=lambda x: str(x.get("submitted_at") or ""))
+        archived = [d for d in items if d.get("archive")]
+        items = [d for d in items if not d.get("archive")]
         return {
             "ok": True,
             "total": len(items),
             "drafts": items[:lim],
+            "archived_total": len(archived),
+            "archived_drafts": [{"entry_id": d["entry_id"], **d["archive"]} for d in archived[:lim]],
             "drafts_url": self.github_tree("kb/v3/_drafts"),
         }
 
@@ -660,6 +838,8 @@ class _DraftMixin:
             if not draft_path.is_file():
                 raise FileNotFoundError(f"草稿不存在：{eid}")
             raw_bytes = draft_path.read_bytes()
+            if active_archive(self, draft_path, raw_bytes):
+                raise RuntimeError("退修稿已归档，如需继续复核请由 HQ 重开")
             doc = json.loads(raw_bytes.decode("utf-8"))
             pending, review_record, refute_targets = _prepare_and_gate(doc)
             bounty_id = doc.get("bounty_id")
@@ -726,6 +906,8 @@ class _DraftMixin:
                 if not draft_path.is_file():
                     raise RuntimeError(f"Lean 核验期间草稿已被处理或删除：{eid}")
                 cur_bytes = draft_path.read_bytes()
+                if active_archive(self, draft_path, cur_bytes):
+                    raise RuntimeError("Lean 核验期间退修稿已归档")
                 if hashlib.sha256(cur_bytes).hexdigest() != draft_snapshot_sha:
                     raise RuntimeError(f"Lean 核验期间草稿发生变化，拒绝晋级：{eid}")
                 doc = json.loads(cur_bytes.decode("utf-8"))

@@ -219,10 +219,7 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         return by_cat, counts
 
     def _draft_count(self) -> int:
-        draft_dir = self._drafts_dir()
-        if not draft_dir.is_dir():
-            return 0
-        return sum(1 for p in draft_dir.glob("*.json") if p.is_file())
+        return sum(1 for card in self._draft_summaries() if not card.get("archive"))
 
     def overview(self, *, max_items: int = 8) -> dict[str, Any]:
         """仅返回置顶核心摘要与 GitHub 索引链接（防上下文爆炸）。"""
@@ -236,11 +233,16 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         claimed_bounties = [b for b in bounties if b.get("status") == "claimed" and not _is_bounty_expired(b, now_dt)]
         state = self._read_json(self._state_path(), {})
         drafts = self._draft_summaries()
-        # 从卡片派生队列，避免晋级时双写或重复告警。
+        # A return without a formal successor never resolves its HQ alert.
+        archived = [d for d in drafts if d.get("archive")]
+        superseded = [d for d in archived if d["archive"]["state"] == "superseded"]
         alerts = [
             {"entry_id": card["entry_id"], "reason": card["hq_reason"], "github_url": card["github_url"]}
             for cards in (drafts, *by_cat.values()) for card in cards if card.get("hq_reason")
+            and card.get("archive", {}).get("state") != "superseded"
         ]
+        prior_alerts = [{"entry_id": d["entry_id"], "reason": d["hq_reason"], **d["archive"]}
+                        for d in superseded if d.get("hq_reason")]
         total_cards = sum(len(v) for v in by_cat.values())
         routes_ov = self.routes_overview()
         active_route_explorers: list[dict[str, Any]] = []
@@ -267,7 +269,12 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "last_curated_at": state.get("last_curated_at"),
             "last_curator": state.get("last_curator"),
             "total_formal_cards": total_cards,
-            "draft_queue_count": len(drafts),
+            "draft_queue_count": len(drafts) - len(archived),
+            "returned_archive_count": len(archived) - len(superseded),
+            "superseded_archive_count": len(superseded),
+            "archived_hq_alerts": prior_alerts[:limit],
+            "archived_hq_alert_count": len(prior_alerts),
+            "original_hq_alert_count": len(alerts) + len(prior_alerts),
             "hq_alerts": alerts[:limit],
             "hq_alert_count": len(alerts),
             "route_hq_alerts": routes_ov["hq_alerts"][:limit],
