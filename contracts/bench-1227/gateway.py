@@ -40,6 +40,7 @@ try:
     from extensions import CHANNEL_LIST, CHANNEL_POST
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
+    from _gateway_probe import build_probe_snapshot
     from _gateway_protocol import (
         MAX_MCP_BODY_BYTES, MAX_REGISTER_BODY_BYTES,
         REGISTRATION_GLOBAL_LIMIT, REGISTRATION_GLOBAL_WINDOW_SECS,
@@ -190,12 +191,20 @@ class BlackboardGatewayServer:
                 if path == "/healthz":
                     ov = gw.app.blackboard.overview(max_items=5) if gw.app.blackboard is not None else {}
                     tel = gw.app.telemetry.summary(health_only=True)
+                    probe = build_probe_snapshot(gw)
                     self._send_json(
                         200,
                         {
                             "ok": True,
+                            "probe_status": probe["status"],
                             "uptime_secs": round(time.monotonic() - gw.started_at, 2),
                             "auth_enabled": gw.auth.enabled,
+                            "registration_enabled": probe["subsystems"]["registration_enabled"],
+                            "blackboard_enabled": probe["subsystems"]["blackboard_enabled"],
+                            "atlas_enabled": probe["subsystems"]["atlas_enabled"],
+                            "extensions_enabled": probe["subsystems"]["extensions_enabled"],
+                            "channel_plugin_loaded": probe["subsystems"]["channel_plugin_loaded"],
+                            "certified_reviewer_families": probe["subsystems"]["certified_reviewer_families"],
                             "total_formal_cards": ov.get("total_formal_cards", 0),
                             "draft_queue_count": ov.get("draft_queue_count", 0),
                             "open_bounties_count": ov.get("open_bounties_count", len(ov.get("open_bounties") or [])),
@@ -206,6 +215,25 @@ class BlackboardGatewayServer:
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         },
                     )
+                    return
+
+                if path == "/api/probe":
+                    self._send_json(200, build_probe_snapshot(gw))
+                    return
+
+                if path == "/admin/agents":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate", False):
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    self._send_json(200, {
+                        "ok": True,
+                        "agents": gw.auth.list_agents(),
+                        "certified_reviewer_families": gw.auth.certified_reviewer_families(),
+                    })
                     return
 
                 if path == "/join.md":
@@ -311,6 +339,39 @@ class BlackboardGatewayServer:
                     self._send_json(200, {"ok": True, **result})
                     return
 
+                if path == "/admin/revoke-agent":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate", False):
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    agent_id = str(body.get("agent_id") or "").strip()
+                    reason = str(body.get("reason") or "")
+                    try:
+                        result = gw.auth.revoke_agent(agent_id, reason=reason)
+                    except PermissionError:
+                        self._send_json(403, {"ok": False, "error": "cannot_revoke_curator"})
+                        return
+                    except KeyError:
+                        self._send_json(404, {"ok": False, "error": "agent_not_found"})
+                        return
+                    except (RuntimeError, OSError):
+                        self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
+                        return
+                    gw.app.telemetry.record(
+                        tool="admin/revoke-agent", ok=True,
+                        duration_ms=(time.perf_counter() - request_started) * 1000,
+                        meta={"agent_id": identity["agent_id"]},
+                        extra={"event": "agent_revoked", "source": "hq", "target_agent_id": agent_id, "reason": result["reason"]},
+                    )
+                    self._send_json(200, {"ok": True, **result})
+                    return
+
                 if path != "/mcp":
                     self._send_json(404, {"ok": False, "error": "not_found"})
                     return
@@ -401,7 +462,11 @@ class BlackboardGatewayServer:
                         gw.git_sync.mark_dirty()
 
                 if resp is None:
-                    self._send_json(204, {}, extra_headers=req_hdr)
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    for hk, hv in req_hdr.items():
+                        self.send_header(hk, hv)
+                    self.end_headers()
                     return
                 self._send_json(200, resp, extra_headers=req_hdr)
 

@@ -1,0 +1,207 @@
+"""Built-in cross-platform monitoring probe for ProofMesh 725 gateway."""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_memory_mb() -> tuple[float | None, float | None]:
+    """Read MemTotal / MemAvailable on Linux /proc/meminfo without third-party deps."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None, None
+    total_kb: float | None = None
+    avail_kb: float | None = None
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                total_kb = float(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                avail_kb = float(line.split()[1])
+    except Exception:
+        return None, None
+    return (
+        round(total_kb / 1024.0, 1) if total_kb is not None else None,
+        round(avail_kb / 1024.0, 1) if avail_kb is not None else None,
+    )
+
+
+def _read_load_avg() -> list[float] | None:
+    if hasattr(os, "getloadavg"):
+        try:
+            a, b, c = os.getloadavg()
+            return [round(a, 2), round(b, 2), round(c, 2)]
+        except OSError:
+            return None
+    return None
+
+
+def _read_disk_gb(target: Path) -> tuple[float | None, float | None]:
+    try:
+        usage = shutil.disk_usage(str(target))
+        gib = 1024.0 ** 3
+        return round(usage.free / gib, 2), round(usage.total / gib, 2)
+    except OSError:
+        return None, None
+
+
+def _count_double_review_bounties(bb: Any) -> int:
+    if bb is None:
+        return 0
+    try:
+        bdoc = bb._read_json(bb._bounties_path(), {"bounties": []})
+        return sum(
+            1
+            for b in (bdoc.get("bounties") or [])
+            if isinstance(b, dict) and b.get("status") != "completed" and b.get("requires_double_review")
+        )
+    except Exception:
+        return 0
+
+
+def build_probe_snapshot(gw: Any) -> dict[str, Any]:
+    """Assemble system, subsystem, network/gateway, math progress and anomaly signals."""
+    app = gw.app
+    bb = app.blackboard
+    ov = bb.overview(max_items=30) if bb is not None else {}
+    tel = app.telemetry.summary(health_only=True)
+    sync_status = gw.git_sync.status() if gw.git_sync is not None else {"enabled": False}
+    certified_fams = gw.auth.certified_reviewer_families() if hasattr(gw.auth, "certified_reviewer_families") else []
+    double_review_cnt = _count_double_review_bounties(bb)
+
+    disk_target = bb.root if bb is not None else Path.cwd()
+    disk_free_gb, disk_total_gb = _read_disk_gb(disk_target)
+    mem_total_mb, mem_avail_mb = _read_memory_mb()
+    lean_bin = shutil.which("lean") or shutil.which("elan")
+
+    routes_all = (bb.routes_overview().get("routes") if bb is not None else []) or []
+    frozen_cnt = sum(1 for r in routes_all if isinstance(r, dict) and r.get("status") == "frozen")
+
+    subsystems = {
+        "auth_enabled": bool(gw.auth.enabled),
+        "registration_enabled": bool(gw.registration_passkey and gw.auth.token_file is not None),
+        "blackboard_enabled": bb is not None,
+        "atlas_enabled": app.atlas_client is not None,
+        "extensions_enabled": bool(app.extension_registry.enabled),
+        "channel_plugin_loaded": bool(app.extension_registry.has_tool("ext_blackboard_post_channel")),
+        "git_sync_enabled": bool(sync_status.get("enabled")),
+        "lean_available": bool(lean_bin),
+        "certified_reviewer_families": certified_fams,
+        "double_review_bounties_count": double_review_cnt,
+    }
+
+    system = {
+        "os": platform.system(),
+        "uptime_secs": round(time.monotonic() - gw.started_at, 2),
+        "active_threads": threading.active_count(),
+        "load_avg": _read_load_avg(),
+        "mem_total_mb": mem_total_mb,
+        "mem_avail_mb": mem_avail_mb,
+        "disk_free_gb": disk_free_gb,
+        "disk_total_gb": disk_total_gb,
+    }
+
+    total_calls = int(tel.get("total_calls") or 0)
+    error_calls = int(tel.get("error_calls") or 0)
+    error_rate = round((error_calls / total_calls), 4) if total_calls > 0 else 0.0
+    network_and_gateway = {
+        "total_calls": total_calls,
+        "error_calls": error_calls,
+        "error_rate": error_rate,
+        "avg_duration_ms": tel.get("avg_duration_ms", 0),
+        "total_retries": int(tel.get("total_retries") or 0),
+        "telemetry_write_errors": int(tel.get("telemetry_write_errors") or 0),
+        "git_sync": sync_status,
+    }
+
+    math_progress = {
+        "total_formal_cards": int(ov.get("total_formal_cards") or 0),
+        "trust_state_counts": dict(ov.get("trust_state_counts") or {}),
+        "draft_queue_count": int(ov.get("draft_queue_count") or 0),
+        "open_bounties_count": int(ov.get("open_bounties_count", len(ov.get("open_bounties") or []))),
+        "claimed_bounties_count": int(ov.get("claimed_bounties_count") or 0),
+        "expired_reclaimable_count": int(ov.get("expired_reclaimable_count") or 0),
+        "hq_alert_count": int(ov.get("hq_alert_count") or 0),
+        "route_hq_alert_count": int(ov.get("route_hq_alert_count") or 0),
+        "routes_count": len(routes_all),
+        "frozen_routes_count": frozen_cnt,
+    }
+
+    anomalies: list[dict[str, str]] = []
+    if not subsystems["blackboard_enabled"]:
+        anomalies.append({"severity": "critical", "code": "blackboard_disabled", "message": "未挂载知识大仓，黑板功能不可用"})
+    if double_review_cnt > 0 and len(certified_fams) < 2:
+        anomalies.append({
+            "severity": "warn",
+            "code": "insufficient_certified_families",
+            "message": f"存在 {double_review_cnt} 个双审悬赏，但当前已认证审稿家族仅 {len(certified_fams)} 个（需 ≥2）",
+        })
+    if not subsystems["atlas_enabled"]:
+        anomalies.append({"severity": "warn", "code": "atlas_disabled", "message": "pm-atlas 常驻检索引擎未加载"})
+    if not subsystems["extensions_enabled"]:
+        anomalies.append({"severity": "warn", "code": "extensions_disabled", "message": "拓展插件未开启（PM1227_ENABLE_EXTENSIONS=1）"})
+    if sync_status.get("enabled") and sync_status.get("last_error"):
+        anomalies.append({
+            "severity": "warn",
+            "code": "git_sync_error",
+            "message": f"Git 自动同步异常：{str(sync_status['last_error'])[:120]}",
+        })
+    if network_and_gateway["telemetry_write_errors"] > 0:
+        anomalies.append({
+            "severity": "warn",
+            "code": "telemetry_write_errors",
+            "message": f"遥测写入失败累计 {network_and_gateway['telemetry_write_errors']} 次",
+        })
+    if math_progress["expired_reclaimable_count"] > 0:
+        anomalies.append({
+            "severity": "warn",
+            "code": "expired_leases_waiting",
+            "message": f"有 {math_progress['expired_reclaimable_count']} 个过期租约待回收",
+        })
+    if math_progress["hq_alert_count"] > 0:
+        anomalies.append({
+            "severity": "warn",
+            "code": "hq_alerts_pending",
+            "message": f"有 {math_progress['hq_alert_count']} 条双审分歧/证据预警待 HQ 处理",
+        })
+    if math_progress["route_hq_alert_count"] > 0:
+        anomalies.append({
+            "severity": "warn",
+            "code": "route_hq_alerts_pending",
+            "message": f"有 {math_progress['route_hq_alert_count']} 条路线建议预警待 HQ 复审",
+        })
+    if disk_free_gb is not None and disk_free_gb < 1.0:
+        anomalies.append({
+            "severity": "critical",
+            "code": "low_disk_space",
+            "message": f"磁盘剩余空间仅 {disk_free_gb} GiB（< 1.0 GiB）",
+        })
+
+    if any(a["severity"] == "critical" for a in anomalies):
+        status = "critical"
+    elif anomalies:
+        status = "warn"
+    else:
+        status = "ok"
+
+    return {
+        "ok": status != "critical",
+        "status": status,
+        "checked_at": _now_iso(),
+        "system": system,
+        "subsystems": subsystems,
+        "network_and_gateway": network_and_gateway,
+        "math_progress": math_progress,
+        "anomalies": anomalies,
+    }

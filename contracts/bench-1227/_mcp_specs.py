@@ -279,8 +279,19 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "pm1227_blackboard_get_draft",
+        "description": "读取 `kb/v3/_drafts/<entry_id>.json` 待审草稿全文（供远程非作者独立复核，避免 404 GitHub 死链）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id"],
+            "properties": {
+                "entry_id": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "pm1227_blackboard_post",
-        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫，返回 GitHub 链接）。网关非 HQ 账号默认单人待审上限 3 条且须附至少 1 条可核验 `evidence`；半成品灵感请发讨论频道。",
+        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫）。网关非 HQ 账号默认单人待审上限 3 条且 `evidence` 至少须含 1 条可核验实质依据；半成品灵感请发讨论频道。",
         "inputSchema": {
             "type": "object",
             "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],
@@ -293,9 +304,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "findings": {"type": "string"},
                 "barriers": {"type": "string"},
                 "assumptions": {"type": "array", "items": {"type": "string"}},
-                "evidence": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"type": "string"}, "description": "网关非 HQ 账号至少 1 条可核验依据"},
                 "next_steps": {"type": "array", "items": {"type": "string"}},
                 "depends_on": {"type": "array", "items": {"type": "string"}},
+                "derived_from": {"type": "array", "items": {"type": "string"}},
+                "supersedes": {"type": "array", "items": {"type": "string"}},
                 "refutes": {"type": "array", "items": {"type": "string"}},
                 "core_route": {"type": "boolean"},
                 "tags": {"type": "array", "items": {"type": "string"}},

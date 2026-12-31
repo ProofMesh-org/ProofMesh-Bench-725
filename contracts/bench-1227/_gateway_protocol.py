@@ -39,6 +39,7 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_routes_overview",
     "pm1227_route_advise",
     "pm1227_blackboard_list_drafts",
+    "pm1227_blackboard_get_draft",
     "pm1227_tools_list",
     "pm1227_extensions_list",
     "pm1227_blackboard_post",

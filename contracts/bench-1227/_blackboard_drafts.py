@@ -8,13 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from _blackboard_common import (
-    STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _atomic_write_json,
-    _atomic_write_text, _cross_platform_lock, _is_bounty_expired, _is_core,
+    STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _REVIEW_PLACEHOLDERS,
+    _atomic_write_json, _atomic_write_text, _cross_platform_lock, _is_bounty_expired, _is_core,
     _requires_double_review, _review_gate, _review_placeholder, _safe_id, provisioned_family,
     validate_review_evidence,
 )
 
-_EVIDENCE_PLACEHOLDERS = frozenset({
+_EVIDENCE_PLACEHOLDERS = _REVIEW_PLACEHOLDERS | frozenset({
     "none", "n/a", "na", "nil", "null", "tbd", "todo", "lgtm", "ok",
     "无", "暂无", "待补", "略", "-",
 })
@@ -223,10 +223,11 @@ class _DraftMixin:
 
         cleaned_evidence = [str(x).strip() for x in (evidence or []) if str(x).strip()]
         if require_evidence and not can_curate:
-            substantive = [
-                item for item in cleaned_evidence
-                if len(item) >= 3 and item.lower() not in _EVIDENCE_PLACEHOLDERS
-            ]
+            substantive = []
+            for item in cleaned_evidence:
+                norm = item.strip(" \t\r\n.,;:!?。，；：！？-_`'\"")
+                if len(norm) >= 3 and norm.lower() not in _EVIDENCE_PLACEHOLDERS and not _review_placeholder(norm):
+                    substantive.append(norm)
             if not substantive:
                 raise ValueError(
                     "提交正式草稿时 evidence 至少需包含 1 条可核验依据（精确算例/推导步骤/反例见证/文献定理号）；未成型灵感请先发讨论频道"
@@ -342,10 +343,28 @@ class _DraftMixin:
                         "needs_hq_review": bool(doc.get("needs_hq_review")),
                         "hq_reason": doc.get("hq_reason"),
                         "path": rel,
+                        "local_draft_only": True,
                         "github_url": self.github_blob(rel),
                     }
                 )
         return items
+
+    def get_draft(self, entry_id: str) -> dict[str, Any]:
+        """读取单条待审草稿全文（供远程非作者独立复核，禁符号链接）。"""
+        eid = _safe_id(entry_id, "entry_id")
+        draft_path = self._drafts_dir() / f"{eid}.json"
+        if draft_path.is_symlink():
+            raise ValueError(f"草稿路径禁止为符号链接：{eid}")
+        if not draft_path.is_file():
+            raise FileNotFoundError(f"草稿不存在：{eid}")
+        doc = json.loads(draft_path.read_text(encoding="utf-8"))
+        return {
+            "ok": True,
+            "entry_id": eid,
+            "local_draft_only": True,
+            "path": f"kb/v3/_drafts/{eid}.json",
+            "draft": doc,
+        }
 
     def list_drafts(self, *, limit: int = 30) -> dict[str, Any]:
         """列出待审队列摘要（不返回长正文）。"""
@@ -578,6 +597,20 @@ class _DraftMixin:
 
             edge_source = dict(locked_doc, refutes=ref_targets)
             edges = self._validate_promotion_edges(eid, edge_source)
+            if r_state == "verified" and conditionality == "unconditional":
+                for rel_name in ("depends_on", "derived_from"):
+                    for target_id in edges.get(rel_name, ()):
+                        t_path = self._find_formal_path(target_id)
+                        if t_path is None:
+                            continue
+                        t_doc = json.loads(t_path.read_text(encoding="utf-8"))
+                        t_trust = str(t_doc.get("trust_state") or t_doc.get("verification_status") or "")
+                        t_cond = str(t_doc.get("conditionality") or "")
+                        if t_trust != "verified" or t_cond != "unconditional":
+                            raise ValueError(
+                                f"无条件 verified 卡片禁止依赖非 verified/unconditional 上游：{rel_name} -> {target_id} "
+                                f"(trust={t_trust}, conditionality={t_cond})；请先声明 assumptions 或改用 reviewed"
+                            )
             if pending_lean_write is not None:
                 _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
             final_doc = self._build_canonical_promoted_doc(

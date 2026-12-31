@@ -92,7 +92,7 @@ class GatewayAuth:
 
     @property
     def enabled(self) -> bool:
-        return bool(self._tokens)
+        return bool(self._tokens) or self.token_file is not None
 
     def authenticate(self, auth_header: str | None) -> dict[str, Any] | None:
         if not auth_header:
@@ -136,7 +136,7 @@ class GatewayAuth:
             if any(meta["agent_id"].casefold() == normalized for meta in self._tokens.values()):
                 raise FileExistsError(f"agent_id already registered: {agent_id}")
             declared = model_id.strip()[:120] if isinstance(model_id, str) and model_id.strip() else None
-            trust_declared = os.environ.get("PM1227_TRUST_DECLARED_MODEL_TIER") == "1"
+            trust_declared = os.environ.get("PM1227_TRUST_DECLARED_MODEL_TIER", "").strip().lower() in {"1", "true", "yes"}
             assigned_tier = _resolve_model_tier(declared) if trust_declared and declared else "B"
             token = secrets.token_urlsafe(32)
             self._tokens[token] = {
@@ -229,3 +229,52 @@ class GatewayAuth:
                 updated["model_tier"] = _resolve_model_tier(updated.get("model_id"), model_tier)
             self._replace_locked(token, updated)
             return {k: v for k, v in updated.items() if k != "calibration"}
+
+    def revoke_agent(self, agent_id: str, *, reason: str = "") -> dict[str, Any]:
+        """HQ 应急吊销非指挥部节点令牌并立即原子落盘。"""
+        with self._lock:
+            token, record = self._agent_locked(agent_id)
+            if record.get("can_curate"):
+                raise PermissionError("禁止通过吊销接口移除指挥部 (can_curate) 账号")
+            self._tokens.pop(token, None)
+            if self.token_file is not None:
+                try:
+                    self._persist_locked()
+                except BaseException:
+                    self._tokens[token] = record
+                    raise
+            return {
+                "revoked": True,
+                "agent_id": agent_id,
+                "reason": str(reason or "").strip()[:300],
+            }
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        """返回脱敏节点花名册（绝不暴露原始 token）。"""
+        with self._lock:
+            rows = [
+                {
+                    "agent_id": meta["agent_id"],
+                    "role": meta["role"],
+                    "scope": meta["scope"],
+                    "model_id": meta.get("model_id"),
+                    "declared_model_id": meta.get("declared_model_id"),
+                    "model_family": meta.get("model_family"),
+                    "model_tier": meta.get("model_tier"),
+                    "can_review": bool(meta.get("can_review")),
+                    "can_curate": bool(meta.get("can_curate")),
+                }
+                for meta in self._tokens.values()
+            ]
+        rows.sort(key=lambda r: r["agent_id"])
+        return rows
+
+    def certified_reviewer_families(self) -> list[str]:
+        """返回已持有复核权且经服务端认证的模型家族清单（去重排序）。"""
+        with self._lock:
+            fams = {
+                str(meta["model_family"])
+                for meta in self._tokens.values()
+                if meta.get("can_review") and meta.get("model_family")
+            }
+        return sorted(fams)
