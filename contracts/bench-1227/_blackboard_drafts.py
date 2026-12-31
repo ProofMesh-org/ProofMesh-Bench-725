@@ -501,7 +501,13 @@ class _DraftMixin:
                 rev_hist = doc.get("review_history") or []
                 last_rev = rev_hist[-1] if rev_hist and isinstance(rev_hist[-1], dict) else None
                 last_reviewed_at = last_rev.get("reviewed_at") if last_rev else None
-                updated_at = doc.get("updated_at") or doc.get("submitted_at")
+                submitted_at = doc.get("submitted_at")
+                updated_at = doc.get("updated_at") or submitted_at
+                sub_dt = _parse_iso(submitted_at)
+                wait_dt = _parse_iso(updated_at) or sub_dt
+                waiting_since = updated_at or submitted_at
+                age_secs = max(0, int((now_dt - sub_dt).total_seconds())) if sub_dt is not None else None
+                waiting_secs = max(0, int((now_dt - wait_dt).total_seconds())) if wait_dt is not None else None
                 revised_since_last_review = (last_reviewed_at is None) or (
                     bool(updated_at) and str(updated_at) > str(last_reviewed_at)
                 )
@@ -513,8 +519,11 @@ class _DraftMixin:
                         "category": str(doc.get("category") or ""),
                         "author_id": str(doc.get("author_id") or ""),
                         "title": str(doc.get("title") or doc.get("goal") or eid)[:240],
-                        "submitted_at": doc.get("submitted_at"),
+                        "submitted_at": submitted_at,
                         "updated_at": updated_at,
+                        "waiting_since": waiting_since,
+                        "age_secs": age_secs,
+                        "waiting_secs": waiting_secs,
                         "last_reviewed_at": last_reviewed_at,
                         "revised_since_last_review": revised_since_last_review,
                         "awaiting_author_revision": awaiting_author_revision,

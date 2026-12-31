@@ -239,6 +239,23 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         completed_bounties.sort(key=lambda b: str(b.get("completed_at") or ""), reverse=True)
         state = self._read_json(self._state_path(), {})
         drafts = self._draft_summaries()
+        actionable_drafts = [d for d in drafts if not d.get("awaiting_author_revision")]
+        awaiting_author_drafts = [d for d in drafts if d.get("awaiting_author_revision")]
+        under_review_count = sum(1 for d in drafts if d.get("under_review_by"))
+        actionable_with_wait = [d for d in actionable_drafts if isinstance(d.get("waiting_secs"), int)]
+        oldest_actionable = max(actionable_with_wait, key=lambda d: int(d["waiting_secs"])) if actionable_with_wait else None
+        waits_sorted = sorted(int(d["waiting_secs"]) for d in actionable_with_wait)
+        median_actionable_secs = waits_sorted[len(waits_sorted) // 2] if waits_sorted else None
+        draft_backlog = {
+            "total": len(drafts),
+            "actionable_count": len(actionable_drafts),
+            "awaiting_author_count": len(awaiting_author_drafts),
+            "under_review_count": under_review_count,
+            "oldest_actionable_secs": int(oldest_actionable["waiting_secs"]) if oldest_actionable else None,
+            "oldest_actionable_entry_id": str(oldest_actionable["entry_id"]) if oldest_actionable else None,
+            "oldest_actionable_since": oldest_actionable.get("waiting_since") if oldest_actionable else None,
+            "median_actionable_secs": median_actionable_secs,
+        }
         bounty_pending_drafts: dict[str, list[str]] = {}
         for d in drafts:
             bid = d.get("bounty_id")
@@ -276,6 +293,7 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "last_curator": state.get("last_curator"),
             "total_formal_cards": total_cards,
             "draft_queue_count": len(drafts),
+            "draft_backlog": draft_backlog,
             "hq_alerts": alerts[:limit],
             "hq_alert_count": len(alerts),
             "route_hq_alerts": routes_ov["hq_alerts"][:limit],
