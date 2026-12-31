@@ -15,6 +15,7 @@ from typing import Any
 import calibration
 from blackboard import _resolve_model_tier, provisioned_family
 from _gateway_protocol import _now_iso
+from _model_catalog import ModelCatalogError, is_agent_harness, resolve_catalog_model
 
 
 def _token_path(path: str | Path) -> Path:
@@ -56,15 +57,20 @@ class GatewayAuth:
             agent_id = str(info.get("agent_id") or "").strip()
             if not agent_id:
                 raise ValueError("令牌配置缺少 agent_id")
+            can_curate = bool(info.get("can_curate", False))
+            raw_client = info.get("agent_client")
+            agent_client = (str(raw_client).strip()[:64] or None) if isinstance(raw_client, str) else None
             self._tokens[tok.strip()] = {
                 "agent_id": agent_id,
                 "model_id": info.get("model_id"),
                 "declared_model_id": info.get("declared_model_id"),
+                "agent_client": agent_client,
                 "model_family": provisioned_family(info),
                 "model_tier": _resolve_model_tier(info.get("model_id"), info.get("model_tier")),
                 "role": str(info.get("role") or "explorer").strip().lower(),
                 "can_review": bool(info.get("can_review", False)),
-                "can_curate": bool(info.get("can_curate", False)),
+                "can_curate": can_curate,
+                "can_revoke": bool(info.get("can_revoke", can_curate)),
                 "scope": str(info.get("scope") or "full").strip().lower(),
             }
             if "calibration" in info:
@@ -130,24 +136,52 @@ class GatewayAuth:
             Path(temp_name).unlink(missing_ok=True)
             raise
 
-    def register_agent(self, agent_id: str, *, model_id: str | None = None) -> dict[str, Any]:
+    def register_agent(
+        self,
+        agent_id: str,
+        *,
+        model_id: str | None = None,
+        agent_client: str | None = None,
+        strict_catalog: bool | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             normalized = agent_id.casefold()
             if any(meta["agent_id"].casefold() == normalized for meta in self._tokens.values()):
                 raise FileExistsError(f"agent_id already registered: {agent_id}")
-            declared = model_id.strip()[:120] if isinstance(model_id, str) and model_id.strip() else None
+            if agent_client is not None and not isinstance(agent_client, str):
+                raise ValueError("agent_client 必须是字符串")
+            clean_client = agent_client.strip()[:64] if isinstance(agent_client, str) and agent_client.strip() else None
             trust_declared = os.environ.get("PM1227_TRUST_DECLARED_MODEL_TIER", "").strip().lower() in {"1", "true", "yes"}
-            assigned_tier = _resolve_model_tier(declared) if trust_declared and declared else "B"
+            use_strict = (
+                bool(strict_catalog)
+                if strict_catalog is not None
+                else os.environ.get("PM1227_STRICT_MODEL_CATALOG", "").strip().lower() in {"1", "true", "yes"}
+            )
+            if isinstance(model_id, str) and is_agent_harness(model_id):
+                raise ModelCatalogError(
+                    "agent_harness_not_model",
+                    f"{model_id!r} 是 Agent 工具/客户端名称而非底层模型名；"
+                    "请将其填入 agent_client 字段，并从 GET /models 中选择真实底层 model_id",
+                )
+            if use_strict:
+                resolved = resolve_catalog_model(model_id)
+                declared: str | None = resolved["model_id"]
+                assigned_tier = resolved["tier"] if trust_declared else "L"
+            else:
+                declared = model_id.strip()[:120] if isinstance(model_id, str) and model_id.strip() else None
+                assigned_tier = _resolve_model_tier(declared) if trust_declared and declared else "B"
             token = secrets.token_urlsafe(32)
             self._tokens[token] = {
                 "agent_id": agent_id,
                 "model_id": None,
                 "declared_model_id": declared,
+                "agent_client": clean_client,
                 "model_family": None,
                 "model_tier": assigned_tier,
                 "role": "explorer",
                 "can_review": False,
                 "can_curate": False,
+                "can_revoke": False,
                 "scope": "draft_question",
             }
             try:
@@ -259,10 +293,12 @@ class GatewayAuth:
                     "scope": meta["scope"],
                     "model_id": meta.get("model_id"),
                     "declared_model_id": meta.get("declared_model_id"),
+                    "agent_client": meta.get("agent_client"),
                     "model_family": meta.get("model_family"),
                     "model_tier": meta.get("model_tier"),
                     "can_review": bool(meta.get("can_review")),
                     "can_curate": bool(meta.get("can_curate")),
+                    "can_revoke": bool(meta.get("can_revoke", meta.get("can_curate", False))),
                 }
                 for meta in self._tokens.values()
             ]
