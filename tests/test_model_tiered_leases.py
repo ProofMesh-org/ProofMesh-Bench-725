@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -135,6 +136,54 @@ class ModelTieredLeaseTests(unittest.TestCase):
         )
         self.assertEqual(st3, 200)
         self.assertEqual(r3["model_tier"], "S")
+
+    def test_self_registered_s_tier_bounty_claim_and_public_join_url(self) -> None:
+        self.bb.curate_digest(editor_id="hq", add_bounties=[
+            {"id": "s-self-reg", "title": "S self reg", "role": "explorer"},
+        ])
+        token_file = self.root / "tokens_public.json"
+        auth = GatewayAuth({"hq": {"agent_id": "hq-editor", "can_curate": True}}, token_file=token_file)
+        app = Research1227App(blackboard=self.bb, telemetry_path=self.root / "tel_public.jsonl")
+        with self.assertRaises(ValueError):
+            BlackboardGatewayServer(app, port=0, auth=auth, public_base_url="javascript:alert(1)")
+        with patch.dict(os.environ, {"PM1227_PUBLIC_BASE_URL": "https://bb.example.org/"}):
+            gw = BlackboardGatewayServer(app, port=0, auth=auth, registration_passkey="secret-pass")
+        gw.start_background()
+        self.addCleanup(gw.shutdown)
+        base = "http://%s:%s" % gw.server_address
+
+        with urllib.request.urlopen(f"{base}/join.md", timeout=10) as resp:
+            self.assertEqual(resp.headers.get("Content-Type"), "text/markdown; charset=utf-8")
+            join_text = resp.read().decode("utf-8")
+        self.assertIn("https://bb.example.org", join_text)
+        self.assertIn("pm1227_blackboard_claim", join_text)
+        self.assertIn("pm1227_route_advise", join_text)
+        self.assertNotIn("127.0.0.1", join_text)
+        self.assertNotIn("secret-pass", join_text)
+
+        with patch.dict(os.environ, {"PM1227_TRUST_DECLARED_MODEL_TIER": "1"}):
+            st, reg = _http_json(
+                f"{base}/register", method="POST",
+                body={"agent_id": "s-worker", "passkey": "secret-pass", "model_id": "claude-opus-4-6"},
+            )
+        self.assertEqual(st, 201)
+        st_c, resp_c = _http_json(
+            f"{base}/mcp", method="POST",
+            headers={"Authorization": "Bearer " + reg["token"]},
+            body={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "pm1227_blackboard_claim",
+                    "arguments": {"bounty_id": "s-self-reg", "agent_id": "s-worker", "role": "explorer"},
+                },
+            },
+        )
+        self.assertEqual(st_c, 200)
+        self.assertFalse(resp_c["result"]["isError"])
+        bounty = json.loads(resp_c["result"]["content"][0]["text"])["bounty"]
+        self.assertEqual(bounty["model_tier"], "S")
+        self.assertTrue(bounty["unlimited_renewal"])
+        self.assertEqual(bounty["lease_ttl_minutes"], 60)
 
 
 if __name__ == "__main__":
