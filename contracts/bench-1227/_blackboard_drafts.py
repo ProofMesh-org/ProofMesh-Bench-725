@@ -12,14 +12,54 @@ from typing import Any
 from _blackboard_common import (
     STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _REVIEW_PLACEHOLDERS,
     _atomic_write_json, _atomic_write_text, _cross_platform_lock, _format_iso, _is_bounty_expired,
-    _is_core, _parse_iso, _requires_double_review, _review_gate, _review_placeholder, _safe_id,
-    provisioned_family, validate_review_evidence,
+    _is_core, _parse_iso, _requires_double_review, _review_gate, _review_placeholder,
+    _safe_id, provisioned_family, validate_review_evidence,
 )
+from _model_catalog import resolve_catalog_model
+
+_CONDITIONALITY_VALUES = ("unconditional", "conditional", "finite_numeric", "counterexample", "refuted")
+_NO_ASSUMPTION_MARKERS_LOCAL = frozenset({
+    "",
+    "none",
+    "no assumptions",
+    "no unproved assumptions",
+    "unconditional",
+    "无",
+    "无条件",
+    "无假设",
+    "无额外假设",
+    "无未证前提",
+    "仅依赖 lean 标准公理",
+})
+
+
+def _substantive_assumptions_local(assumptions: list[str]) -> list[str]:
+    return [a.strip() for a in assumptions if isinstance(a, str) and a.strip().lower() not in _NO_ASSUMPTION_MARKERS_LOCAL]
 
 _EVIDENCE_PLACEHOLDERS = _REVIEW_PLACEHOLDERS | frozenset({
     "none", "n/a", "na", "nil", "null", "tbd", "todo", "lgtm", "ok",
     "无", "暂无", "待补", "略", "-",
 })
+_REVIEW_LOCK_KEYS = ("under_review_by", "review_claimed_at", "review_lease_expires_at", "review_claim_note")
+
+
+def _strip_review_lock(doc: dict[str, Any]) -> dict[str, Any]:
+    for k in _REVIEW_LOCK_KEYS:
+        doc.pop(k, None)
+    return doc
+
+
+def _infer_declared_family(model_id: str | None) -> str | None:
+    """仅从官方模型目录精确解析 family，严禁对未知/伪造字符串做前缀猜测。"""
+    if not isinstance(model_id, str) or not model_id.strip():
+        return None
+    try:
+        fam = str(resolve_catalog_model(model_id).get("family") or "").strip().lower()
+        if fam and fam != "other":
+            return fam
+    except Exception:
+        pass
+    return None
 
 
 class _DraftMixin:
@@ -180,6 +220,7 @@ class _DraftMixin:
         canonical = item.to_dict(entry_id=entry_id, category=category)
         # 保留黑板元数据，并确保全部 canonical 字段与 ResearchHandoff.to_dict 完全一致。
         promoted = dict(doc)
+        _strip_review_lock(promoted)
         promoted.update(canonical)
         promoted["entry_id"] = entry_id
         promoted["review"] = review_record
@@ -209,6 +250,7 @@ class _DraftMixin:
         target_statement: str | None = None,
         delivery_kind: str | None = None,
         evidence_level: str | None = None,
+        conditionality: str | None = None,
         max_pending_drafts: int | None = None,
         require_evidence: bool = False,
         can_curate: bool = False,
@@ -244,6 +286,24 @@ class _DraftMixin:
             raise ValueError("core_route 必须为布尔值")
         if tags is not None and (not isinstance(tags, list) or not all(isinstance(t, str) for t in tags)):
             raise ValueError("tags 必须为字符串数组")
+        cleaned_assumptions = [str(x).strip() for x in (assumptions or []) if str(x).strip()]
+        substantive_assumptions = _substantive_assumptions_local(cleaned_assumptions)
+        if conditionality is not None and str(conditionality).strip():
+            req_cond = str(conditionality).strip().lower()
+            if req_cond not in _CONDITIONALITY_VALUES:
+                raise ValueError(f"非法 conditionality：{req_cond!r}，可选 {_CONDITIONALITY_VALUES}")
+            if req_cond == "unconditional" and substantive_assumptions:
+                raise ValueError(
+                    "conditionality='unconditional' 不能携带实质 assumptions；请改用 conditional 或移除未证前提"
+                )
+            resolved_cond = req_cond
+            if resolved_cond == "unconditional":
+                cleaned_assumptions = []
+        elif substantive_assumptions:
+            resolved_cond = "conditional"
+        else:
+            resolved_cond = "unconditional"
+            cleaned_assumptions = []
         card: dict[str, Any] = {
             "core_route": core_route,
             "tags": [t.strip() for t in tags or [] if t.strip()],
@@ -254,10 +314,10 @@ class _DraftMixin:
             "author_id": aid,
             "trust_state": "draft",
             "verification_status": "draft",
-            "conditionality": "conditional" if assumptions else "unconditional",
+            "conditionality": resolved_cond,
             "goal": goal.strip(),
             "findings": findings.strip(),
-            "assumptions": [str(x).strip() for x in (assumptions or []) if str(x).strip()],
+            "assumptions": cleaned_assumptions,
             "evidence": cleaned_evidence,
             "barriers": barriers.strip(),
             "next_steps": [str(x).strip() for x in (next_steps or []) if str(x).strip()],
@@ -349,8 +409,11 @@ class _DraftMixin:
             "ok": True,
             "entry_id": eid,
             "trust_state": "draft",
+            "conditionality": resolved_cond,
             "path": rel,
-            "github_url": self.github_blob(rel),
+            "local_draft_only": True,
+            "read_via": "pm1227_blackboard_get_draft",
+            "github_url": None,
         }
         if replaced_draft_id is not None:
             out["replaced_draft_id"] = replaced_draft_id
@@ -389,7 +452,8 @@ class _DraftMixin:
                         "hq_reason": doc.get("hq_reason"),
                         "path": rel,
                         "local_draft_only": True,
-                        "github_url": self.github_blob(rel),
+                        "read_via": "pm1227_blackboard_get_draft",
+                        "github_url": None,
                     }
                 )
         return items
@@ -404,7 +468,7 @@ class _DraftMixin:
             raise ValueError(f"正式卡片路径禁止为符号链接：{eid}")
         cat = card_path.parent.name
         rel = f"kb/v3/{cat}/{card_path.name}"
-        doc = json.loads(card_path.read_text(encoding="utf-8"))
+        doc = _strip_review_lock(json.loads(card_path.read_text(encoding="utf-8")))
         return {
             "ok": True,
             "entry_id": eid,
@@ -413,6 +477,74 @@ class _DraftMixin:
             "github_url": self.github_blob(rel),
             "card": doc,
         }
+
+    def patch_card_metadata(
+        self,
+        entry_id: str,
+        editor_id: str,
+        *,
+        reason: str,
+        conditionality: str | None = None,
+        assumptions: list[str] | None = None,
+        title: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """指挥部专属：修正已晋级正式卡的元数据（如 conditionality/assumptions），留存 metadata_errata 审计记录。"""
+        eid = _safe_id(entry_id, "entry_id")
+        ed = _safe_id(editor_id, "editor_id")
+        clean_reason = str(reason or "").strip()
+        if not clean_reason or _review_placeholder(clean_reason):
+            raise ValueError("reason 必须说明勘误依据")
+        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+            card_path = self._find_formal_path(eid)
+            if card_path is None:
+                raise FileNotFoundError(f"正式卡片不存在：{eid}")
+            if card_path.is_symlink():
+                raise ValueError(f"正式卡片路径禁止为符号链接：{eid}")
+            doc = _strip_review_lock(json.loads(card_path.read_text(encoding="utf-8")))
+            before = {
+                "conditionality": doc.get("conditionality"),
+                "assumptions": list(doc.get("assumptions") or []),
+                "title": doc.get("title"),
+                "tags": list(doc.get("tags") or []),
+            }
+            new_assumptions = (
+                [str(x).strip() for x in assumptions if str(x).strip()]
+                if assumptions is not None
+                else list(doc.get("assumptions") or [])
+            )
+            substantive = _substantive_assumptions_local(new_assumptions)
+            new_cond = str(conditionality).strip().lower() if conditionality is not None else str(doc.get("conditionality") or "conditional")
+            if new_cond not in _CONDITIONALITY_VALUES:
+                raise ValueError(f"非法 conditionality：{new_cond!r}，可选 {_CONDITIONALITY_VALUES}")
+            if new_cond == "unconditional":
+                if substantive:
+                    raise ValueError("conditionality='unconditional' 不能携带实质 assumptions；请同步传入空 assumptions 或保留 conditional")
+                new_assumptions = []
+            doc["conditionality"] = new_cond
+            doc["assumptions"] = new_assumptions
+            if title is not None:
+                clean_title = str(title).strip()
+                if not clean_title:
+                    raise ValueError("title 不能为空")
+                doc["title"] = clean_title[:120]
+            if tags is not None:
+                if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                    raise ValueError("tags 必须为字符串数组")
+                doc["tags"] = [t.strip() for t in tags if t.strip()]
+            now = self._now_iso()
+            after = {
+                "conditionality": doc.get("conditionality"),
+                "assumptions": list(doc.get("assumptions") or []),
+                "title": doc.get("title"),
+                "tags": list(doc.get("tags") or []),
+            }
+            errata = list(doc.get("metadata_errata") or [])
+            errata.append({"at": now, "by": ed, "reason": clean_reason[:400], "before": before, "after": after})
+            doc["metadata_errata"] = errata
+            _atomic_write_json(card_path, doc)
+            rel = f"kb/v3/{card_path.parent.name}/{card_path.name}"
+        return {"ok": True, "entry_id": eid, "path": rel, "before": before, "after": after}
 
     def withdraw_draft(
         self,
@@ -489,17 +621,36 @@ class _DraftMixin:
         }
 
     def get_draft(self, entry_id: str) -> dict[str, Any]:
-        """读取单条待审草稿全文（供远程非作者独立复核，禁符号链接）。"""
+        """读取单条待审草稿全文（若已晋级为正式卡，则明确返回 status=promoted 并附带正式卡内容）。"""
         eid = _safe_id(entry_id, "entry_id")
         draft_path = self._drafts_dir() / f"{eid}.json"
         if draft_path.is_symlink():
             raise ValueError(f"草稿路径禁止为符号链接：{eid}")
         if not draft_path.is_file():
+            formal_path = self._find_formal_path(eid)
+            if formal_path is not None and not formal_path.is_symlink():
+                cat = formal_path.parent.name
+                rel = f"kb/v3/{cat}/{formal_path.name}"
+                card_doc = _strip_review_lock(json.loads(formal_path.read_text(encoding="utf-8")))
+                return {
+                    "ok": True,
+                    "entry_id": eid,
+                    "status": "promoted",
+                    "local_draft_only": False,
+                    "category": cat,
+                    "path": rel,
+                    "github_url": self.github_blob(rel),
+                    "read_via": "pm1227_blackboard_get_card",
+                    "notice": "该草稿已晋级为正式卡片；后续请直接调用 pm1227_blackboard_get_card 读取。",
+                    "card": card_doc,
+                    "draft": card_doc,
+                }
             raise FileNotFoundError(f"草稿不存在：{eid}")
         doc = json.loads(draft_path.read_text(encoding="utf-8"))
         return {
             "ok": True,
             "entry_id": eid,
+            "status": "draft",
             "local_draft_only": True,
             "path": f"kb/v3/_drafts/{eid}.json",
             "draft": doc,
@@ -559,6 +710,7 @@ class _DraftMixin:
         if identity and identity.get("agent_id") != rid:
             raise PermissionError("复核身份与 reviewer_id 不符")
         family = provisioned_family(identity)
+        display_family = family or _infer_declared_family(model_id)
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -597,7 +749,7 @@ class _DraftMixin:
                 "note": note,
                 "reviewed_at": now,
                 "model_id": model_id.strip(),
-                "model_family": family,
+                "model_family": display_family,
                 "model_family_verified": family is not None,
                 "verification_method": verification_method.strip(),
                 "evidence_summary": evidence_summary.strip(),
@@ -649,6 +801,7 @@ class _DraftMixin:
                     "refutes": ref_targets,
                 }
             pend = _review_gate(locked_doc, rec)
+            _strip_review_lock(locked_doc)
             locked_doc["needs_hq_review"] = bool(locked_doc.get("hq_reason"))
             locked_doc["review_history"] = [*(locked_doc.get("review_history") or []), rec]
             locked_doc["review"] = rec
@@ -923,6 +1076,7 @@ class _DraftMixin:
                 bounty_updated = self._update_bounty_after_review(
                     str(bounty_id), bounty_action, rid, doc.get("claim_generation"), doc.get("claim_status"),
                     expected_revision=doc.get("bounty_revision"),
+                    delivered_entry_id=eid,
                 )
 
         return {
@@ -933,9 +1087,11 @@ class _DraftMixin:
             "verification_status": doc["verification_status"],
             "needs_hq_review": doc["needs_hq_review"],
             "hq_reason": doc.get("hq_reason"),
-            "model_family": family,
+            "model_family": display_family,
+            "model_family_verified": family is not None,
             "path": rel_out,
-            "github_url": self.github_blob(rel_out),
+            "local_draft_only": result_state == "draft",
+            "github_url": None if result_state == "draft" else self.github_blob(rel_out),
             "lean_receipt": lean_receipt,
             "marked_stale_entries": marked_stale,
             "bounty_updated": bounty_updated,

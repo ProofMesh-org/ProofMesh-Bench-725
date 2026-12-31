@@ -16,6 +16,7 @@ import calibration
 from blackboard import _resolve_model_tier, provisioned_family
 from _gateway_protocol import _now_iso
 from _model_catalog import ModelCatalogError, is_agent_harness, resolve_catalog_model
+from _blackboard_common import _model_family
 
 
 def _token_path(path: str | Path) -> Path:
@@ -177,15 +178,20 @@ class GatewayAuth:
             if use_strict:
                 resolved = resolve_catalog_model(model_id)
                 declared: str | None = resolved["model_id"]
+                declared_family: str | None = str(resolved.get("family") or "").strip().lower() or None
                 assigned_tier = resolved["tier"] if trust_declared else "L"
             else:
                 declared = model_id.strip()[:120] if isinstance(model_id, str) and model_id.strip() else None
+                declared_family = _model_family(declared) if declared else None
+                if declared_family in ("other", ""):
+                    declared_family = None
                 assigned_tier = _resolve_model_tier(declared) if trust_declared and declared else "B"
             token = secrets.token_urlsafe(32)
             self._tokens[token] = {
                 "agent_id": agent_id,
                 "model_id": None,
                 "declared_model_id": declared,
+                "declared_model_family": declared_family,
                 "agent_client": clean_client,
                 "model_family": None,
                 "model_tier": assigned_tier,
@@ -310,6 +316,7 @@ class GatewayAuth:
                     "scope": meta["scope"],
                     "model_id": meta.get("model_id"),
                     "declared_model_id": meta.get("declared_model_id"),
+                    "declared_model_family": meta.get("declared_model_family"),
                     "agent_client": meta.get("agent_client"),
                     "model_family": meta.get("model_family"),
                     "model_tier": meta.get("model_tier"),

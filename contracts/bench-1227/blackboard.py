@@ -234,8 +234,16 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         expired_list = [b for b in bounties if _is_bounty_expired(b, now_dt)]
         open_bounties = [b for b in bounties if b.get("status") == "open"]
         claimed_bounties = [b for b in bounties if b.get("status") == "claimed" and not _is_bounty_expired(b, now_dt)]
+        in_review_bounties = [b for b in bounties if b.get("status") == "in_review"]
+        completed_bounties = [b for b in bounties if b.get("status") == "completed"]
+        completed_bounties.sort(key=lambda b: str(b.get("completed_at") or ""), reverse=True)
         state = self._read_json(self._state_path(), {})
         drafts = self._draft_summaries()
+        bounty_pending_drafts: dict[str, list[str]] = {}
+        for d in drafts:
+            bid = d.get("bounty_id")
+            if bid:
+                bounty_pending_drafts.setdefault(str(bid), []).append(str(d.get("entry_id")))
         # 从卡片派生队列，避免晋级时双写或重复告警。
         alerts = [
             {"entry_id": card["entry_id"], "reason": card["hq_reason"], "github_url": card["github_url"]}
@@ -281,6 +289,11 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "open_bounties_count": len(open_bounties),
             "claimed_bounties": claimed_bounties[:limit],
             "claimed_bounties_count": len(claimed_bounties),
+            "in_review_bounties": in_review_bounties[:limit],
+            "in_review_bounties_count": len(in_review_bounties),
+            "completed_bounties": completed_bounties[:limit],
+            "completed_bounties_count": len(completed_bounties),
+            "bounty_pending_drafts": bounty_pending_drafts,
             "expired_reclaimable_count": len(expired_list),
             "pillars_lemmas": by_cat["lemmas"][:limit],
             "active_routes": by_cat["routes"][:limit],

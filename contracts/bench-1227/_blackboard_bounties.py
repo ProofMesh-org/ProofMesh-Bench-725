@@ -24,6 +24,7 @@ class _BountyMixin:
     def _update_bounty_after_review(
         self, bounty_id: str, action: str, actor_id: str, generation: int | None,
         claim_status: str | None, expected_revision: int | None = None,
+        delivered_entry_id: str | None = None,
     ) -> dict[str, Any] | None:
         if action not in ("complete", "reopen"):
             raise ValueError(f"非法 bounty_action：{action!r}，可选 ('complete', 'reopen')")
@@ -41,15 +42,18 @@ class _BountyMixin:
             # preserves the generation, so only an explicit open snapshot proves eligibility.
             if claim_status is None:
                 claim_status = "claimed"
-            if target.get("status") != claim_status:
+            cur_status = str(target.get("status") or "")
+            if cur_status != claim_status and not (cur_status == "in_review" and claim_status == "claimed"):
                 return None
-            if target.get("status") not in ("claimed", "open") or _is_bounty_expired(target, self._now_utc()):
+            if cur_status not in ("claimed", "open", "in_review") or _is_bounty_expired(target, self._now_utc()):
                 return None
             now = self._now_iso()
             if action == "complete":
                 target["status"] = "completed"
                 target["completed_at"] = now
                 target["completed_by"] = actor_id
+                if delivered_entry_id:
+                    target["delivered_entry_id"] = delivered_entry_id
                 target["lease_expires_at"] = None
             else:
                 target["status"] = "open"
@@ -58,6 +62,7 @@ class _BountyMixin:
                 target["claimed_at"] = None
                 target["lease_expires_at"] = None
                 target["reopened_at"] = now
+                target.pop("in_review_draft_ids", None)
             doc["updated_at"] = now
             doc["bounties"] = bounties
             _atomic_write_json(bp, doc)
@@ -223,14 +228,43 @@ class _BountyMixin:
                     f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
                 )
             now_str = self._now_iso()
-            target["status"] = "open"
-            target["last_released_by"] = aid
-            target["release_reason"] = str(reason or "").strip()[:300]
-            target["released_at"] = now_str
-            target["claimed_by"] = None
-            target["claimed_role"] = None
-            target["claimed_at"] = None
-            target["lease_expires_at"] = None
+            # F-010: 若当前作者已提交绑定本悬赏且非 needs_revision 的在审交付稿，退单时转入 in_review 防他人误重领。
+            pending_delivery_ids: list[str] = []
+            if not force:
+                drafts_dir = self._drafts_dir()
+                if drafts_dir.is_dir():
+                    for p in sorted(drafts_dir.glob("*.json")):
+                        if not p.is_file():
+                            continue
+                        try:
+                            ddoc = json.loads(p.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if (
+                            ddoc.get("bounty_id") == bid
+                            and str(ddoc.get("author_id") or "").strip() == aid
+                            and str(ddoc.get("verification_status") or "draft") != "needs_revision"
+                        ):
+                            pending_delivery_ids.append(str(ddoc.get("entry_id") or p.stem))
+            if pending_delivery_ids:
+                target["status"] = "in_review"
+                target["delivered_by"] = aid
+                target["delivered_at"] = now_str
+                target["in_review_draft_ids"] = pending_delivery_ids
+                target["last_released_by"] = aid
+                target["release_reason"] = str(reason or "已提交交付稿等待复核").strip()[:300]
+                target["released_at"] = now_str
+                target["lease_expires_at"] = None
+            else:
+                target["status"] = "open"
+                target["last_released_by"] = aid
+                target["release_reason"] = str(reason or "").strip()[:300]
+                target["released_at"] = now_str
+                target["claimed_by"] = None
+                target["claimed_role"] = None
+                target["claimed_at"] = None
+                target["lease_expires_at"] = None
+                target.pop("in_review_draft_ids", None)
             doc["updated_at"] = now_str
             doc["bounties"] = bounties
             _atomic_write_json(bp, doc)
