@@ -243,6 +243,17 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         ]
         total_cards = sum(len(v) for v in by_cat.values())
         routes_ov = self.routes_overview()
+        active_route_explorers: list[dict[str, Any]] = []
+        for rt in routes_ov["routes"]:
+            for ex in (rt.get("active_explorers") or []):
+                active_route_explorers.append(
+                    {
+                        "route_id": rt["route_id"],
+                        "route_title": rt["title"],
+                        "route_tier": rt["tier"],
+                        **ex,
+                    }
+                )
 
         return {
             "ok": True,
@@ -262,6 +273,8 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "route_hq_alerts": routes_ov["hq_alerts"][:limit],
             "route_hq_alert_count": routes_ov["hq_alert_count"],
             "routes_board": routes_ov["routes"][:limit],
+            "active_route_explorers": active_route_explorers[:limit],
+            "active_route_explorers_count": len(active_route_explorers),
             "trust_state_counts": counts,
             "category_counts": {k: len(v) for k, v in by_cat.items() if v},
             "open_bounties": open_bounties[:limit],

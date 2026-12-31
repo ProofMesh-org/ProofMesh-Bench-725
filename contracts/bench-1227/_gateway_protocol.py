@@ -39,6 +39,9 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_routes_overview",
     "pm1227_route_advise",
     "pm1227_route_propose",
+    "pm1227_route_explore_join",
+    "pm1227_route_explore_renew",
+    "pm1227_route_explore_leave",
     "pm1227_blackboard_list_drafts",
     "pm1227_blackboard_get_draft",
     "pm1227_tools_list",
@@ -60,6 +63,9 @@ _WRITE_TOOLS = frozenset(
         "pm1227_blackboard_curate",
         "pm1227_route_advise",
         "pm1227_route_propose",
+        "pm1227_route_explore_join",
+        "pm1227_route_explore_renew",
+        "pm1227_route_explore_leave",
         "pm1227_hq_route_decide",
         "pm1227_hq_announce",
         "pm1227_ack_announcement",
@@ -162,6 +168,32 @@ def _check_and_bind_identity(
         if supplied and supplied != agent_id:
             return args, f"禁止冒名提交路线建议（令牌归属 {agent_id}，请求 agent_id={supplied}）"
         args["agent_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_route_explore_join":
+        is_s_tier = str(identity.get("model_tier") or "").strip().upper() == "S"
+        if not (can_curate or is_s_tier):
+            return args, "路线探索席位仅对 S 级高级模型开放（L 级模型请认领 min_model_tier=L 的悬赏或参与路线评估/复核）"
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名加入路线探索（令牌归属 {agent_id}，请求 agent_id={supplied}）"
+        args["agent_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_route_explore_renew":
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"仅当前席位持有者可以续租（令牌归属 {agent_id}）"
+        args["agent_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_route_explore_leave":
+        supplied = str(args.get("actor_id") or "").strip()
+        if supplied and supplied != agent_id and not can_curate:
+            return args, f"禁止冒名退出他人探索席位（令牌归属 {agent_id}）"
+        if bool(args.get("force", False)) and not can_curate:
+            return args, "仅指挥部 (can_curate) 可强制清退他人探索席位"
+        args["actor_id"] = agent_id
         return args, None
 
     if tool_name == "pm1227_blackboard_renew":

@@ -365,6 +365,8 @@ def _call_blackboard_tool(
             str(args["stance"]),
             str(args["rationale"]),
             evidence_ref=str(args.get("evidence_ref") or ""),
+            math_feasibility=str(args.get("math_feasibility") or ""),
+            engineering_feasibility=str(args.get("engineering_feasibility") or ""),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
@@ -378,7 +380,43 @@ def _call_blackboard_tool(
             rationale=str(args["rationale"]),
             tags=args.get("tags"),
             evidence_ref=str(args.get("evidence_ref") or ""),
+            source_refs=args.get("source_refs"),
             can_curate=identity.get("can_curate") is True,
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_explore_join":
+        res = app._require_blackboard().join_route_exploration(
+            str(args["route_id"]),
+            str(args.get("agent_id") or identity.get("agent_id") or ""),
+            str(args["focus_angle"]),
+            sources_checked=args.get("sources_checked"),
+            ttl_minutes=args.get("ttl_minutes"),
+            can_curate=identity.get("can_curate") is True,
+            model_tier=identity.get("model_tier"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_explore_renew":
+        res = app._require_blackboard().renew_route_exploration(
+            str(args["route_id"]),
+            str(args.get("agent_id") or identity.get("agent_id") or ""),
+            progress_note=str(args.get("progress_note") or ""),
+            artifact_ref=str(args.get("artifact_ref") or ""),
+            ttl_minutes=args.get("ttl_minutes"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_explore_leave":
+        res = app._require_blackboard().leave_route_exploration(
+            str(args["route_id"]),
+            str(args.get("actor_id") or identity.get("agent_id") or ""),
+            summary=str(args.get("summary") or ""),
+            force=bool(args.get("force", False)),
+            target_agent_id=args.get("target_agent_id"),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)

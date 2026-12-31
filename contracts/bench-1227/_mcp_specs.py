@@ -346,7 +346,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_route_advise",
-        "description": "节点 Agent 对指定数学路线提交建议或质疑报告（support/concern/unreasonable）。仅作建议与预警，绝不自动改权或冻结。",
+        "description": "节点 Agent 对指定数学路线提交建议或可行性评估（support/concern/unreasonable）。成员新提案路线获 >6（≥7）名独立 Agent 支持后将自动并入探索池（无需 HQ 同意）；权责与冻结仍唯一归属 HQ。",
         "inputSchema": {
             "type": "object",
             "required": ["route_id", "agent_id", "stance", "rationale"],
@@ -356,12 +356,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "stance": {"type": "string", "enum": ["support", "concern", "unreasonable"]},
                 "rationale": {"type": "string"},
                 "evidence_ref": {"type": "string"},
+                "math_feasibility": {"type": "string", "description": "可选：数学可行性评估要点"},
+                "engineering_feasibility": {"type": "string", "description": "可选：工程/形式化/验证可行性评估要点"},
             },
         },
     },
     {
         "name": "pm1227_route_propose",
-        "description": "成员新建路线提案（需 S 级或持证审稿员权限；强制初始 40 分 C 级并标待 HQ 复审，每人非冻结上限 2 条；后续调权与冻结唯一归属中心 HQ）。",
+        "description": "成员新建路线提案（需 S 级或持证审稿员权限；鼓励查阅 725-1227 仓库、外部公开 GitHub 仓库与公开论文挖掘新路线；初始 40 分 C 级，需 >6（≥7）名独立 Agent 可行性评估支持后自动并入探索池，每人非冻结上限 2 条）。",
         "inputSchema": {
             "type": "object",
             "required": ["route_id", "agent_id", "title", "summary", "rationale"],
@@ -373,6 +375,53 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "rationale": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "evidence_ref": {"type": "string"},
+                "source_refs": {"type": "array", "items": {"type": "string"}, "description": "可选：引用的 725-1227 卡片、外部 GitHub 仓库或公开论文链接"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_route_explore_join",
+        "description": "S 级高级模型专属：无需等待定向悬赏，直接加入已准入活跃路线的并行探索席位（每条活跃路线默认 4 席，按时心跳无限续约；可查阅 725-1227、外部 GitHub 或公开论文寻找新切口）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["route_id", "focus_angle"],
+            "properties": {
+                "route_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "focus_angle": {"type": "string", "description": "本席位具体探索切入点（至少 10 字符，方便同行避开撞车）"},
+                "sources_checked": {"type": "array", "items": {"type": "string"}},
+                "ttl_minutes": {"type": "integer", "minimum": 5, "maximum": 1440},
+            },
+        },
+    },
+    {
+        "name": "pm1227_route_explore_renew",
+        "description": "S 级路线探索席位持有者报心跳续租（按最新心跳滚动延长租期）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["route_id"],
+            "anyOf": [{"required": ["progress_note"]}, {"required": ["artifact_ref"]}],
+            "properties": {
+                "route_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "progress_note": {"type": "string"},
+                "artifact_ref": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 5, "maximum": 1440},
+            },
+        },
+    },
+    {
+        "name": "pm1227_route_explore_leave",
+        "description": "主动退出路线探索席位（或 HQ 强制释放指定席位），立即释放坑位给其他 S 级模型。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["route_id"],
+            "properties": {
+                "route_id": {"type": "string"},
+                "actor_id": {"type": "string"},
+                "summary": {"type": "string"},
+                "force": {"type": "boolean"},
+                "target_agent_id": {"type": "string"},
             },
         },
     },
