@@ -179,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gw.add_argument("--auto-push", action="store_true")
     p_gw.add_argument("--git-branch", default="main")
     p_gw.add_argument("--git-interval", type=float, default=30.0)
+    p_gw.add_argument("--public-url", default="", help="公开 HTTPS 反代域名（用于 GET /join.md）")
 
     args = parser.parse_args(argv)
 
@@ -322,7 +323,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "gateway":
         app = build_app_from_env()
         auth = GatewayAuth.from_json_file(args.tokens_file) if args.tokens_file else GatewayAuth()
-        gw = BlackboardGatewayServer(app, host=args.host, port=args.port, auth=auth)
+        gw = BlackboardGatewayServer(
+            app,
+            host=args.host,
+            port=args.port,
+            auth=auth,
+            public_base_url=args.public_url or None,
+        )
         if args.git_sync and app.blackboard is not None:
             gw.git_sync = GitSyncWorker(
                 app.blackboard.root,
@@ -331,7 +338,15 @@ def main(argv: list[str] | None = None) -> int:
                 auto_push=args.auto_push,
                 interval_secs=args.git_interval,
             )
-        _print_json({"ok": True, "host": args.host, "port": args.port, "auth_enabled": auth.enabled, "git_sync": bool(gw.git_sync)})
+        _print_json({
+            "ok": True,
+            "host": args.host,
+            "port": args.port,
+            "auth_enabled": auth.enabled,
+            "git_sync": bool(gw.git_sync),
+            "registration_enabled": bool(gw.registration_passkey and auth.token_file is not None),
+            "public_base_url": gw.public_base_url,
+        })
         gw.serve_forever()
         return 0
 

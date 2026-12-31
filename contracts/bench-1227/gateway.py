@@ -72,11 +72,22 @@ class BlackboardGatewayServer:
         registration_max_ip_keys: int = REGISTRATION_MAX_IP_KEYS,
         trusted_proxy: bool | None = None,
         trusted_proxy_ips: tuple[str, ...] | None = None,
+        public_base_url: str | None = None,
     ) -> None:
         self.app = app
         self.host = host.strip()
         self.port = int(port)
         self.auth = auth or GatewayAuth()
+        raw_public = (public_base_url if public_base_url is not None else os.environ.get("PM1227_PUBLIC_BASE_URL", "")).strip()
+        if raw_public:
+            if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_public):
+                raise ValueError("public_base_url 不得包含空白或控制字符")
+            parsed_public = urlparse(raw_public)
+            if parsed_public.scheme not in ("http", "https") or not parsed_public.netloc:
+                raise ValueError("public_base_url 必须以 http:// 或 https:// 开头且包含主机名")
+            self.public_base_url: str | None = raw_public.rstrip("/")
+        else:
+            self.public_base_url = None
         configured_passkey = registration_passkey
         if configured_passkey is None:
             configured_passkey = os.environ.get("PM1227_JOIN_PASSKEY", "")
@@ -130,9 +141,12 @@ class BlackboardGatewayServer:
                 self.wfile.write(raw)
 
             def _send_html(self, code: int, html: str) -> None:
-                raw = html.encode("utf-8")
+                self._send_text(code, html, content_type="text/html; charset=utf-8")
+
+            def _send_text(self, code: int, text: str, content_type: str = "text/markdown; charset=utf-8") -> None:
+                raw = text.encode("utf-8")
                 self.send_response(code)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -196,7 +210,12 @@ class BlackboardGatewayServer:
 
                 if path == "/join.md":
                     host, port = gw.server_address
-                    self._send_html(200, JOIN_MARKDOWN.replace("{{GATEWAY_URL}}", f"http://{host}:{port}"))
+                    public_url = gw.public_base_url or f"http://{host}:{port}"
+                    self._send_text(
+                        200,
+                        JOIN_MARKDOWN.replace("{{GATEWAY_URL}}", public_url),
+                        content_type="text/markdown; charset=utf-8",
+                    )
                     return
 
                 if path == "/api/blackboard" or (
