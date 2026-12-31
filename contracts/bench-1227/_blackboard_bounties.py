@@ -250,6 +250,56 @@ class _BountyMixin:
             _atomic_write_json(bp, doc)
         return {"ok": True, "bounty": target, "bounties_url": self.github_blob("blackboard/bounties.json")}
 
+    def _sync_bounty_in_review_draft_replacement(
+        self,
+        bounty_id: str | None,
+        old_id: str,
+        new_id: str,
+    ) -> list[str]:
+        """当草稿被 `revises` 原子替换时，同步更新悬赏记录中的 `in_review_draft_ids`。"""
+        bp = self._bounties_path()
+        updated_ids: list[str] = []
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+            bounties = list(doc.get("bounties") or [])
+            dirty = False
+            now = self._now_iso()
+            for target in bounties:
+                if not isinstance(target, dict):
+                    continue
+                changed = False
+                in_rev = target.get("in_review_draft_ids")
+                if isinstance(in_rev, list) and old_id in in_rev:
+                    deduped: list[str] = []
+                    for item in in_rev:
+                        mapped = new_id if item == old_id else item
+                        if isinstance(mapped, str) and mapped and mapped not in deduped:
+                            deduped.append(mapped)
+                    if deduped != in_rev:
+                        target["in_review_draft_ids"] = deduped
+                        changed = True
+                if (
+                    bounty_id
+                    and target.get("id") == bounty_id
+                    and str(target.get("status") or "") == "in_review"
+                ):
+                    cur_list = list(target.get("in_review_draft_ids") or [])
+                    cleaned = [x for x in cur_list if x != old_id]
+                    if new_id not in cleaned:
+                        cleaned.append(new_id)
+                    if cleaned != cur_list or not isinstance(target.get("in_review_draft_ids"), list):
+                        target["in_review_draft_ids"] = cleaned
+                        changed = True
+                if changed:
+                    target["updated_at"] = now
+                    updated_ids.append(str(target.get("id") or ""))
+                    dirty = True
+            if dirty:
+                doc["updated_at"] = now
+                doc["bounties"] = bounties
+                _atomic_write_json(bp, doc)
+        return updated_ids
+
     def release_bounty(
         self,
         bounty_id: str,
@@ -259,7 +309,7 @@ class _BountyMixin:
         force: bool = False,
         expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        """主动退单或由编辑部强制释放悬赏，使其回到 `open` 状态。"""
+        """主动退单或编辑部强制释放悬赏：未交付（或 force=True）时回到 `open`；若已提交绑定本悬赏的在审交付稿，退单时自动转入 `in_review` 等待复核。"""
         bid = _safe_id(bounty_id, "bounty_id")
         aid = _safe_id(actor_id, "actor_id")
         bp = self._bounties_path()

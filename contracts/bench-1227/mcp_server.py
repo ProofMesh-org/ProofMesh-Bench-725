@@ -45,7 +45,7 @@ from atlas_client import ResidentAtlasClient, query_atlas  # noqa: E402
 from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
 from extensions import ExtensionContext, ExtensionRegistry, resolve_extension_dirs  # noqa: E402
 from handoff import handoff_from_dict, review_pm_handoff  # noqa: E402
-from verifier import DEFAULT_LEAN_TIMEOUT_SECS, three_way_replay, verify_lean_source  # noqa: E402
+from verifier import DEFAULT_LEAN_TIMEOUT_SECS, sanitize_lean_result, three_way_replay, verify_lean_source  # noqa: E402
 
 from _mcp_specs import TOOL_SPECS, _CALIBRATION_SPECS
 from _mcp_telemetry import TelemetryLogger, _TelemetryStats
@@ -250,7 +250,7 @@ class Research1227App:
                     error_category="none" if ok else "lean_verify_nonpass",
                     meta=meta,
                 )
-                return _mcp_tool_result(res, is_error=not ok)
+                return _mcp_tool_result(sanitize_lean_result(res), is_error=not ok)
 
             result = _call_blackboard_tool(self, name, args, identity, t0, meta)
             if result is not None:

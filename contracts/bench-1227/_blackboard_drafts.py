@@ -443,6 +443,10 @@ class _DraftMixin:
                 replaced_draft_id = revises_id
                 self._record_replaced_draft(revises_id, eid, aid)
 
+        if replaced_draft_id is not None:
+            # 必须在退出 .drafts.lock 后更新 bounties.json，避免嵌套锁顺序冲突。
+            self._sync_bounty_in_review_draft_replacement(card.get("bounty_id"), replaced_draft_id, eid)
+
         rel = f"kb/v3/_drafts/{eid}.json"
         out: dict[str, Any] = {
             "ok": True,
@@ -498,9 +502,12 @@ class _DraftMixin:
                 rel = f"kb/v3/_drafts/{p.name}"
                 rev_exp = _parse_iso(doc.get("review_lease_expires_at"))
                 lease_active = rev_exp is not None and rev_exp > now_dt
-                rev_hist = doc.get("review_history") or []
-                last_rev = rev_hist[-1] if rev_hist and isinstance(rev_hist[-1], dict) else None
+                prev_hist = list(doc.get("previous_review_history") or [])
+                rev_hist = list(doc.get("review_history") or [])
+                all_rev_hist = prev_hist + rev_hist
+                last_rev = all_rev_hist[-1] if all_rev_hist and isinstance(all_rev_hist[-1], dict) else None
                 last_reviewed_at = last_rev.get("reviewed_at") if last_rev else None
+                never_reviewed = last_reviewed_at is None
                 submitted_at = doc.get("submitted_at")
                 updated_at = doc.get("updated_at") or submitted_at
                 sub_dt = _parse_iso(submitted_at)
@@ -508,11 +515,16 @@ class _DraftMixin:
                 waiting_since = updated_at or submitted_at
                 age_secs = max(0, int((now_dt - sub_dt).total_seconds())) if sub_dt is not None else None
                 waiting_secs = max(0, int((now_dt - wait_dt).total_seconds())) if wait_dt is not None else None
-                revised_since_last_review = (last_reviewed_at is None) or (
+                if never_reviewed:
+                    revised_since_last_review: bool | None = None
+                elif (bool(doc.get("revises")) and not rev_hist) or (
                     bool(updated_at) and str(updated_at) > str(last_reviewed_at)
-                )
+                ):
+                    revised_since_last_review = True
+                else:
+                    revised_since_last_review = False
                 ver_status = str(doc.get("verification_status") or "draft")
-                awaiting_author_revision = (ver_status == "needs_revision") and (not revised_since_last_review)
+                awaiting_author_revision = (ver_status == "needs_revision") and (revised_since_last_review is False)
                 items.append(
                     {
                         "entry_id": eid,
@@ -525,6 +537,9 @@ class _DraftMixin:
                         "age_secs": age_secs,
                         "waiting_secs": waiting_secs,
                         "last_reviewed_at": last_reviewed_at,
+                        "never_reviewed": never_reviewed,
+                        "previous_review_count": len(prev_hist),
+                        "revises": doc.get("revises"),
                         "revised_since_last_review": revised_since_last_review,
                         "awaiting_author_revision": awaiting_author_revision,
                         "bounty_id": doc.get("bounty_id"),
@@ -729,14 +744,21 @@ class _DraftMixin:
             if str(note or "").strip():
                 doc["review_claim_note"] = str(note).strip()[:200]
             _atomic_write_json(draft_path, doc)
-            rev_hist = doc.get("review_history") or []
-            last_rev = rev_hist[-1] if rev_hist and isinstance(rev_hist[-1], dict) else None
+            prev_hist = list(doc.get("previous_review_history") or [])
+            rev_hist = list(doc.get("review_history") or [])
+            all_rev_hist = prev_hist + rev_hist
+            last_rev = all_rev_hist[-1] if all_rev_hist and isinstance(all_rev_hist[-1], dict) else None
             last_reviewed_at = last_rev.get("reviewed_at") if last_rev else None
             updated_at = doc.get("updated_at") or doc.get("submitted_at")
-            revised_since = (last_reviewed_at is None) or (
+            if last_reviewed_at is None:
+                revised_since: bool | None = None
+            elif (bool(doc.get("revises")) and not rev_hist) or (
                 bool(updated_at) and str(updated_at) > str(last_reviewed_at)
-            )
-            awaiting_rev = (str(doc.get("verification_status") or "draft") == "needs_revision") and (not revised_since)
+            ):
+                revised_since = True
+            else:
+                revised_since = False
+            awaiting_rev = (str(doc.get("verification_status") or "draft") == "needs_revision") and (revised_since is False)
         out: dict[str, Any] = {
             "ok": True,
             "entry_id": eid,
