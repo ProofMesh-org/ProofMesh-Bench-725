@@ -81,10 +81,14 @@ _NO_ASSUMPTION_MARKERS = frozenset(
     {
         "",
         "none",
-        "无",
-        "无未证前提",
+        "no assumptions",
         "no unproved assumptions",
         "unconditional",
+        "无",
+        "无条件",
+        "无假设",
+        "无额外假设",
+        "无未证前提",
         "仅依赖 lean 标准公理",
     }
 )

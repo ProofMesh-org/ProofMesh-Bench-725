@@ -76,6 +76,7 @@ _WRITE_TOOLS = frozenset(
         "pm1227_route_explore_renew",
         "pm1227_route_explore_leave",
         "pm1227_hq_route_decide",
+        "pm1227_hq_patch_card_metadata",
         "pm1227_hq_announce",
         "pm1227_ack_announcement",
         "pm1227_hq_risk_resolve",
@@ -134,6 +135,15 @@ def _check_and_bind_identity(
         supplied = str(args.get("editor_id") or "").strip()
         if supplied and supplied != agent_id:
             return args, f"禁止冒名执行路线裁决（令牌归属 {agent_id}，请求 editor_id={supplied}）"
+        args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_hq_patch_card_metadata":
+        if not can_curate:
+            return args, "需要指挥部权限 (can_curate) 才能修正正式卡片元数据"
+        supplied = str(args.get("editor_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名修正正式卡片元数据（令牌归属 {agent_id}）"
         args["editor_id"] = agent_id
         return args, None
 

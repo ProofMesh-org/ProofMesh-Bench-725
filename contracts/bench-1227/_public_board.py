@@ -270,7 +270,9 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         }
         if status == "completed":
             completed.append(item)
-        elif status == "claimed" and not expired:
+        elif (status == "claimed" and not expired) or status == "in_review":
+            if status == "in_review" and not item["progress_note"]:
+                item["progress_note"] = "交付稿已提交，等待独立审稿验收"
             claimed.append(item)
         elif status in ("open",) or expired:
             open_list.append(item)

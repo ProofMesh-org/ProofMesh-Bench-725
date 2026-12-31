@@ -354,6 +354,7 @@ def _call_blackboard_tool(
             core_route=args.get("core_route", False),
             tags=args.get("tags"),
             target_statement=args.get("target_statement"),
+            conditionality=args.get("conditionality"),
             bounty_id=args.get("bounty_id"),
             expected_generation=args.get("expected_generation"),
             max_pending_drafts=max_pending_drafts,
@@ -460,6 +461,19 @@ def _call_blackboard_tool(
             tags=args.get("tags"),
             create=bool(args.get("create", False)),
             clear_alert=bool(args.get("clear_alert", True)),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_patch_card_metadata":
+        res = app._require_blackboard().patch_card_metadata(
+            str(args["entry_id"]),
+            str(args.get("editor_id") or identity.get("agent_id") or ""),
+            reason=str(args["reason"]),
+            conditionality=args.get("conditionality"),
+            assumptions=args.get("assumptions"),
+            title=args.get("title"),
+            tags=args.get("tags"),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)

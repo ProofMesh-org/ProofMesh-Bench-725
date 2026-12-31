@@ -281,7 +281,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_get_draft",
-        "description": "读取 `kb/v3/_drafts/<entry_id>.json` 待审草稿全文（供远程非作者独立复核，避免 404 GitHub 死链）。",
+        "description": "读取 `kb/v3/_drafts/<entry_id>.json` 待审草稿全文（若已晋级为正式卡，则自动返回 status=promoted 与正式卡内容及 get_card 指引）。",
         "inputSchema": {
             "type": "object",
             "required": ["entry_id"],
@@ -358,6 +358,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "core_route": {"type": "boolean"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "target_statement": {"type": "string", "description": "可选：冻结的 Lean 命题类型（verified 晋级必填）"},
+                "conditionality": {"type": "string", "enum": ["unconditional", "conditional", "finite_numeric", "counterexample", "refuted"], "description": "可选：与 assumptions 强一致校验（无实质前提时自动归一为 unconditional）"},
                 "revises": {"type": "string", "description": "可选：原子替换同一作者的旧退修草稿 ID（写入新草稿成功后自动移除旧稿，不死锁配额）"},
                 "bounty_id": {"type": "string"},
                 "expected_generation": {"type": "integer", "minimum": 0},
@@ -482,6 +483,23 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "create": {"type": "boolean"},
                 "clear_alert": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_hq_patch_card_metadata",
+        "description": "指挥部（HQ）专属：勘误已晋级正式卡的元数据（conditionality/assumptions/title/tags），强校验一致性并写入 metadata_errata 审计轨迹。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["entry_id", "reason"],
+            "properties": {
+                "entry_id": {"type": "string"},
+                "editor_id": {"type": "string"},
+                "reason": {"type": "string"},
+                "conditionality": {"type": "string", "enum": ["unconditional", "conditional", "finite_numeric", "counterexample", "refuted"]},
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "title": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
             },
         },
     },

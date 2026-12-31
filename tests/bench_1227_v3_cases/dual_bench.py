@@ -63,7 +63,7 @@ class DualBenchCases:
                     kb_v3_root=kb_v3,
                     telemetry_path=tel_path,
                 )
-                self.assertEqual(len(TOOL_SPECS), 36)
+                self.assertEqual(len(TOOL_SPECS), 37)
 
                 claim_res = json.loads(app.call_tool("pm1227_pm_claim", {
                     "project_id": "goldbach-v3",
