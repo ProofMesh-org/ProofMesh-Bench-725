@@ -189,7 +189,7 @@ class _DraftMixin:
         elif conditionality == "unconditional":
             clean_assumptions = []
 
-        evidence = [str(x).strip() for x in (doc.get("evidence") or []) if str(x).strip()]
+        evidence = [str(x) for x in (doc.get("evidence") or []) if str(x).strip()]
         if not evidence:
             evidence = [f"blackboard_draft:{entry_id}"]
         next_steps = [str(x).strip() for x in (doc.get("next_steps") or []) if str(x).strip()]
@@ -283,7 +283,7 @@ class _DraftMixin:
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"字段 {fname} 必须是非空字符串")
 
-        cleaned_evidence = [str(x).strip() for x in (evidence or []) if str(x).strip()]
+        cleaned_evidence = [str(x) for x in (evidence or []) if str(x).strip()]
         if require_evidence and not can_curate:
             substantive = []
             for item in cleaned_evidence:
