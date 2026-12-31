@@ -286,8 +286,14 @@ class BlackboardGatewayServer:
                 if path == "/api/blackboard" or (
                     path == "/monitor" and "application/json" in self.headers.get("Accept", "")
                 ):
-                    ov = gw.app.blackboard.overview(max_items=20) if gw.app.blackboard is not None else {"ok": False}
+                    ov = gw.app.blackboard.overview(max_items=30) if gw.app.blackboard is not None else {"ok": False}
                     dr = gw.app.blackboard.list_drafts(limit=30) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
+                    ch: list[dict[str, Any]] = []
+                    if gw.app.blackboard is not None:
+                        try:
+                            ch = list((gw.app.blackboard.list_channel_posts(limit=15) or {}).get("posts") or [])
+                        except Exception:
+                            ch = []
                     tel = gw.app.telemetry.summary()
                     self._send_json(
                         200,
@@ -296,6 +302,7 @@ class BlackboardGatewayServer:
                             "uptime_secs": round(time.monotonic() - gw.started_at, 2),
                             "overview": ov,
                             "drafts": dr,
+                            "channels": ch,
                             "telemetry": tel,
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         },
