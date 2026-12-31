@@ -454,7 +454,13 @@ class BlackboardGatewayServer:
                 tool_name = ""
                 if method == "tools/call":
                     params = msg.get("params")
-                    if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
+                    if not isinstance(params, dict):
+                        self._send_json(400, {"ok": False, "error": "invalid_tool_parameters"})
+                        return
+                    if params.get("arguments") is None:
+                        params = dict(params, arguments={})
+                        msg = dict(msg, params=params)
+                    if not isinstance(params.get("arguments", {}), dict):
                         self._send_json(400, {"ok": False, "error": "invalid_tool_parameters"})
                         return
                     tool_name = str(params.get("name") or "")
