@@ -82,7 +82,7 @@ class ExtensionInterfaceTests(unittest.TestCase):
                 assert listed is not None
                 names = [t["name"] for t in listed["result"]["tools"]]
                 self.assertEqual(len(names), len(TOOL_SPECS))
-                self.assertEqual(len(TOOL_SPECS), 26)
+                self.assertEqual(len(TOOL_SPECS), 27)
                 self.assertFalse(any(n.startswith("ext_") for n in names))
                 desc = _parse_mcp_result(app.call_tool("pm1227_extensions_list", {}))
                 self.assertTrue(desc["ok"])

@@ -10,6 +10,8 @@ VALID_ROUTE_STANCES = ("support", "concern", "unreasonable")
 VALID_ROUTE_STATUSES = ("active", "frozen")
 ADVISORY_ALERT_MIN_UNREASONABLE = 3
 ADVISORY_ALERT_MIN_RATIO = 0.60
+PROPOSED_ROUTE_INITIAL_WEIGHT = 40
+MAX_PROPOSED_ROUTES_PER_AGENT = 2
 
 
 def _route_tier_for_weight(weight: int, status: str) -> str:
@@ -77,6 +79,7 @@ class _RouteMixin:
                 "status": str(route.get("status") or "active"),
                 "needs_hq_review": bool(route.get("needs_hq_review", False)),
                 "hq_alert_reason": route.get("hq_alert_reason"),
+                "proposed_by": route.get("proposed_by"),
                 "advisory_counts": counts,
                 "last_activity_at": route.get("last_activity_at"),
             }
@@ -160,6 +163,107 @@ class _RouteMixin:
             "status": str(target.get("status") or "active"),
             "needs_hq_review": bool(target.get("needs_hq_review", False)),
             "advisory_counts": counts,
+            "routes_board_url": self.github_blob("blackboard/routes_board.json"),
+        }
+
+    def propose_route(
+        self,
+        route_id: str,
+        agent_id: str,
+        title: str,
+        summary: str,
+        *,
+        rationale: str,
+        tags: list[str] | None = None,
+        evidence_ref: str = "",
+        can_curate: bool = False,
+    ) -> dict[str, Any]:
+        """成员新建路线提案：强制初始 40 分（C 级）并标待 HQ 复审，每人非冻结上限 2 条。"""
+        rid = _safe_id(route_id, "route_id")
+        aid = _safe_id(agent_id, "agent_id")
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("title 必须为非空字符串")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("summary 必须为非空字符串")
+        if not isinstance(rationale, str) or not rationale.strip():
+            raise ValueError("rationale 必须提供具体数学依据或推进理由")
+        if not isinstance(evidence_ref, str):
+            raise ValueError("evidence_ref 必须为字符串")
+        if tags is not None and (not isinstance(tags, list) or not all(isinstance(t, str) for t in tags)):
+            raise ValueError("tags 必须为字符串数组")
+
+        path = self._routes_board_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".routes.lock"):
+            doc = self._load_routes_board()
+            routes = list(doc.get("routes") or [])
+            if any(isinstance(r, dict) and r.get("route_id") == rid for r in routes):
+                raise FileExistsError(f"路线已存在：{rid}；如需建议调整权重请调用 pm1227_route_advise")
+            if not can_curate:
+                active_proposed = sum(
+                    1
+                    for r in routes
+                    if isinstance(r, dict)
+                    and r.get("proposed_by") == aid
+                    and str(r.get("status") or "active") != "frozen"
+                )
+                if active_proposed >= MAX_PROPOSED_ROUTES_PER_AGENT:
+                    raise RuntimeError(
+                        f"账号 {aid} 活跃路线提案已达上限（{MAX_PROPOSED_ROUTES_PER_AGENT} 条）；"
+                        "请先推进已有路线或联系指挥部 HQ 冻结/升格后再提新路线"
+                    )
+            now = self._now_iso()
+            init_w = PROPOSED_ROUTE_INITIAL_WEIGHT
+            init_tier = _route_tier_for_weight(init_w, "active")
+            target = {
+                "route_id": rid,
+                "title": title.strip()[:160],
+                "summary": summary.strip()[:500],
+                "tags": [t.strip() for t in (tags or []) if t.strip()],
+                "weight": init_w,
+                "tier": init_tier,
+                "status": "active",
+                "origin": "member_proposal",
+                "proposed_by": aid,
+                "needs_hq_review": True,
+                "hq_alert_reason": "member_route_proposal",
+                "assessments": {
+                    aid: {
+                        "stance": "support",
+                        "rationale": rationale.strip()[:800],
+                        "evidence_ref": evidence_ref.strip()[:500],
+                        "updated_at": now,
+                    }
+                },
+                "boosted_card_ids": [],
+                "weight_history": [
+                    {
+                        "at": now,
+                        "by": aid,
+                        "weight": init_w,
+                        "status": "active",
+                        "reason": f"member_proposal: {rationale.strip()[:260]}",
+                    }
+                ],
+                "created_at": now,
+                "last_activity_at": now,
+            }
+            routes.append(target)
+            doc["updated_at"] = now
+            doc["routes"] = routes
+            _atomic_write_json(path, doc)
+        return {
+            "ok": True,
+            "route": {
+                "route_id": target["route_id"],
+                "title": target["title"],
+                "weight": target["weight"],
+                "tier": target["tier"],
+                "status": target["status"],
+                "proposed_by": aid,
+                "needs_hq_review": True,
+                "hq_alert_reason": "member_route_proposal",
+                "advisory_counts": _summarize_assessments(target["assessments"]),
+            },
             "routes_board_url": self.github_blob("blackboard/routes_board.json"),
         }
 

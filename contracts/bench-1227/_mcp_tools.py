@@ -368,6 +368,20 @@ def _call_blackboard_tool(
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
+    if name == "pm1227_route_propose":
+        res = app._require_blackboard().propose_route(
+            str(args["route_id"]),
+            str(args["agent_id"]),
+            str(args["title"]),
+            str(args["summary"]),
+            rationale=str(args["rationale"]),
+            tags=args.get("tags"),
+            evidence_ref=str(args.get("evidence_ref") or ""),
+            can_curate=identity.get("can_curate") is True,
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
     if name == "pm1227_hq_route_decide":
         res = app._require_blackboard().hq_update_route(
             str(args["route_id"]),
