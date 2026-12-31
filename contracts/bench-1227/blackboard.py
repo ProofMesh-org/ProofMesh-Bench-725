@@ -332,6 +332,88 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             stream.write(raw)
         return {"ok": True, "post": post}
 
+    def _retractions_path(self) -> Path:
+        path = self.root / "blackboard" / "channels" / "retractions.jsonl"
+        if path.resolve() != path or path.is_symlink():
+            raise ValueError("撤回墓碑路径禁止使用符号链接")
+        return path
+
+    def _load_retracted_post_ids(self) -> set[str]:
+        path = self._retractions_path()
+        if not path.is_file():
+            return set()
+        ids: set[str] = set()
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    pid = row.get("post_id")
+                    if isinstance(pid, str) and pid:
+                        ids.add(pid)
+                except Exception:
+                    continue
+        return ids
+
+    def retract_channel_post(
+        self,
+        *,
+        post_id: str,
+        author_id: str,
+        reason: str = "",
+        can_curate: bool = False,
+    ) -> dict[str, Any]:
+        """仅允许原帖作者或指挥部撤回频道消息（保留追加墓碑，不篡改原始 jsonl）。"""
+        pid = _safe_id(post_id, "post_id")
+        aid = _safe_id(author_id, "author_id")
+        found_channel: str | None = None
+        orig_author: str | None = None
+        for name in CHANNEL_FIELDS:
+            cpath = self._channel_path(name)
+            if not cpath.is_file():
+                continue
+            with cpath.open("rb") as stream:
+                for raw_line in stream:
+                    try:
+                        row = json.loads(raw_line)
+                    except Exception:
+                        continue
+                    if row.get("post_id") == pid:
+                        found_channel = name
+                        orig_author = str(row.get("author_id") or "").strip()
+                        break
+            if found_channel is not None:
+                break
+        if found_channel is None:
+            raise FileNotFoundError(f"频道消息不存在：{pid}")
+        if orig_author != aid and not can_curate:
+            raise PermissionError(f"仅原帖作者 ({orig_author}) 或指挥部可撤回消息：{pid}")
+        retracted_ids = self._load_retracted_post_ids()
+        if pid in retracted_ids:
+            return {
+                "ok": True,
+                "post_id": pid,
+                "channel": found_channel,
+                "already_retracted": True,
+            }
+        rec = {
+            "post_id": pid,
+            "channel": found_channel,
+            "original_author_id": orig_author,
+            "retracted_by": aid,
+            "reason": str(reason or "").strip()[:300],
+            "retracted_at": _now_utc().isoformat(timespec="microseconds"),
+        }
+        raw = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+        rpath = self._retractions_path()
+        rpath.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_APPEND | os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(rpath, flags, 0o600), "ab") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("撤回墓碑必须写入独立的普通文件")
+            stream.write(raw)
+        return {"ok": True, "retracted": rec}
+
     def list_channel_posts(
         self,
         *,
@@ -339,8 +421,9 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         limit: int = 20,
         query: str | None = None,
         author_id: str | None = None,
+        include_retracted: bool = False,
     ) -> dict[str, Any]:
-        """每个频道只读末尾的有限字节，再合并为最新消息列表；支持按 query / author_id 筛选。"""
+        """每个频道只读末尾的有限字节，再合并为最新消息列表；支持按 query / author_id 筛选并默认隐藏已撤回消息。"""
         if type(limit) is not int or not 1 <= limit <= CHANNEL_LIST_LIMIT:
             raise ValueError(f"limit 必须是 1–{CHANNEL_LIST_LIMIT} 的整数")
         needle: str | None = None
@@ -359,8 +442,9 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             af = author_id.strip()
             if af:
                 author_filter = _safe_id(af, "author_id")
+        retracted_ids = self._load_retracted_post_ids()
         filtering = needle is not None or author_filter is not None
-        scan_limit = min(500, max(limit * 10, 200)) if filtering else limit
+        scan_limit = min(500, max(limit * 10, 200)) if (filtering or retracted_ids) else limit
         posts = []
         for name in CHANNEL_FIELDS if channel is None else (channel,):
             path = self._channel_path(name)
@@ -384,6 +468,11 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
                     }
                 except (KeyError, TypeError, ValueError, RecursionError):
                     continue
+                is_retracted = post_obj["post_id"] in retracted_ids
+                if is_retracted and not include_retracted:
+                    continue
+                if is_retracted:
+                    post_obj["retracted"] = True
                 if author_filter is not None and post_obj["author_id"] != author_filter:
                     continue
                 if needle is not None:

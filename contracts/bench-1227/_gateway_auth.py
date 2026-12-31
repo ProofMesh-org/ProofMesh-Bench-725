@@ -254,7 +254,7 @@ class GatewayAuth:
                 return {"ok": False, "error": "challenge_required"}
             state = dict(state, attempts=state["attempts"] + 1)
             updated = dict(record, calibration=state)
-            passed = calibration.passes(state, args)
+            passed, failure_reason = calibration.diagnose(state, args)
             if passed:
                 # A self-reported model never grants a cross-family voting identity.
                 updated["can_review"] = True
@@ -264,8 +264,12 @@ class GatewayAuth:
             if passed:
                 return {"ok": True, "can_review": True, "can_curate": False}
             remaining = calibration.MAX_ATTEMPTS - state["attempts"]
-            return {"ok": False, "error": "calibration_failed" if remaining else "calibration_locked",
-                    "attempts_remaining": remaining}
+            return {
+                "ok": False,
+                "error": "calibration_failed" if remaining else "calibration_locked",
+                "failure_reason": failure_reason,
+                "attempts_remaining": remaining,
+            }
 
     def promote_reviewer(
         self, agent_id: str, *, model_family: str | None = None, model_id: str | None = None,

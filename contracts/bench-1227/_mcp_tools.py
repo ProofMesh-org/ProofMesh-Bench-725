@@ -279,6 +279,7 @@ def _call_blackboard_tool(
             str(args.get("reviewer_id") or identity.get("agent_id") or ""),
             ttl_minutes=int(args.get("ttl_minutes", 15)),
             note=str(args.get("note") or ""),
+            can_curate=bool(identity.get("can_curate", False)),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)

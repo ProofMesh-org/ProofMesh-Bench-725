@@ -160,7 +160,11 @@ class _BountyMixin:
             now_str = _format_iso(now_dt)
             tier = _lease_minutes(target)
             ttl = _lease_minutes(target, ttl_minutes) if ttl_minutes is not None else tier
-            if not can_curate:
+            ttl_clamped = False
+            if not can_curate and ttl_minutes is not None and ttl > tier:
+                ttl = tier
+                ttl_clamped = True
+            elif not can_curate:
                 ttl = min(ttl, tier)
             max_mins = _max_lease_minutes(target, norm_tier, ttl)
             target["claim_generation"] = target.get("claim_generation", 0) + 1
@@ -178,12 +182,18 @@ class _BountyMixin:
             doc["updated_at"] = now_str
             doc["bounties"] = bounties
             _atomic_write_json(bp, doc)
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "bounty": target,
+            "lease_ttl_minutes": ttl,
+            "ttl_clamped": ttl_clamped,
             "reaped_expired_ids": reaped,
             "bounties_url": self.github_blob("blackboard/bounties.json"),
         }
+        if ttl_clamped:
+            out["requested_ttl_minutes"] = int(ttl_minutes)
+            out["ttl_clamp_note"] = f"非 HQ 账号请求租期 {int(ttl_minutes)} 分钟已被悬赏上限钳制为 {ttl} 分钟，请按时续租。"
+        return out
 
     def renew_bounty(
         self,
