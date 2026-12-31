@@ -255,7 +255,9 @@ pub struct ResidentStats {
 struct ResidentSnapshot {
     docs: Vec<SearchDocument>,
     id_to_idx: HashMap<String, usize>,
-    /// 词元 -> `(doc_idx, weight)` 倒排表，按 `doc_idx` 升序排列。
+    /// 同一小写键下可能有不同 Lean 拼写或多个槽位。仅为冲突键保留其余候选。
+    id_alternates: HashMap<String, Vec<usize>>,
+    /// 词元 -> `(doc_idx, weight)` 倒排表，权重降序，同权重按 `doc_idx` 升序。
     inverted: HashMap<String, Vec<(u32, f32)>>,
     /// 邻接表：出边（当前文档引用/反驳/取代的目标）。
     graph_out: HashMap<String, Vec<(String, String)>>,
@@ -269,9 +271,14 @@ struct ResidentSnapshot {
     last_refresh_ms: u64,
 }
 
+fn posting_order(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+}
+
 impl ResidentSnapshot {
     fn from_docs(docs: Vec<SearchDocument>, generation: u64, last_refresh_ms: u64) -> Self {
         let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(docs.len());
+        let mut id_alternates: HashMap<String, Vec<usize>> = HashMap::new();
         let mut inverted: HashMap<String, Vec<(u32, f32)>> = HashMap::new();
         let mut graph_out: HashMap<String, Vec<(String, String)>> = HashMap::new();
         let mut graph_in: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -281,13 +288,23 @@ impl ResidentSnapshot {
         let mut edge_count = 0usize;
 
         for (idx, doc) in docs.iter().enumerate() {
-            id_to_idx.insert(doc.doc_id.to_lowercase(), idx);
+            if let Some(other) = id_to_idx.insert(doc.doc_id.to_lowercase(), idx) {
+                id_alternates
+                    .entry(doc.doc_id.to_lowercase())
+                    .or_default()
+                    .push(other);
+            }
             match doc.kind.as_str() {
                 "lean_decl" => lean_doc_count += 1,
                 "ledger_failure" => ledger_doc_count += 1,
                 _ => kb_doc_count += 1,
             }
-            index_doc_tokens(idx as u32, doc, &mut inverted);
+            for (token, weight) in doc_token_weights(doc) {
+                inverted
+                    .entry(token)
+                    .or_default()
+                    .push((idx as u32, weight));
+            }
             for (rel, target) in doc.all_edges() {
                 if target.trim().is_empty() {
                     continue;
@@ -307,16 +324,13 @@ impl ResidentSnapshot {
 
         // 按权重降序排列倒排表，确保高频词元也能快速取出高分 Top-K 候选并顺序访存。
         for postings in inverted.values_mut() {
-            postings.sort_unstable_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+            postings.sort_unstable_by(posting_order);
         }
 
         let mut snap = Self {
             docs,
             id_to_idx,
+            id_alternates,
             inverted,
             graph_out,
             graph_in,
@@ -446,7 +460,6 @@ impl ResidentSnapshot {
     /// 增量插入或覆盖单条文档（实时生效，无需全库重建）。
     fn upsert_in_place(&mut self, doc: SearchDocument) {
         let key = doc.doc_id.to_lowercase();
-        let is_new = !self.id_to_idx.contains_key(&key);
         let idx = if let Some(&old_idx) = self.id_to_idx.get(&key) {
             // 更新统计计数：先减旧后加新。
             let old = &self.docs[old_idx];
@@ -461,6 +474,15 @@ impl ResidentSnapshot {
                 for (rel, target) in old_edges {
                     if let Some(in_list) = self.graph_in.get_mut(&target) {
                         in_list.retain(|(r, src)| !(r == &rel && src == &key));
+                    }
+                }
+            }
+            // 先撤掉旧标题和旧标签的倒排项，避免旧词继续命中或被计入中文已知词表。
+            for token in doc_token_weights(old).keys() {
+                if let Some(list) = self.inverted.get_mut(token) {
+                    list.retain(|&(idx, _)| idx as usize != old_idx);
+                    if list.is_empty() {
+                        self.inverted.remove(token);
                     }
                 }
             }
@@ -479,21 +501,12 @@ impl ResidentSnapshot {
             "ledger_failure" => self.ledger_doc_count += 1,
             _ => self.kb_doc_count += 1,
         }
-        if is_new {
-            index_doc_tokens(idx as u32, doc_ref, &mut self.inverted);
-        } else {
-            // 覆盖旧 doc_id 时重建该文档相关的倒排权重：先追加新词元权重，再去重旧项。
-            let mut weights: HashMap<String, f32> = HashMap::new();
-            collect_doc_token_weights(doc_ref, &mut weights);
-            let idx_u32 = idx as u32;
-            for (tok, w) in weights {
-                let list = self.inverted.entry(tok).or_default();
-                if let Some(slot) = list.iter_mut().find(|(d, _)| *d == idx_u32) {
-                    slot.1 = w;
-                } else {
-                    list.push((idx_u32, w));
-                }
-            }
+        // 高频词仅扫描倒排表头部。增量写入须与整库重建保持同序。
+        for (token, weight) in doc_token_weights(doc_ref) {
+            let list = self.inverted.entry(token).or_default();
+            let posting = (idx as u32, weight);
+            let pos = list.partition_point(|p| posting_order(p, &posting).is_lt());
+            list.insert(pos, posting);
         }
         for (rel, target) in doc_ref.all_edges() {
             if target.trim().is_empty() {
@@ -637,6 +650,23 @@ impl ResidentSnapshot {
         out
     }
 
+    fn exact_match(&self, text: &str, q: &ResidentQuery) -> Option<usize> {
+        if text.is_empty() {
+            return None;
+        }
+        let key = text.to_lowercase();
+        let primary = self.id_to_idx.get(&key)?;
+        // 先做槽位、信任等过滤，再优先选择大小写完全相同的声明。
+        self.id_alternates
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(primary))
+            .copied()
+            .filter(|&idx| self.matches_filters(&self.docs[idx], q))
+            .max_by_key(|&idx| self.docs[idx].doc_id == text)
+    }
+
     fn query(&self, q: &ResidentQuery) -> ResidentQueryResponse {
         let t0 = Instant::now();
         let total_indexed = self.docs.len();
@@ -682,7 +712,6 @@ impl ResidentSnapshot {
             lists.sort_by_key(|p| p.len());
 
             let total_f = total_indexed as f32;
-            let exact_idx_opt = self.id_to_idx.get(&q_trim.to_lowercase()).copied();
 
             // 高频过滤查询（所有词元 df 都很高）时，按降序扫描有限候选池，避免 100k 全表扫描；
             // 有任意低 df 词元时，低 df 词元全量扫描，确保精准召回零损失。
@@ -719,6 +748,12 @@ impl ResidentSnapshot {
             let check_fields =
                 (tokens.len() == 2 && !keyword_pair) || (tokens.len() == 3 && missing);
 
+            // 只在 CJK 查询需要额外匹配证据时核对原文中的标签，
+            // 避免纯英文检索和完整词组检索在每个候选上重复分词。
+            let cjk_query = tokens
+                .iter()
+                .any(|t| t.starts_with(is_cjk))
+                .then(|| q_trim.to_ascii_lowercase());
             let mut touched_results: Vec<(f32, usize)> = Vec::new();
             SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
@@ -747,20 +782,9 @@ impl ResidentSnapshot {
                         if doc.is_strict_unconditional() && !q.unconditional_only {
                             score *= 1.05;
                         }
-                        if Some(idx) == exact_idx_opt {
-                            score += 20.0;
-                        }
                         touched_results.push((score, idx));
                         if touched_results.len() >= target_collect {
                             break;
-                        }
-                    }
-                    if let Some(exact_idx) = exact_idx_opt {
-                        if !touched_results.iter().any(|(_, i)| *i == exact_idx) {
-                            let doc = &self.docs[exact_idx];
-                            if self.matches_filters(doc, q) {
-                                touched_results.push((20.0, exact_idx));
-                            }
                         }
                     }
                     return;
@@ -786,14 +810,6 @@ impl ResidentSnapshot {
                     }
                 }
 
-                if let Some(exact_idx) = exact_idx_opt {
-                    if sc.hits[exact_idx] == 0 {
-                        sc.touched.push(exact_idx as u32);
-                    }
-                    sc.scores[exact_idx] += 20.0;
-                    sc.hits[exact_idx] = tokens.len() as u16;
-                }
-
                 for ti in 0..sc.touched.len() {
                     let idx = sc.touched[ti] as usize;
                     let base_score = sc.scores[idx];
@@ -805,17 +821,29 @@ impl ResidentSnapshot {
                     if !self.matches_filters(doc, q) {
                         continue;
                     }
-                    let coverage = (hit_terms as f32) / (tokens.len() as f32);
+                    let mut coverage = hit_terms as f32 / tokens.len() as f32;
                     if check_fields {
                         if hit_terms + 1 < tokens.len()
                             || !supports_short_query(doc, &tokens, base_score * coverage)
                         {
                             continue;
                         }
-                    } else if hit_terms < min_terms
-                        && (hit_terms < 3 || base_score * coverage < MIN_PARTIAL_EVIDENCE)
-                    {
-                        continue;
+                    } else if hit_terms < min_terms {
+                        // 扩库会让问句中的跨词双字片段进入已知词表，稀释主题词的覆盖率。
+                        // 两个互不重叠的完整标签可缓和惩罚，仍须达到原有 IDF 门槛。
+                        // 仅命中两个词时至少要覆盖半句，以排除长问句中的偶然重叠。
+                        if hit_terms < 2 || (hit_terms == 2 && coverage < 0.5) {
+                            continue;
+                        }
+                        let paired = base_score * coverage.sqrt() >= MIN_PARTIAL_EVIDENCE
+                            && cjk_query
+                                .as_deref()
+                                .is_some_and(|text| matches_tag_pair(doc, text));
+                        if paired {
+                            coverage = coverage.sqrt();
+                        } else if hit_terms < 3 || base_score * coverage < MIN_PARTIAL_EVIDENCE {
+                            continue;
+                        }
                     }
                     let mut score = base_score * (0.5 + 0.5 * coverage);
                     if doc.verification_status == "verified" {
@@ -830,13 +858,26 @@ impl ResidentSnapshot {
             scored = touched_results;
         }
 
+        // 精确 ID 独立于分词和高频截断（如 R.x 会被拆成两个单字母）。
+        // 仍须通过全部过滤，且同一文档只返回一次。
+        if let Some(idx) = self.exact_match(q_trim, q) {
+            let best = scored.iter().map(|&(score, _)| score).fold(0.0, f32::max);
+            scored.retain(|&(_, i)| i != idx);
+            scored.push((best + 20.0, idx));
+        }
         let total_matched = scored.len();
-        scored.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
+
+        // 大量同分候选时只排序需要返回的部分，截断与排序使用同一全序。
+        let rank = |a: &(f32, usize), b: &(f32, usize)| {
+            b.0.total_cmp(&a.0)
                 .then_with(|| self.docs[a.1].doc_id.cmp(&self.docs[b.1].doc_id))
-        });
-        scored.truncate(limit);
+                .then_with(|| a.1.cmp(&b.1))
+        };
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, rank);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(rank);
 
         let hits: Vec<ResidentHit> = scored
             .into_iter()
@@ -1659,44 +1700,62 @@ fn supports_short_query(doc: &SearchDocument, terms: &[String], evidence: f32) -
     terms.iter().filter(|term| fields.contains(term)).count() >= 2
 }
 
-fn collect_doc_token_weights(doc: &SearchDocument, weights: &mut HashMap<String, f32>) {
-    for tok in tokenize_text(&doc.doc_id) {
-        *weights.entry(tok).or_insert(0.0) += 4.0;
-    }
-    for tok in tokenize_text(&doc.title) {
-        *weights.entry(tok).or_insert(0.0) += 3.0;
-    }
+/// 在原问句中定位完整标签，避免去重、删除未知双字后拼出并不存在的短语。
+/// 使用每个标签的首次匹配区间，重复、嵌套和部分相交都不能算两份证据。
+fn matches_tag_pair(doc: &SearchDocument, query: &str) -> bool {
+    let mut first_end = usize::MAX;
+    let mut last_start = 0;
     for tag in &doc.tags {
-        for tok in tokenize_text(tag) {
-            *weights.entry(tok).or_insert(0.0) += 2.0;
+        let tag = tag.trim().to_ascii_lowercase();
+        if tag.chars().filter(|c| c.is_alphanumeric()).nth(1).is_none() {
+            continue;
         }
-    }
-    for tok in tokenize_text(&doc.summary) {
-        *weights.entry(tok).or_insert(0.0) += 1.5;
-    }
-    // 正文每词上限计权，避免超长文本淹没短标题匹配。
-    let mut body_tf: HashMap<String, u32> = HashMap::new();
-    for tok in tokenize_text(&doc.search_text) {
-        let c = body_tf.entry(tok).or_insert(0);
-        if *c < 5 {
-            *c += 1;
+        let Some((start, _)) = query.match_indices(&tag).find(|&(i, _)| {
+            let word = u8::is_ascii_alphanumeric;
+            let split_word = |left: &str, right: &str| {
+                left.as_bytes().last().is_some_and(word)
+                    && right.as_bytes().first().is_some_and(word)
+            };
+            !split_word(&query[..i], &tag) && !split_word(&tag, &query[i + tag.len()..])
+        }) else {
+            continue;
+        };
+        let end = start + tag.len();
+        if start >= first_end || end <= last_start {
+            return true;
         }
+        first_end = first_end.min(end);
+        last_start = last_start.max(start);
     }
-    for (tok, tf) in body_tf {
-        *weights.entry(tok).or_insert(0.0) += (tf as f32).sqrt();
-    }
+    false
 }
 
-fn index_doc_tokens(
-    doc_idx: u32,
-    doc: &SearchDocument,
-    inverted: &mut HashMap<String, Vec<(u32, f32)>>,
-) {
-    let mut weights: HashMap<String, f32> = HashMap::new();
-    collect_doc_token_weights(doc, &mut weights);
-    for (tok, w) in weights {
-        inverted.entry(tok).or_default().push((doc_idx, w));
+fn doc_token_weights(doc: &SearchDocument) -> HashMap<String, f32> {
+    // 长字段更容易偶然重叠。以固定词数为基准做平方根长度归一化，
+    // 避免更新单篇文档时依赖全库平均长度。ID 和标题按词去重。
+    fn field(weights: &mut HashMap<String, f32>, text: &str, boost: f32, pivot: usize, cap: u32) {
+        let tokens = tokenize_text(text);
+        let scale = boost * (pivot as f32 / tokens.len().max(pivot) as f32).sqrt();
+        let mut counts = HashMap::new();
+        for token in tokens {
+            let count = counts.entry(token).or_insert(0u32);
+            *count = (*count + 1).min(cap);
+        }
+        for (token, count) in counts {
+            *weights.entry(token).or_default() += scale * (count as f32).sqrt();
+        }
     }
+
+    let mut weights = HashMap::new();
+    field(&mut weights, &doc.doc_id, 4.0, 16, 1);
+    field(&mut weights, &doc.title, 3.0, 16, 1);
+    let tags: HashSet<_> = doc.tags.iter().flat_map(|tag| tokenize_text(tag)).collect();
+    for token in tags {
+        *weights.entry(token).or_default() += 3.0;
+    }
+    field(&mut weights, &doc.summary, 1.5, 64, 5);
+    field(&mut weights, &doc.search_text, 1.0, 256, 5);
+    weights
 }
 
 /// 分发单条 JSON 请求（供 `--stdio` 与 `--http` 共用）。
