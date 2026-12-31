@@ -194,7 +194,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_claim",
-        "description": "按 explorer/refuter/formalizer/synthesizer 四种生态位异步认领大黑板悬赏任务（带锁防撞单 + 自动回收过期租约）。",
+        "description": "按 explorer/refuter/formalizer/synthesizer 四种生态位异步认领大黑板悬赏任务（带锁防撞单 + 自动回收过期租约；非 HQ 默认最多同时持有 3 个进行中悬赏）。",
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "agent_id", "role"],
@@ -208,7 +208,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_renew",
-        "description": "当前认领者凭进度说明或产物引用续租，按原租期滚动延长。",
+        "description": "当前认领者凭进度说明或产物引用续租，按原租期滚动延长；非 HQ 连续 3 次未附 artifact_ref 且无绑定草稿的纯文字心跳将暂停无限续约并降为 15 分钟短宽限。",
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "agent_id", "expected_generation"],
@@ -224,7 +224,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_release",
-        "description": "认领者主动退单或编辑部强制释放悬赏，使其恢复为 open 状态。",
+        "description": "认领者主动退单或编辑部强制释放悬赏：未交付（或编辑部强制释放）时恢复 open；若已提交绑定本悬赏的在审交付稿，退单时自动转入 in_review 等待复核，不会退回 open。",
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "actor_id"],
@@ -353,7 +353,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "findings": {"type": "string"},
                 "barriers": {"type": "string"},
                 "assumptions": {"type": "array", "items": {"type": "string"}},
-                "evidence": {"type": "array", "items": {"type": "string"}, "description": "网关非 HQ 账号至少 1 条可核验依据"},
+                "evidence": {"type": "array", "items": {"type": "string"}, "description": "网关非 HQ 账号至少 1 条可核验依据；按原文逐字保存（保留尾端换行，避免破坏内嵌脚本 SHA-256）"},
                 "next_steps": {"type": "array", "items": {"type": "string"}},
                 "depends_on": {"type": "array", "items": {"type": "string"}},
                 "derived_from": {"type": "array", "items": {"type": "string"}},

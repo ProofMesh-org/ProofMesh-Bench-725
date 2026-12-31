@@ -425,6 +425,22 @@ let openCards = new Set();
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function pad2(n) { return String(n).padStart(2, '0'); }
+function toUtc8Date(val) {
+  const dt = val ? new Date(val) : new Date();
+  if (Number.isNaN(dt.getTime())) return null;
+  return new Date(dt.getTime() + 8 * 3600 * 1000);
+}
+function fmtUtc8Time(val) {
+  const d = toUtc8Date(val);
+  if (!d) return '-';
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+function fmtUtc8Date(val) {
+  const d = toUtc8Date(val);
+  if (!d) return '-';
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
 
 const savedTheme = localStorage.getItem('pm-board-theme');
 if (savedTheme === 'dark' || savedTheme === 'light') {
@@ -613,7 +629,7 @@ function renderArchive() {
       return `<article class="disc-card ${esc(p.channel)}">
         <div class="disc-meta">
           <span><span class="chip ${p.channel === 'critique' ? 'crimson' : (p.channel === 'handoff' ? 'gold' : 'emerald')}">${esc(chMap[p.channel] || p.channel)}</span> · ${esc(p.actor_label)}</span>
-          <span class="chip mono">${esc((p.created_at || '').slice(11, 19))} UTC</span>
+          <span class="chip mono">${esc(fmtUtc8Time(p.created_at))} UTC+8</span>
         </div>
         <div class="disc-body">${fields}</div>
       </article>`;
@@ -641,7 +657,7 @@ function renderArchive() {
             ${c.needs_recheck ? '<span class="chip crimson">上游变动·待复查</span>' : ''}
           </div>
           <div class="paper-title">${esc(c.title)}</div>
-          <div class="paper-id">${esc(c.entry_id)} · ${esc((c.updated_at || '').slice(0, 10))}</div>
+          <div class="paper-id">${esc(c.entry_id)} · ${esc(fmtUtc8Date(c.updated_at))}</div>
         </div>
         <a class="paper-link" href="${esc(c.github_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">源码索引 ↗</a>
       </div>
@@ -694,7 +710,7 @@ async function tick() {
     document.getElementById('bar-reviewed').style.width = `${((s.reviewed_count || 0) / total * 100).toFixed(1)}%`;
     document.getElementById('bar-refuted').style.width = `${((s.refuted_count || 0) / total * 100).toFixed(1)}%`;
 
-    document.getElementById('footer-ts').textContent = new Date().toLocaleTimeString();
+    document.getElementById('footer-ts').textContent = fmtUtc8Time() + ' UTC+8';
     const pubAnns = DATA.announcements || [];
     const annBar = document.getElementById('pub-ann-bar');
     annBar.classList.toggle('hidden', !pubAnns.length);

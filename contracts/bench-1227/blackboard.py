@@ -237,13 +237,54 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         in_review_bounties = [b for b in bounties if b.get("status") == "in_review"]
         completed_bounties = [b for b in bounties if b.get("status") == "completed"]
         completed_bounties.sort(key=lambda b: str(b.get("completed_at") or ""), reverse=True)
+        agent_bounty_stats: dict[str, dict[str, int]] = {}
+        for b in claimed_bounties:
+            aid = str(b.get("claimed_by") or "").strip()
+            if aid:
+                agent_bounty_stats.setdefault(aid, {"claimed_count": 0, "in_review_count": 0, "completed_count": 0})["claimed_count"] += 1
+        for b in in_review_bounties:
+            aid = str(b.get("delivered_by") or b.get("claimed_by") or "").strip()
+            if aid:
+                agent_bounty_stats.setdefault(aid, {"claimed_count": 0, "in_review_count": 0, "completed_count": 0})["in_review_count"] += 1
+        for b in completed_bounties:
+            aid = str(b.get("delivered_by") or b.get("claimed_by") or b.get("completed_by") or "").strip()
+            if aid:
+                agent_bounty_stats.setdefault(aid, {"claimed_count": 0, "in_review_count": 0, "completed_count": 0})["completed_count"] += 1
         state = self._read_json(self._state_path(), {})
         drafts = self._draft_summaries()
+        actionable_drafts = [d for d in drafts if not d.get("awaiting_author_revision")]
+        awaiting_author_drafts = [d for d in drafts if d.get("awaiting_author_revision")]
+        under_review_count = sum(1 for d in drafts if d.get("under_review_by"))
+        actionable_with_wait = [d for d in actionable_drafts if isinstance(d.get("waiting_secs"), int)]
+        oldest_actionable = max(actionable_with_wait, key=lambda d: int(d["waiting_secs"])) if actionable_with_wait else None
+        waits_sorted = sorted(int(d["waiting_secs"]) for d in actionable_with_wait)
+        median_actionable_secs = waits_sorted[len(waits_sorted) // 2] if waits_sorted else None
+        draft_backlog = {
+            "total": len(drafts),
+            "actionable_count": len(actionable_drafts),
+            "awaiting_author_count": len(awaiting_author_drafts),
+            "under_review_count": under_review_count,
+            "oldest_actionable_secs": int(oldest_actionable["waiting_secs"]) if oldest_actionable else None,
+            "oldest_actionable_entry_id": str(oldest_actionable["entry_id"]) if oldest_actionable else None,
+            "oldest_actionable_since": oldest_actionable.get("waiting_since") if oldest_actionable else None,
+            "median_actionable_secs": median_actionable_secs,
+        }
         bounty_pending_drafts: dict[str, list[str]] = {}
         for d in drafts:
             bid = d.get("bounty_id")
             if bid:
                 bounty_pending_drafts.setdefault(str(bid), []).append(str(d.get("entry_id")))
+        claimed_enriched: list[dict[str, Any]] = []
+        for b in claimed_bounties:
+            item = dict(b)
+            claimed_dt = _parse_iso(b.get("claimed_at"))
+            item["held_minutes"] = max(0, int((now_dt - claimed_dt).total_seconds() // 60)) if claimed_dt is not None else None
+            item["renewal_count"] = int(b.get("renewal_count") or 0)
+            item["text_only_renewals"] = int(b.get("text_only_renewals") or 0)
+            bound_ids = bounty_pending_drafts.get(str(b.get("id") or ""), [])
+            item["bound_draft_ids"] = list(bound_ids)
+            item["has_artifact_progress"] = bool(b.get("has_artifact_progress")) or bool(bound_ids)
+            claimed_enriched.append(item)
         # 从卡片派生队列，避免晋级时双写或重复告警。
         alerts = [
             {"entry_id": card["entry_id"], "reason": card["hq_reason"], "github_url": card["github_url"]}
@@ -276,6 +317,7 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "last_curator": state.get("last_curator"),
             "total_formal_cards": total_cards,
             "draft_queue_count": len(drafts),
+            "draft_backlog": draft_backlog,
             "hq_alerts": alerts[:limit],
             "hq_alert_count": len(alerts),
             "route_hq_alerts": routes_ov["hq_alerts"][:limit],
@@ -287,8 +329,9 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "category_counts": {k: len(v) for k, v in by_cat.items() if v},
             "open_bounties": open_bounties[:limit],
             "open_bounties_count": len(open_bounties),
-            "claimed_bounties": claimed_bounties[:limit],
+            "claimed_bounties": claimed_enriched[:limit],
             "claimed_bounties_count": len(claimed_bounties),
+            "agent_bounty_stats": agent_bounty_stats,
             "in_review_bounties": in_review_bounties[:limit],
             "in_review_bounties_count": len(in_review_bounties),
             "completed_bounties": completed_bounties[:limit],

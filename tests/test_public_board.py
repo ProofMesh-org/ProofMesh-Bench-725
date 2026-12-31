@@ -160,6 +160,8 @@ class PublicBoardTests(unittest.TestCase):
                 self.assertIn("#f6f4ef", html)
                 self.assertIn("#0b3431", html)
                 self.assertIn("/api/public-board", html)
+                self.assertIn("UTC+8", html)
+                self.assertNotIn("))} UTC</span>", html)
                 # 零外链静态资源
                 self.assertNotIn("cdn.jsdelivr", html)
                 self.assertNotIn("fonts.googleapis", html)

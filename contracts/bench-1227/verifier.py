@@ -428,6 +428,49 @@ def detect_lean_command(explicit_command: list[str] | None = None) -> list[str] 
         return None
 
 
+def sanitize_lean_command(cmd: Any) -> list[str] | None:
+    """脱敏对外返回的 Lean 命令行，避免泄露服务器家目录、用户名或项目绝对路径。"""
+    if not isinstance(cmd, list) or not cmd:
+        return None
+    out: list[str] = []
+    redact_next = False
+    for idx, raw in enumerate(cmd):
+        tok = str(raw)
+        if idx == 0:
+            base = tok.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+            out.append(base or "lean")
+            continue
+        if redact_next:
+            out.append("<redacted>")
+            redact_next = False
+            continue
+        if tok in ("--dir", "-C"):
+            out.append(tok)
+            redact_next = True
+            continue
+        if "/" in tok or "\\" in tok or (len(tok) >= 2 and tok[1] == ":" and tok[0].isalpha()):
+            out.append("<redacted>")
+        else:
+            out.append(tok)
+    return out
+
+
+def sanitize_lean_result(res: dict[str, Any]) -> dict[str, Any]:
+    """返回浅拷贝，将顶层与嵌套三路重放结果中的 command 字段统一脱敏。"""
+    if not isinstance(res, dict):
+        return res
+    cleaned = dict(res)
+    if "command" in cleaned:
+        cleaned["command"] = sanitize_lean_command(cleaned["command"])
+    for key in ("original", "removed", "replacement"):
+        sub = cleaned.get(key)
+        if isinstance(sub, dict) and "command" in sub:
+            sub_copy = dict(sub)
+            sub_copy["command"] = sanitize_lean_command(sub_copy["command"])
+            cleaned[key] = sub_copy
+    return cleaned
+
+
 def _detect_lean_version(cmd: list[str] | None) -> str | None:
     if not cmd:
         return None

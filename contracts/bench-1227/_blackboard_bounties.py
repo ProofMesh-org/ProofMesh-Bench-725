@@ -118,6 +118,7 @@ class _BountyMixin:
         ttl_minutes: int | None = None,
         can_curate: bool = False,
         model_tier: str | None = None,
+        max_active_claims: int | None = None,
     ) -> dict[str, Any]:
         """按 4 种生态位异步认领悬赏（带锁防撞单 + 自动回收过期租约）。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -157,6 +158,24 @@ class _BountyMixin:
                     f"悬赏 {bid} 要求 S 级高级模型（min_model_tier=S），当前账号档位为 {norm_tier}；"
                     "低级/其他模型请认领 min_model_tier=L 的低错风险标准化任务"
                 )
+            if not can_curate and max_active_claims is not None and max_active_claims > 0:
+                active_held = sum(
+                    1
+                    for b in bounties
+                    if isinstance(b, dict)
+                    and b.get("status") == "claimed"
+                    and b.get("claimed_by") == aid
+                    and not _is_bounty_expired(b, now_dt)
+                )
+                if active_held >= max_active_claims:
+                    if reaped:
+                        doc["updated_at"] = _format_iso(now_dt)
+                        doc["bounties"] = bounties
+                        _atomic_write_json(bp, doc)
+                    raise RuntimeError(
+                        f"账号 {aid} 当前已同时持有 {active_held} 个进行中悬赏（上限 {max_active_claims}）；"
+                        "请先提交交付并 release 或主动退单后再认领新悬赏"
+                    )
             now_str = _format_iso(now_dt)
             tier = _lease_minutes(target)
             ttl = _lease_minutes(target, ttl_minutes) if ttl_minutes is not None else tier
@@ -171,6 +190,10 @@ class _BountyMixin:
             target["model_tier"] = norm_tier
             target["lease_ttl_minutes"] = ttl
             target["unlimited_renewal"] = max_mins is None
+            target["s_tier_unlimited_eligible"] = max_mins is None
+            target["renewal_count"] = 0
+            target["text_only_renewals"] = 0
+            target["has_artifact_progress"] = False
             target["lease_max_until"] = None if max_mins is None else _format_iso(now_dt + timedelta(minutes=max_mins))
             target.pop("last_heartbeat", None)
             exp_str = _format_iso(now_dt + timedelta(minutes=ttl))
@@ -203,6 +226,8 @@ class _BountyMixin:
         progress_note: str = "",
         artifact_ref: str = "",
         expected_generation: int | None = None,
+        max_text_only_renewals: int | None = None,
+        can_curate: bool = False,
     ) -> dict[str, Any]:
         """仅允许当前租户凭进展续租。窗口从本次心跳起算，不叠加剩余时间。"""
         bid = _safe_id(bounty_id, "bounty_id")
@@ -211,6 +236,22 @@ class _BountyMixin:
             raise ValueError("progress_note 与 artifact_ref 必须为字符串")
         if not (progress_note.strip() or artifact_ref.strip()):
             raise ValueError("续租必须提供 progress_note 或 artifact_ref")
+        has_bound_draft = False
+        drafts_dir = self._drafts_dir()
+        if drafts_dir.is_dir():
+            for p in drafts_dir.glob("*.json"):
+                if not p.is_file():
+                    continue
+                try:
+                    ddoc = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if ddoc.get("bounty_id") == bid and str(ddoc.get("author_id") or "").strip() == aid:
+                    has_bound_draft = True
+                    break
+        has_artifact = bool(artifact_ref.strip()) or has_bound_draft
+        renewal_downgraded = False
+        warning_msg: str | None = None
         bp = self._bounties_path()
         with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
             doc = self._read_json(bp, {})
@@ -225,7 +266,59 @@ class _BountyMixin:
                 raise PermissionError(f"仅当前认领者可续租悬赏 {bid}")
             _check_claim_generation(target, expected_generation)
             ttl = _lease_minutes(target, target.get("lease_ttl_minutes"))
-            if target.get("unlimited_renewal") is True:
+            renewal_count = int(target.get("renewal_count") or 0) + 1
+            if has_artifact:
+                text_only_renewals = 0
+                target["has_artifact_progress"] = True
+                if (
+                    target.get("s_tier_unlimited_eligible") is True
+                    or (str(target.get("model_tier") or "").upper() == "S" and target.get("lease_max_until") is None)
+                ):
+                    target["unlimited_renewal"] = True
+            else:
+                text_only_renewals = int(target.get("text_only_renewals") or 0) + 1
+            target["renewal_count"] = renewal_count
+            target["text_only_renewals"] = text_only_renewals
+
+            if (
+                not can_curate
+                and max_text_only_renewals is not None
+                and max_text_only_renewals > 0
+                and not has_artifact
+                and text_only_renewals >= max_text_only_renewals
+            ):
+                target["unlimited_renewal"] = False
+                grace_mins = min(ttl, 15)
+                target["lease_expires_at"] = _format_iso(now + timedelta(minutes=grace_mins))
+                renewal_downgraded = True
+                warning_msg = (
+                    f"已连续 {text_only_renewals} 次无产出心跳（未附 artifact_ref 且无绑定草稿），"
+                    f"已暂停无限续约并降为 {grace_mins} 分钟短宽限；下次续约附 artifact_ref 或提交草稿即可恢复。"
+                )
+            elif (
+                not can_curate
+                and max_text_only_renewals is not None
+                and max_text_only_renewals > 1
+                and not has_artifact
+                and text_only_renewals == max_text_only_renewals - 1
+            ):
+                if target.get("unlimited_renewal") is True:
+                    target["lease_expires_at"] = _format_iso(max(expiry, now + timedelta(minutes=ttl)))
+                else:
+                    horizon = _parse_iso(target.get("lease_max_until"))
+                    if horizon is None:
+                        start = _parse_iso(target.get("claimed_at"))
+                        if start is None:
+                            raise RuntimeError("缺少租约起始时间")
+                        horizon = start + timedelta(minutes=3 * _lease_minutes(target))
+                    if now >= horizon:
+                        raise RuntimeError("已达到累计租期上限")
+                    target["lease_expires_at"] = _format_iso(min(horizon, max(expiry, now + timedelta(minutes=ttl))))
+                warning_msg = (
+                    f"已连续 {text_only_renewals} 次纯文字心跳，下次续约若仍未附 artifact_ref 或绑定草稿，"
+                    "将暂停无限续约并降为短宽限。"
+                )
+            elif target.get("unlimited_renewal") is True:
                 # S 级模型：只要在心跳窗口内持续上报进展，不设累计总时长上限；停干超时仍会被回收。
                 target["lease_expires_at"] = _format_iso(max(expiry, now + timedelta(minutes=ttl)))
             else:
@@ -242,10 +335,73 @@ class _BountyMixin:
                 "at": _format_iso(now),
                 "progress_note": progress_note.strip()[:500],
                 "artifact_ref": artifact_ref.strip()[:500],
+                "has_artifact": has_artifact,
             }
             doc["updated_at"] = _format_iso(now)
             _atomic_write_json(bp, doc)
-        return {"ok": True, "bounty": target, "bounties_url": self.github_blob("blackboard/bounties.json")}
+        out: dict[str, Any] = {
+            "ok": True,
+            "bounty": target,
+            "renewal_count": renewal_count,
+            "text_only_renewals": text_only_renewals,
+            "has_artifact_progress": has_artifact,
+            "bounties_url": self.github_blob("blackboard/bounties.json"),
+        }
+        if renewal_downgraded:
+            out["renewal_downgraded"] = True
+        if warning_msg:
+            out["warning"] = warning_msg
+        return out
+
+    def _sync_bounty_in_review_draft_replacement(
+        self,
+        bounty_id: str | None,
+        old_id: str,
+        new_id: str,
+    ) -> list[str]:
+        """当草稿被 `revises` 原子替换时，同步更新悬赏记录中的 `in_review_draft_ids`。"""
+        bp = self._bounties_path()
+        updated_ids: list[str] = []
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+            bounties = list(doc.get("bounties") or [])
+            dirty = False
+            now = self._now_iso()
+            for target in bounties:
+                if not isinstance(target, dict):
+                    continue
+                changed = False
+                in_rev = target.get("in_review_draft_ids")
+                if isinstance(in_rev, list) and old_id in in_rev:
+                    deduped: list[str] = []
+                    for item in in_rev:
+                        mapped = new_id if item == old_id else item
+                        if isinstance(mapped, str) and mapped and mapped not in deduped:
+                            deduped.append(mapped)
+                    if deduped != in_rev:
+                        target["in_review_draft_ids"] = deduped
+                        changed = True
+                if (
+                    bounty_id
+                    and target.get("id") == bounty_id
+                    and str(target.get("status") or "") == "in_review"
+                ):
+                    cur_list = list(target.get("in_review_draft_ids") or [])
+                    cleaned = [x for x in cur_list if x != old_id]
+                    if new_id not in cleaned:
+                        cleaned.append(new_id)
+                    if cleaned != cur_list or not isinstance(target.get("in_review_draft_ids"), list):
+                        target["in_review_draft_ids"] = cleaned
+                        changed = True
+                if changed:
+                    target["updated_at"] = now
+                    updated_ids.append(str(target.get("id") or ""))
+                    dirty = True
+            if dirty:
+                doc["updated_at"] = now
+                doc["bounties"] = bounties
+                _atomic_write_json(bp, doc)
+        return updated_ids
 
     def release_bounty(
         self,
@@ -256,7 +412,7 @@ class _BountyMixin:
         force: bool = False,
         expected_generation: int | None = None,
     ) -> dict[str, Any]:
-        """主动退单或由编辑部强制释放悬赏，使其回到 `open` 状态。"""
+        """主动退单或编辑部强制释放悬赏：未交付（或 force=True）时回到 `open`；若已提交绑定本悬赏的在审交付稿，退单时自动转入 `in_review` 等待复核。"""
         bid = _safe_id(bounty_id, "bounty_id")
         aid = _safe_id(actor_id, "actor_id")
         if type(force) is not bool:

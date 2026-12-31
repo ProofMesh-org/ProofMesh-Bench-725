@@ -301,6 +301,110 @@ class P0P1HQAndProbeTests(unittest.TestCase):
         worker._set_result(error=raw, dirty=True)
         self.assertNotIn("ghp_supersecret", worker.status()["last_error"])
 
+    def test_draft_backlog_timers_and_utc8_monitor_and_probe(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        import importlib.util
+
+        now = datetime.now(timezone.utc)
+        old_iso = (now - timedelta(minutes=95)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_iso = (now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        very_old_iso = (now - timedelta(minutes=180)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 可审老稿
+        self.bb.post_card(
+            entry_id="backlog-old-actionable",
+            category="routes",
+            author_id="alice",
+            goal="Old actionable",
+            findings="Detail",
+            barriers="Limit",
+            evidence=["ex:1"],
+        )
+        p_old = self.repo / "kb" / "v3" / "_drafts" / "backlog-old-actionable.json"
+        doc_old = json.loads(p_old.read_text(encoding="utf-8"))
+        doc_old["submitted_at"] = old_iso
+        doc_old["updated_at"] = old_iso
+        p_old.write_text(json.dumps(doc_old), encoding="utf-8")
+
+        # 可审新稿
+        self.bb.post_card(
+            entry_id="backlog-new-actionable",
+            category="routes",
+            author_id="alice",
+            goal="New actionable",
+            findings="Detail",
+            barriers="Limit",
+            evidence=["ex:2"],
+        )
+        p_new = self.repo / "kb" / "v3" / "_drafts" / "backlog-new-actionable.json"
+        doc_new = json.loads(p_new.read_text(encoding="utf-8"))
+        doc_new["submitted_at"] = fresh_iso
+        doc_new["updated_at"] = fresh_iso
+        p_new.write_text(json.dumps(doc_new), encoding="utf-8")
+
+        # 更老但已退修待作者修改的稿件，不应算进 oldest_actionable
+        self.bb.post_card(
+            entry_id="backlog-awaiting-author",
+            category="routes",
+            author_id="alice",
+            goal="Awaiting author",
+            findings="Detail",
+            barriers="Limit",
+            evidence=["ex:3"],
+        )
+        p_wait = self.repo / "kb" / "v3" / "_drafts" / "backlog-awaiting-author.json"
+        doc_wait = json.loads(p_wait.read_text(encoding="utf-8"))
+        doc_wait["submitted_at"] = very_old_iso
+        doc_wait["updated_at"] = very_old_iso
+        doc_wait["verification_status"] = "needs_revision"
+        doc_wait["review_history"] = [{"reviewed_at": (now - timedelta(minutes=120)).strftime("%Y-%m-%dT%H:%M:%SZ"), "decision": "needs_revision"}]
+        p_wait.write_text(json.dumps(doc_wait), encoding="utf-8")
+
+        # 验证 _draft_summaries
+        dsum = {d["entry_id"]: d for d in self.bb._draft_summaries()}
+        self.assertIsInstance(dsum["backlog-old-actionable"]["age_secs"], int)
+        self.assertGreaterEqual(dsum["backlog-old-actionable"]["waiting_secs"], 90 * 60)
+        self.assertEqual(dsum["backlog-old-actionable"]["waiting_since"], old_iso)
+        self.assertTrue(dsum["backlog-awaiting-author"]["awaiting_author_revision"])
+
+        # 验证 overview().draft_backlog
+        ov = self.bb.overview()
+        dbk = ov["draft_backlog"]
+        self.assertEqual(dbk["total"], 3)
+        self.assertEqual(dbk["actionable_count"], 2)
+        self.assertEqual(dbk["awaiting_author_count"], 1)
+        self.assertEqual(dbk["oldest_actionable_entry_id"], "backlog-old-actionable")
+        self.assertEqual(dbk["oldest_actionable_since"], old_iso)
+        self.assertGreaterEqual(dbk["oldest_actionable_secs"], 90 * 60)
+
+        # 验证 /api/probe 透传与超时告警
+        st_p, probe = _http_json(f"{self.base}/api/probe")
+        self.assertEqual(st_p, 200)
+        self.assertEqual(probe["math_progress"]["draft_backlog"]["oldest_actionable_entry_id"], "backlog-old-actionable")
+        self.assertIn("draft_backlog_aged", [a["code"] for a in probe["anomalies"]])
+
+        # 验证 /monitor HTML 包含 UTC+8、实时计时、且无原始 slice(11, 19)
+        with urllib.request.urlopen(f"{self.base}/monitor", timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            html = resp.read().decode("utf-8")
+        for token in ("UTC+8", "fmtUtc8Time", "live-wait", "已积压"):
+            self.assertIn(token, html)
+        self.assertNotIn(".slice(11, 19)", html)
+
+        # 验证 scripts/monitor_probe.py format_summary 使用 UTC+8 且输出最久待审
+        spec = importlib.util.spec_from_file_location("monitor_probe", REPO_ROOT / "scripts" / "monitor_probe.py")
+        mp_mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mp_mod)
+        summary = mp_mod.format_summary({
+            "status": "warn",
+            "checked_at": "2026-12-31T13:30:00Z",
+            "rtt_ms": 12.3,
+            "probe": probe,
+        })
+        self.assertIn("2026-12-31 21:30:00 UTC+8", summary)
+        self.assertIn("最久待审=", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

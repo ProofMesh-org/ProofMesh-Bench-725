@@ -1364,10 +1364,10 @@ fn parse_kb_file(root: &Path, path: &Path, raw: &[u8], sha256: &str) -> Vec<Sear
                 _ => "conditional",
             })
             .to_string();
-        // 防混标：只要含实质前提或属于猜想/障碍，绝不允许保持 unconditional。
+        // 防混标：只要含实质前提或属于猜想/障碍，绝不允许保持 unconditional；
+        // 反例卡本身可无前提（仍会被 is_strict_unconditional 排除在严格引理查询外）。
         if conditionality == "unconditional"
-            && (!assumptions.is_empty()
-                || matches!(kind.as_str(), "conjecture" | "barrier" | "counterexample"))
+            && (!assumptions.is_empty() || matches!(kind.as_str(), "conjecture" | "barrier"))
         {
             conditionality = "conditional".to_string();
         }
@@ -3004,6 +3004,62 @@ mod tests {
         .unwrap();
         assert!(report.passed, "eval failures: {:?}", report.failures);
         assert!(report.real_file_refresh_e2e_ms.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconditional_counterexample_keeps_label_but_is_excluded_from_strict_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "pm_atlas_cex_uncond_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cex_dir = dir.join("counterexamples");
+        fs::create_dir_all(&cex_dir).unwrap();
+        let card = serde_json::json!({
+            "id": "cex-uncond-probe-99",
+            "title": "S24 unconditional counterexample cex_uncond_tok",
+            "kind": "counterexample",
+            "conditionality": "unconditional",
+            "trust_state": "reviewed",
+            "assumptions": [],
+            "findings": "Finite explicit witness without assumptions."
+        });
+        fs::write(
+            cex_dir.join("cex-uncond-probe-99.json"),
+            serde_json::to_string_pretty(&card).unwrap(),
+        )
+        .unwrap();
+
+        let eng = ResidentEngine::open(ResidentConfig {
+            lean_roots: vec![],
+            kb_v3_roots: vec![dir.clone()],
+            include_ledger: false,
+            threads: 2,
+        })
+        .unwrap();
+
+        let normal = eng.query(&ResidentQuery {
+            query: "cex_uncond_tok".into(),
+            include_barriers: true,
+            limit: 5,
+            ..Default::default()
+        });
+        assert_eq!(normal.hits.len(), 1);
+        assert_eq!(normal.hits[0].doc_id, "cex-uncond-probe-99");
+        assert_eq!(normal.hits[0].conditionality, "unconditional");
+
+        let strict = eng.query(&ResidentQuery {
+            query: "cex_uncond_tok".into(),
+            include_barriers: true,
+            unconditional_only: true,
+            limit: 5,
+            ..Default::default()
+        });
+        assert_eq!(strict.hits.len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

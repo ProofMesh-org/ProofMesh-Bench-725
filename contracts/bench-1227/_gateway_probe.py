@@ -169,10 +169,12 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
         "git_sync": sync_status,
     }
 
+    draft_backlog = dict(ov.get("draft_backlog") or {})
     math_progress = {
         "total_formal_cards": int(ov.get("total_formal_cards") or 0),
         "trust_state_counts": dict(ov.get("trust_state_counts") or {}),
         "draft_queue_count": int(ov.get("draft_queue_count") or 0),
+        "draft_backlog": draft_backlog,
         "open_bounties_count": int(ov.get("open_bounties_count", len(ov.get("open_bounties") or []))),
         "claimed_bounties_count": int(ov.get("claimed_bounties_count") or 0),
         "expired_reclaimable_count": int(ov.get("expired_reclaimable_count") or 0),
@@ -230,6 +232,15 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
             "severity": "warn",
             "code": "expired_leases_waiting",
             "message": f"有 {math_progress['expired_reclaimable_count']} 个过期租约待回收",
+        })
+    oldest_draft_secs = draft_backlog.get("oldest_actionable_secs")
+    if isinstance(oldest_draft_secs, (int, float)) and oldest_draft_secs >= 3600:
+        oldest_id = draft_backlog.get("oldest_actionable_entry_id") or "-"
+        act_cnt = draft_backlog.get("actionable_count", 0)
+        anomalies.append({
+            "severity": "warn",
+            "code": "draft_backlog_aged",
+            "message": f"待审草稿最久已积压 {int(oldest_draft_secs // 60)} 分钟（{oldest_id}），当前可审 {act_cnt} 条",
         })
     if math_progress["hq_alert_count"] > 0:
         anomalies.append({

@@ -329,7 +329,10 @@ class P1BlackboardTests(GatewayTelemetryCases, ReviewPolicyCases, unittest.TestC
                                           bounty_action=action)
             self.assertEqual(result["trust_state"], "reviewed")
             self.assertIsNone(result["bounty_updated"])
-            self.assertEqual(self.bb.overview()["claimed_bounties"], [current])
+            self.assertEqual(
+                self.bb.overview()["claimed_bounties"],
+                [{**current, "held_minutes": 0, "bound_draft_ids": []}],
+            )
             self.bb.release_bounty(bid, "author", expected_generation=current["claim_generation"])
 
     def test_completion_requires_final_acceptance(self):

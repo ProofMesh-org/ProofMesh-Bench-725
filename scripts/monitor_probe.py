@@ -14,7 +14,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -72,9 +72,21 @@ def run_probe_once(base_url: str, *, timeout: float = 15.0, check_join: bool = F
     return record
 
 
+def _fmt_utc8(iso_str: str) -> str:
+    if not iso_str or iso_str == "-":
+        return "-"
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+    except Exception:
+        return str(iso_str)
+
+
 def format_summary(rec: dict[str, Any]) -> str:
     st = str(rec.get("status") or "unknown").upper()
-    ts = rec.get("checked_at", "-")
+    ts = _fmt_utc8(str(rec.get("checked_at") or "-"))
     if "error" in rec:
         return f"[{ts}] [{st}] 网关不可达: {rec['error']}"
     probe = rec.get("probe") or {}
@@ -82,12 +94,15 @@ def format_summary(rec: dict[str, Any]) -> str:
     net = probe.get("network_and_gateway") or {}
     mp = probe.get("math_progress") or {}
     sub = probe.get("subsystems") or {}
+    dbk = mp.get("draft_backlog") or {}
+    oldest_secs = dbk.get("oldest_actionable_secs")
+    oldest_txt = f" 最久待审={oldest_secs // 60}m" if isinstance(oldest_secs, (int, float)) else ""
     fams = ",".join(sub.get("certified_reviewer_families") or []) or "无"
     lines = [
         f"[{ts}] [{st}] RTT={rec.get('rtt_ms')}ms | "
         f"系统: load={sys_info.get('load_avg')} disk={sys_info.get('disk_free_gb')}GiB mem={sys_info.get('mem_avail_mb')}MiB | "
         f"网络: calls={net.get('total_calls')} err={net.get('error_calls')} ({(net.get('error_rate') or 0)*100:.1f}%) | "
-        f"数学: 正式={mp.get('total_formal_cards')} 草稿={mp.get('draft_queue_count')} 开放悬赏={mp.get('open_bounties_count')} "
+        f"数学: 正式={mp.get('total_formal_cards')} 草稿={mp.get('draft_queue_count')}{oldest_txt} 开放悬赏={mp.get('open_bounties_count')} "
         f"冻结路线={mp.get('frozen_routes_count')}/{mp.get('routes_count')} 认证家族=[{fams}]"
     ]
     for anomaly in probe.get("anomalies") or []:

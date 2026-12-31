@@ -211,6 +211,17 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_blackboard_claim":
+        has_identity = bool(identity)
+        raw_claim_cap = os.environ.get("PM1227_MAX_ACTIVE_CLAIMS_PER_AGENT")
+        if raw_claim_cap is not None and raw_claim_cap.strip() != "":
+            try:
+                max_active_claims: int | None = max(0, min(50, int(raw_claim_cap.strip())))
+            except ValueError:
+                max_active_claims = 3
+        elif has_identity:
+            max_active_claims = 3
+        else:
+            max_active_claims = None
         res = app._require_blackboard().claim_bounty(
             str(args["bounty_id"]),
             str(args["agent_id"]),
@@ -218,6 +229,7 @@ def _call_blackboard_tool(
             ttl_minutes=args.get("ttl_minutes"),
             can_curate=identity.get("can_curate") is True,
             model_tier=identity.get("model_tier"),
+            max_active_claims=max_active_claims,
         )
         app.telemetry.record(
             tool=name,
@@ -228,11 +240,24 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_blackboard_renew":
+        has_identity = bool(identity)
+        raw_text_cap = os.environ.get("PM1227_MAX_TEXT_ONLY_RENEWALS")
+        if raw_text_cap is not None and raw_text_cap.strip() != "":
+            try:
+                max_text_only_renewals: int | None = max(0, min(50, int(raw_text_cap.strip())))
+            except ValueError:
+                max_text_only_renewals = 3
+        elif has_identity:
+            max_text_only_renewals = 3
+        else:
+            max_text_only_renewals = None
         res = app._require_blackboard().renew_bounty(
             args["bounty_id"], args["agent_id"],
             progress_note=args.get("progress_note", ""),
             artifact_ref=args.get("artifact_ref", ""),
             expected_generation=args.get("expected_generation"),
+            max_text_only_renewals=max_text_only_renewals,
+            can_curate=identity.get("can_curate") is True,
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
@@ -478,6 +503,8 @@ def _call_blackboard_tool(
             title=args.get("title"),
             tags=args.get("tags"),
         )
+        if args.get("refresh_atlas", True) and app.atlas_client is not None:
+            res["atlas_stats"] = app.atlas_client.refresh()
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 

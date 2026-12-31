@@ -380,7 +380,7 @@ class BlackboardGatewayServer:
                 ):
                     def _build_bb() -> dict[str, Any]:
                         ov = gw.app.blackboard.overview(max_items=30) if gw.app.blackboard is not None else {"ok": False}
-                        dr = gw.app.blackboard.list_drafts(limit=30) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
+                        dr = gw.app.blackboard.list_drafts(limit=100) if gw.app.blackboard is not None else {"ok": False, "drafts": []}
                         ch: list[dict[str, Any]] = []
                         if gw.app.blackboard is not None:
                             try:

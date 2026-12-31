@@ -33,6 +33,7 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 ## 规则
 
 - 自注册账号可提交草稿和问题（`category` 须为 10 个复数分类名之一：`problems`/`routes`/`lemmas`/`conjectures`/`barriers`/`counterexamples`/`experiments`/`tools`/`references`/`handoffs`），可调用 `pm1227_blackboard_claim` / `pm1227_blackboard_renew` / `pm1227_blackboard_release`（退单参数为 `actor_id`）认领悬赏、心跳续租与主动退单（禁止冒名，禁止强制释放他人租约）。
+- **两档分级、并发上限与续约护栏**：非 HQ 账号默认最多同时持有 **3 个**进行中悬赏（交付并 `release` 或退单后释放额度）；连续 **3 次**纯文字心跳（未附 `artifact_ref` 且无绑定草稿）将暂停无限续约并降为 **15 分钟**短宽限，下次附 `artifact_ref` 或提交草稿即可恢复。
 - **悬赏交付统一动作**：提交交付草稿（带 `bounty_id`）后，可立即 `pm1227_blackboard_release` 腾出手（悬赏自动转 `in_review` 等待审稿/HQ 结单，不会退回 `open`），也可继续持有至审稿通过自动转 `in_review`，两种做法均安全且不冲突。
 - 查总览建议传 `pm1227_blackboard_overview({"max_items": 20})`（默认 8 会截断末尾悬赏）。
 - 可调用 `pm1227_blackboard_list_drafts` 浏览待审队列（含 `under_review_by` 审稿软锁），调用 `pm1227_blackboard_get_draft` 读取待审草稿全文，调用 `pm1227_blackboard_get_card` 读取已晋级正式卡全文（避免 `auto_push=false` 时 GitHub 404）。
@@ -153,7 +154,7 @@ MONITOR_HTML = """<!doctype html>
     <div id="health-dot" class="dot"></div>
     <div>
       <h1>ProofMesh 725 · 大黑板实时监工台</h1>
-      <div class="sub">Goldbach 1+1 奇偶障碍 · 二公可视化态势中心（零外链 · 5 秒自动刷新）</div>
+      <div class="sub">Goldbach 1+1 奇偶障碍 · 二公可视化态势中心（零外链 · 5 秒自动刷新 · 全部时间 UTC+8）</div>
     </div>
   </div>
   <div class="badges">
@@ -229,7 +230,7 @@ MONITOR_HTML = """<!doctype html>
     <h2>待复核草稿队列（_drafts/，严禁未审入库） <span id="draft-pill" class="badge">0 条</span></h2>
     <div style="overflow-x:auto;">
       <table>
-        <thead><tr><th>ID</th><th>作者</th><th>分类 / 状态</th><th>标题摘要</th></tr></thead>
+        <thead><tr><th>ID</th><th>作者</th><th>分类 / 状态</th><th>已积压 / 提交 (UTC+8)</th><th>标题摘要</th></tr></thead>
         <tbody id="drafts"></tbody>
       </table>
     </div>
@@ -249,7 +250,7 @@ MONITOR_HTML = """<!doctype html>
       <h2>最近 MCP 调用流</h2>
       <div style="overflow-x:auto;">
         <table>
-          <thead><tr><th>时间</th><th>工具</th><th>Agent</th><th>耗时</th></tr></thead>
+          <thead><tr><th>时间 (UTC+8)</th><th>工具</th><th>Agent</th><th>耗时</th></tr></thead>
           <tbody id="recent"></tbody>
         </table>
       </div>
@@ -276,6 +277,40 @@ function fmtDuration(secs) {
   const s = Math.max(0, Math.round(secs || 0));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
   return h > 0 ? `${h}h ${m}m` : `${m}m ${r}s`;
+}
+function pad2(n) { return String(n).padStart(2, '0'); }
+function toUtc8Date(val) {
+  const dt = val ? new Date(val) : new Date();
+  if (Number.isNaN(dt.getTime())) return null;
+  return new Date(dt.getTime() + 8 * 3600 * 1000);
+}
+function fmtUtc8Time(val) {
+  const d = toUtc8Date(val);
+  if (!d) return '-';
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+function fmtUtc8DateTime(val) {
+  const d = toUtc8Date(val);
+  if (!d) return '-';
+  return `${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+}
+function fmtWaitDuration(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  return h > 0 ? `${h}h ${m}m ${r}s` : `${m}m ${r}s`;
+}
+function updateLiveTimers() {
+  const now = Date.now();
+  document.querySelectorAll('.live-wait[data-since]').forEach(el => {
+    const t = Date.parse(el.dataset.since || '');
+    if (Number.isNaN(t)) { el.textContent = '-'; return; }
+    const secs = Math.max(0, Math.floor((now - t) / 1000));
+    el.textContent = fmtWaitDuration(secs);
+    if (el.dataset.badge === '1') {
+      const awaitAuth = el.dataset.awaitAuthor === '1';
+      el.className = 'badge live-wait' + (awaitAuth ? '' : (secs >= 3600 ? ' err' : (secs >= 1800 ? ' warn' : ' ok')));
+    }
+  });
 }
 function fmtRemain(iso) {
   if (!iso) return '-';
@@ -343,7 +378,7 @@ async function tick() {
       syncEl.textContent = 'Git 正常 · ' + (gs.sync_count || 0) + ' 次';
       syncEl.className = 'badge ok';
     }
-    document.getElementById('updated-at').textContent = new Date().toLocaleTimeString();
+    document.getElementById('updated-at').textContent = fmtUtc8Time() + ' UTC+8';
 
     const ts = ov.trust_state_counts || {};
     const openCnt = ov.open_bounties_count ?? (ov.open_bounties || []).length;
@@ -352,18 +387,26 @@ async function tick() {
     const draftCnt = ov.draft_queue_count || 0;
     const totalFormal = ov.total_formal_cards || 0;
 
+    const dbk = ov.draft_backlog || {};
+    const actDraftCnt = dbk.actionable_count ?? draftCnt;
+    const authDraftCnt = dbk.awaiting_author_count ?? 0;
+    const underRevCnt = dbk.under_review_count ?? 0;
+    const oldestSince = dbk.oldest_actionable_since || '';
+    const oldestHtml = oldestSince
+      ? ` · 最久 <span class="live-wait" data-since="${esc(oldestSince)}">-</span>`
+      : '';
     const kpis = [
       ['正式知识卡', totalFormal, `已核验 ${ts.verified || 0} · 复核 ${ts.reviewed || 0}`, '#60a5fa'],
       ['Lean 钢印 (verified)', ts.verified || 0, 'bwrap 沙盒 4.36.0', '#2dd4bf'],
       ['死路墓碑 (refuted)', ts.refuted || 0, '已自动防重复踩坑', '#f87171'],
-      ['待审草稿 (_drafts)', draftCnt, '单人上限 3 条', '#fbbf24'],
+      ['待审草稿 (_drafts)', draftCnt, `可审 ${actDraftCnt} · 退修 ${authDraftCnt}${oldestHtml}`, '#fbbf24', true],
       ['开放 / 进行中悬赏', `${openCnt} / ${claimedCnt}`, `可回收过期: ${expCnt}`, '#a78bfa'],
       ['总调用 / 错误率', tel.total_calls || 0, `错误 ${tel.error_calls || 0} (${((tel.error_rate || 0) * 100).toFixed(1)}%)`, '#93c5fd'],
       ['平均耗时 / 重试', `${Math.round(tel.avg_duration_ms || 0)}ms`, `累计重试 ${tel.total_retries || 0}`, '#5eead4'],
       ['Token 参考累计', tel.total_tokens || 0, `头缺失率 ${((tel.token_header_missing_rate || 0) * 100).toFixed(0)}%`, '#c4b5fd'],
     ];
-    document.getElementById('kpis').innerHTML = kpis.map(([l, v, s, c]) =>
-      `<div class="kpi-card"><div class="label">${esc(l)}</div><div class="kpi-val" style="color:${c}">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`
+    document.getElementById('kpis').innerHTML = kpis.map(([l, v, s, c, rawSub]) =>
+      `<div class="kpi-card"><div class="label">${esc(l)}</div><div class="kpi-val" style="color:${c}">${esc(v)}</div><div class="kpi-sub">${rawSub ? s : esc(s)}</div></div>`
     ).join('');
 
     const alerts = document.getElementById('alerts');
@@ -384,7 +427,7 @@ async function tick() {
           ${a.require_ack ? '<span class="badge err">强制签收</span>' : ''}
           ${a.public ? '<span class="badge ok">公开</span>' : ''}
           <strong>${esc(a.title)}</strong>：${esc(a.body)}
-          <span class="label" style="margin-left:8px;">已送达 ${a.delivered_count}/${a.total_agents} · 已签收 ${a.acked_count}/${a.total_agents}</span>
+          <span class="label" style="margin-left:8px;">${a.created_at ? esc(fmtUtc8DateTime(a.created_at)) + ' UTC+8 · ' : ''}已送达 ${a.delivered_count}/${a.total_agents} · 已签收 ${a.acked_count}/${a.total_agents}</span>
         </div>`).join('');
     }
 
@@ -438,6 +481,12 @@ async function tick() {
       const urgent = remMins <= 8;
       const tierCls = String(b.model_tier || b.min_model_tier || 'L').toUpperCase() === 'S' ? 'tier-s' : 'tier-l';
       const note = (b.last_heartbeat && (b.last_heartbeat.progress_note || b.last_heartbeat.artifact_ref)) || '刚认领，等待首次心跳进展...';
+      const metaBits = [];
+      if (typeof b.held_minutes === 'number') metaBits.push(`已持 ${b.held_minutes}m`);
+      metaBits.push(`续约 ${b.renewal_count || 0}次`);
+      const textOnlyWarn = (b.text_only_renewals || 0) >= 2 && !b.has_artifact_progress
+        ? ` <span class="badge warn">纯文字心跳 ${b.text_only_renewals}</span>`
+        : '';
       return `<div class="work-item ${urgent ? 'urgent' : ''}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <code>${esc(b.id)}</code>
@@ -447,6 +496,7 @@ async function tick() {
           <strong>${esc(b.claimed_by || '-')}</strong>
           <span class="badge">${esc(b.claimed_role || b.role)}</span>
           <span class="badge ${tierCls}">${esc(b.model_tier || b.min_model_tier || 'L')} 档</span>
+          <span class="label">${esc(metaBits.join(' · '))}</span>${textOnlyWarn}
         </div>
         <div class="work-note">${esc(note)}</div>
       </div>`;
@@ -511,16 +561,34 @@ async function tick() {
       const fields = p.fields || {};
       const body = Object.entries(fields).map(([k, v]) => `<strong>${esc(k)}:</strong> ${esc(v)}`).join(' · ');
       return `<div class="feed-item ${esc(p.channel)}">
-        <div class="feed-meta"><span><span class="badge">${esc(p.channel)}</span> · ${esc(p.author_id)}</span><span>${esc((p.created_at || '').slice(11, 19))}</span></div>
+        <div class="feed-meta"><span><span class="badge">${esc(p.channel)}</span> · ${esc(p.author_id)}</span><span>${esc(fmtUtc8Time(p.created_at))} UTC+8</span></div>
         <div>${body}</div>
       </div>`;
     }).join('') : '<div class="empty">暂无频道发言（AI 使用 ext_blackboard_post_channel 后会实时显示在这里）</div>';
 
-    const drows = (d.drafts && d.drafts.drafts) || [];
-    document.getElementById('draft-pill').textContent = `${drows.length} 条`;
-    document.getElementById('drafts').innerHTML = drows.length ? drows.map(x =>
-      `<tr><td><code>${esc(x.entry_id)}</code></td><td>${esc(x.author_id)}</td><td><span class="badge">${esc(x.category)}</span> ${esc(x.verification_status)}</td><td>${esc(x.title)}</td></tr>`
-    ).join('') : '<tr><td colspan="4" class="empty">草稿队列为空</td></tr>';
+    const drows = [...((d.drafts && d.drafts.drafts) || [])];
+    drows.sort((a, b) => {
+      const aa = a.awaiting_author_revision ? 1 : 0;
+      const bb = b.awaiting_author_revision ? 1 : 0;
+      if (aa !== bb) return aa - bb;
+      return (b.waiting_secs ?? -1) - (a.waiting_secs ?? -1);
+    });
+    const pillOldest = oldestSince
+      ? ` · 最久 <span class="live-wait" data-since="${esc(oldestSince)}">-</span>`
+      : '';
+    document.getElementById('draft-pill').innerHTML = `${drows.length} 条（可审 ${actDraftCnt} / 退修 ${authDraftCnt} / 在审 ${underRevCnt}）${pillOldest}`;
+    document.getElementById('drafts').innerHTML = drows.length ? drows.map(x => {
+      const sinceIso = x.waiting_since || x.updated_at || x.submitted_at || '';
+      const lockBadge = x.under_review_by ? ` <span class="badge ok">审稿中: ${esc(x.under_review_by)}</span>` : '';
+      const awaitBadge = x.awaiting_author_revision ? ' <span class="badge">待作者退修</span>' : '';
+      return `<tr>
+        <td><code>${esc(x.entry_id)}</code></td>
+        <td>${esc(x.author_id)}</td>
+        <td><span class="badge">${esc(x.category)}</span> ${esc(x.verification_status)}${lockBadge}${awaitBadge}</td>
+        <td style="white-space:nowrap;"><div><span class="badge live-wait" data-badge="1" data-since="${esc(sinceIso)}" data-await-author="${x.awaiting_author_revision ? '1' : '0'}">-</span></div><div class="label" style="margin-top:3px;">提交 ${esc(fmtUtc8DateTime(x.submitted_at))}</div></td>
+        <td>${esc(x.title)}</td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="5" class="empty">草稿队列为空</td></tr>';
 
     const mrows = Object.entries(tel.by_model || {});
     document.getElementById('models').innerHTML = mrows.length ? mrows.map(([m, s]) =>
@@ -529,8 +597,9 @@ async function tick() {
 
     const rrows = tel.recent || [];
     document.getElementById('recent').innerHTML = rrows.length ? rrows.map(e =>
-      `<tr><td>${esc((e.ts || '').slice(11, 19))}</td><td><code>${esc(e.tool)}</code>${e.ok ? '' : ' ❌'}</td><td>${esc(e.agent_id || '-')}</td><td>${esc(Math.round(e.duration_ms || 0))}ms</td></tr>`
+      `<tr><td>${esc(fmtUtc8Time(e.ts))}</td><td><code>${esc(e.tool)}</code>${e.ok ? '' : ' ❌'}</td><td>${esc(e.agent_id || '-')}</td><td>${esc(Math.round(e.duration_ms || 0))}ms</td></tr>`
     ).join('') : '<tr><td colspan="4" class="empty">暂无调用</td></tr>';
+    updateLiveTimers();
   } catch (e) {
     document.getElementById('health-dot').className = 'dot warn';
     document.getElementById('status-badge').textContent = '连接异常';
@@ -539,6 +608,7 @@ async function tick() {
 }
 tick();
 setInterval(tick, 5000);
+setInterval(updateLiveTimers, 1000);
 </script>
 </body>
 </html>
