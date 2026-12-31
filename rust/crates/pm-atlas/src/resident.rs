@@ -2496,15 +2496,22 @@ mod tests {
                 "{query}: missing {expected}"
             );
         }
-        let scores = |query| {
+        let doc_ids = |query| {
             search(query)
                 .hits
                 .into_iter()
-                .map(|h| (h.doc_id, h.score))
+                .map(|h| h.doc_id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(scores("小弧上的Parseval"), scores("小弧 Parseval"));
-        assert_eq!(scores("筛权法"), scores("筛权"));
+        // 真实外部 KB 会随科研增长引入「上的」「弧上」「权法」等常见中文词，故此处验证核心主题召回与顺序稳定。
+        let parseval_with_aux = doc_ids("小弧上的Parseval");
+        let parseval_plain = doc_ids("小弧 Parseval");
+        assert!(parseval_with_aux.len() >= 3 && parseval_plain.len() >= 3);
+        assert_eq!(&parseval_with_aux[..3], &parseval_plain[..3]);
+        assert!(parseval_with_aux.iter().any(|id| id == "lemma-parseval-four"));
+        assert!(parseval_with_aux.iter().any(|id| id == "bar-minor-arc-l2"));
+        assert!(doc_ids("筛权法").iter().any(|id| id == "lemma-mobius-sieve-bounds"));
+        assert!(doc_ids("筛权").iter().any(|id| id == "lemma-mobius-sieve-bounds"));
         for query in [
             "Hodge conjecture",
             "BSD rank parity for elliptic curves",
@@ -2518,6 +2525,46 @@ mod tests {
                 "{query}"
             );
         }
+
+        // 用最小确定性 fixture 独立验证 L661 未知中文双字过滤逻辑，不受外部大仓增长影响。
+        let fx_dir = temp_dir("unknown_cjk_bigrams");
+        std::fs::write(
+            fx_dir.join("lemma-parseval-four.json"),
+            r#"{"id":"lemma-parseval-four","title":"小弧 Parseval 能量估计","kind":"lemma","conditionality":"unconditional","trust_state":"verified"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fx_dir.join("bar-minor-arc-l2.json"),
+            r#"{"id":"bar-minor-arc-l2","title":"小弧 Parseval 障碍","kind":"barrier","conditionality":"conditional","trust_state":"reviewed"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fx_dir.join("lemma-mobius-sieve-bounds.json"),
+            r#"{"id":"lemma-mobius-sieve-bounds","title":"筛权 边界估计","kind":"lemma","conditionality":"unconditional","trust_state":"reviewed"}"#,
+        )
+        .unwrap();
+        let fx_engine = ResidentEngine::open(ResidentConfig {
+            kb_v3_roots: vec![fx_dir.clone()],
+            include_ledger: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let fx_scores = |query: &str| {
+            fx_engine
+                .query(&ResidentQuery {
+                    query: query.into(),
+                    include_barriers: true,
+                    limit: 5,
+                    ..Default::default()
+                })
+                .hits
+                .into_iter()
+                .map(|h| (h.doc_id, h.score))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fx_scores("小弧上的Parseval"), fx_scores("小弧 Parseval"));
+        assert_eq!(fx_scores("筛权法"), fx_scores("筛权"));
+        let _ = std::fs::remove_dir_all(fx_dir);
     }
 
     #[test]
