@@ -60,6 +60,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "_gateway_probe",
         "_gateway_protocol",
         "_gateway_sync",
+        "_risk_audit",
         "handoff",
         "mcp_server",
         "verifier",

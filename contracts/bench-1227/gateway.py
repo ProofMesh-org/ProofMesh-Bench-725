@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # File-path callers may not have added bench-1227 to the module search path.
 _here = str(Path(__file__).resolve().parent)
@@ -41,6 +41,7 @@ try:
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
+    from _risk_audit import scan_kb_risk
     from _gateway_protocol import (
         MAX_MCP_BODY_BYTES, MAX_REGISTER_BODY_BYTES,
         REGISTRATION_GLOBAL_LIMIT, REGISTRATION_GLOBAL_WINDOW_SECS,
@@ -234,6 +235,33 @@ class BlackboardGatewayServer:
                         "agents": gw.auth.list_agents(),
                         "certified_reviewer_families": gw.auth.certified_reviewer_families(),
                     })
+                    return
+
+                if path == "/admin/risk-audit":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate", False):
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    qs = parse_qs(urlparse(self.path).query)
+                    try:
+                        sample_size = int((qs.get("sample_size") or ["10"])[0])
+                    except ValueError:
+                        sample_size = 10
+                    seed_raw = (qs.get("seed") or [None])[0]
+                    seed_val = None
+                    if seed_raw is not None and str(seed_raw).strip() != "":
+                        try:
+                            seed_val = int(seed_raw)
+                        except ValueError:
+                            seed_val = None
+                    report = scan_kb_risk(gw.app.blackboard.root, sample_size=sample_size, seed=seed_val)
+                    self._send_json(200, report)
                     return
 
                 if path == "/join.md":
