@@ -80,6 +80,7 @@ class GatewayAuth:
                 "can_review": can_review,
                 "can_curate": can_curate,
                 "can_revoke": bool(info.get("can_revoke", can_curate)),
+                "can_announce": bool(info.get("can_announce", False)),
                 "self_registered": bool(info.get("self_registered", False)),
                 "scope": raw_scope,
             }
@@ -192,6 +193,7 @@ class GatewayAuth:
                 "can_review": False,
                 "can_curate": False,
                 "can_revoke": False,
+                "can_announce": False,
                 "self_registered": True,
                 "scope": "draft_question",
             }
@@ -314,6 +316,7 @@ class GatewayAuth:
                     "can_review": bool(meta.get("can_review")),
                     "can_curate": bool(meta.get("can_curate")),
                     "can_revoke": bool(meta.get("can_revoke", meta.get("can_curate", False))),
+                    "can_announce": bool(meta.get("can_announce", False)),
                 }
                 for meta in self._tokens.values()
             ]

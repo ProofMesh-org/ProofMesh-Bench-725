@@ -44,7 +44,7 @@ try:
     from _public_board import build_public_board_snapshot
     from _public_board_page import PUBLIC_BOARD_HTML
     from _model_catalog import ModelCatalogError, catalog_payload
-    from _risk_audit import scan_kb_risk
+    from _risk_audit import resolve_risk_item, resolve_risk_items, scan_kb_risk
     from _gateway_protocol import (
         MAX_MCP_BODY_BYTES, MAX_REGISTER_BODY_BYTES,
         REGISTRATION_GLOBAL_LIMIT, REGISTRATION_GLOBAL_WINDOW_SECS,
@@ -57,6 +57,42 @@ try:
 finally:
     sys.path.remove(_here)
     del _here
+
+
+def _inject_announcements_into_response(resp: dict[str, Any], active_anns: list[dict[str, Any]]) -> dict[str, Any]:
+    """在不破坏 `content[0].text` 为合法 JSON 的前提下，将全体公告强插到工具回执顶部。"""
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return resp
+    content = list(result.get("content") or [])
+    banner_lines = [
+        "[GLOBAL ANNOUNCEMENT — 主办方全体公告，请务必阅读并调用 pm1227_ack_announcement 签收]"
+    ]
+    for ann in active_anns:
+        req_tag = " [需签收]" if ann.get("require_ack") else ""
+        banner_lines.append(
+            f"- ({ann.get('severity', 'urgent').upper()}{req_tag}) [{ann.get('id')}] {ann.get('title')}: {ann.get('body')}"
+        )
+    banner_text = "\n".join(banner_lines)
+
+    if content and isinstance(content[0], dict) and content[0].get("type") == "text":
+        raw_text = content[0].get("text")
+        if isinstance(raw_text, str):
+            try:
+                parsed = json.loads(raw_text)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                merged = {
+                    "_global_announcements": active_anns,
+                    "_announcement_notice": "存在未签收的主办方全体公告，请先阅读并调用 pm1227_ack_announcement(announcement_id=\"all\") 签收。",
+                    **parsed,
+                }
+                content[0] = {**content[0], "text": json.dumps(merged, ensure_ascii=False)}
+
+    content.append({"type": "text", "text": banner_text})
+    new_result = dict(result, content=content)
+    return dict(resp, result=new_result)
 
 
 class BlackboardGatewayServer:
@@ -248,6 +284,30 @@ class BlackboardGatewayServer:
                     })
                     return
 
+                if path == "/admin/announcements":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate", False):
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    qs = parse_qs(urlparse(self.path).query)
+                    include_inactive = (qs.get("include_inactive") or ["0"])[0].strip().lower() in {"1", "true", "yes"}
+                    data = gw.app.blackboard.list_announcements(include_inactive=include_inactive)
+                    roster = [a["agent_id"] for a in gw.auth.list_agents()] if gw.auth.enabled else []
+                    for ann in data["announcements"]:
+                        acked_set = set((ann.get("acked_by") or {}).keys())
+                        delivered_set = set((ann.get("delivered_to") or {}).keys())
+                        ann["total_agents"] = len(roster)
+                        ann["pending_ack_agents"] = [aid for aid in roster if aid not in acked_set]
+                        ann["undelivered_agents"] = [aid for aid in roster if aid not in delivered_set]
+                    self._send_json(200, data)
+                    return
+
                 if path == "/admin/risk-audit":
                     identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
                     if identity is None:
@@ -297,6 +357,25 @@ class BlackboardGatewayServer:
                         except Exception:
                             ch = []
                     tel = gw.app.telemetry.summary()
+                    ann_summary: list[dict[str, Any]] = []
+                    if gw.app.blackboard is not None:
+                        try:
+                            total_agents = len(gw.auth.list_agents()) if gw.auth.enabled else 0
+                            for ann in (gw.app.blackboard.list_announcements(include_inactive=False).get("announcements") or [])[:5]:
+                                ann_summary.append({
+                                    "id": ann["id"],
+                                    "title": ann["title"],
+                                    "body": ann["body"],
+                                    "severity": ann["severity"],
+                                    "require_ack": ann["require_ack"],
+                                    "public": ann["public"],
+                                    "delivered_count": ann["delivered_count"],
+                                    "acked_count": ann["acked_count"],
+                                    "total_agents": total_agents,
+                                    "created_at": ann["created_at"],
+                                })
+                        except Exception:
+                            ann_summary = []
                     self._send_json(
                         200,
                         {
@@ -305,6 +384,7 @@ class BlackboardGatewayServer:
                             "overview": ov,
                             "drafts": dr,
                             "channels": ch,
+                            "announcements": ann_summary,
                             "telemetry": tel,
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         },
@@ -382,7 +462,115 @@ class BlackboardGatewayServer:
                     except (RuntimeError, OSError, ValueError):
                         self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
                         return
-                    self._send_json(201, {"ok": True, **result})
+                    payload: dict[str, Any] = {"ok": True, **result}
+                    if gw.app.blackboard is not None:
+                        try:
+                            pending = gw.app.blackboard.pending_announcements_for_agent(agent_id, mark_delivered=True)
+                            if pending["active"]:
+                                payload["_global_announcements"] = pending["active"]
+                        except Exception:
+                            pass
+                    self._send_json(201, payload)
+                    return
+
+                if path == "/admin/announcements":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_announce", False):
+                        self._send_json(403, {"ok": False, "error": "announce_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    action = str(body.get("action") or "publish").strip().lower()
+                    try:
+                        if action == "publish":
+                            res = gw.app.blackboard.publish_announcement(
+                                author_id=identity["agent_id"],
+                                title=str(body.get("title") or ""),
+                                body=str(body.get("body") or ""),
+                                severity=str(body.get("severity") or "urgent"),
+                                require_ack=bool(body.get("require_ack", True)),
+                                public=bool(body.get("public", False)),
+                                expires_minutes=body.get("expires_minutes"),
+                                announcement_id=body.get("announcement_id"),
+                            )
+                            code = 201
+                        elif action in ("deactivate", "activate"):
+                            res = gw.app.blackboard.deactivate_announcement(
+                                announcement_id=str(body.get("announcement_id") or ""),
+                                actor_id=identity["agent_id"],
+                                active=(action == "activate"),
+                            )
+                            code = 200
+                        else:
+                            self._send_json(400, {"ok": False, "error": "invalid_action"})
+                            return
+                    except FileExistsError as exc:
+                        self._send_json(409, {"ok": False, "error": "announcement_exists", "message": str(exc)})
+                        return
+                    except KeyError as exc:
+                        self._send_json(404, {"ok": False, "error": "announcement_not_found", "message": str(exc)})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": "invalid_announcement", "message": str(exc)})
+                        return
+                    gw.app.telemetry.record(
+                        tool=f"admin/announcements:{action}",
+                        ok=True,
+                        duration_ms=(time.perf_counter() - request_started) * 1000,
+                        meta={"agent_id": identity["agent_id"]},
+                    )
+                    self._send_json(code, res)
+                    return
+
+                if path == "/admin/risk-resolve":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if not identity.get("can_curate", False):
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        if isinstance(body.get("items"), list):
+                            res = resolve_risk_items(
+                                gw.app.blackboard.root,
+                                items=body["items"],
+                                actor_id=identity["agent_id"],
+                            )
+                        else:
+                            res = resolve_risk_item(
+                                gw.app.blackboard.root,
+                                target_type=str(body.get("target_type") or ""),
+                                target_id=str(body.get("target_id") or ""),
+                                status=str(body.get("status") or "reviewed_ok"),
+                                note=str(body.get("note") or ""),
+                                actor_id=identity["agent_id"],
+                            )
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": "invalid_risk_resolution", "message": str(exc)})
+                        return
+                    rep = scan_kb_risk(gw.app.blackboard.root, sample_size=10)
+                    res["resolution_summary"] = rep["resolution_summary"]
+                    gw.app.telemetry.record(
+                        tool="admin/risk-resolve",
+                        ok=True,
+                        duration_ms=(time.perf_counter() - request_started) * 1000,
+                        meta={"agent_id": identity["agent_id"]},
+                    )
+                    self._send_json(200, res)
                     return
 
                 if path == "/admin/promote-reviewer":
@@ -538,6 +726,57 @@ class BlackboardGatewayServer:
                         params["arguments"] = bound_args
                         msg = dict(msg, params=params)
 
+                pending_anns: dict[str, list[dict[str, Any]]] = {"active": [], "pending_ack": []}
+                if method == "tools/call" and identity is not None and gw.app.blackboard is not None:
+                    try:
+                        pending_anns = gw.app.blackboard.pending_announcements_for_agent(
+                            identity["agent_id"],
+                            mark_delivered=True,
+                        )
+                    except Exception:
+                        pending_anns = {"active": [], "pending_ack": []}
+                    if pending_anns["active"]:
+                        req_hdr["X-PM1227-Unread-Announcements"] = str(len(pending_anns["active"]))
+                        req_hdr["X-PM1227-Pending-Ack"] = str(len(pending_anns["pending_ack"]))
+                    is_gated_write = tool_name in (_WRITE_TOOLS | {"pm1227_blackboard_review"}) and tool_name not in (
+                        "pm1227_ack_announcement",
+                        "pm1227_hq_announce",
+                    )
+                    if is_gated_write and pending_anns["pending_ack"] and not identity.get("can_announce", False):
+                        gw.app.telemetry.record(
+                            tool=tool_name,
+                            ok=False,
+                            error_category="announcement_ack_required",
+                            meta=meta,
+                            duration_ms=(time.perf_counter() - request_started) * 1000,
+                        )
+                        block_payload = {
+                            "ok": False,
+                            "error": "announcement_ack_required",
+                            "message": (
+                                "存在未签收的主办方紧急全体公告；请先阅读以下全部公告并调用 "
+                                "pm1227_ack_announcement(announcement_id=\"all\") 签收后再执行写操作。"
+                            ),
+                            "_global_announcements": pending_anns["pending_ack"],
+                            "required_action": {
+                                "tool": "pm1227_ack_announcement",
+                                "arguments": {"announcement_id": "all"},
+                            },
+                        }
+                        self._send_json(
+                            200,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": msg.get("id"),
+                                "result": {
+                                    "content": [{"type": "text", "text": json.dumps(block_payload, ensure_ascii=False)}],
+                                    "isError": True,
+                                },
+                            },
+                            extra_headers=req_hdr,
+                        )
+                        return
+
                 if tool_name in _WRITE_TOOLS:
                     with gw.writer_lock:
                         resp = gw.app.handle_jsonrpc(msg, meta=meta)
@@ -555,6 +794,14 @@ class BlackboardGatewayServer:
                         self.send_header(hk, hv)
                     self.end_headers()
                     return
+
+                if (
+                    method == "tools/call"
+                    and tool_name != "pm1227_ack_announcement"
+                    and pending_anns["active"]
+                    and isinstance(resp, dict)
+                ):
+                    resp = _inject_announcements_into_response(resp, pending_anns["active"])
                 self._send_json(200, resp, extra_headers=req_hdr)
 
         class _Server(ThreadingHTTPServer):

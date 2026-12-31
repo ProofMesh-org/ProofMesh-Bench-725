@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import client as pm_bridge
+from _risk_audit import resolve_risk_item, resolve_risk_items, scan_kb_risk
 from handoff import handoff_from_dict, review_pm_handoff
 
 if TYPE_CHECKING:
@@ -395,6 +396,64 @@ def _call_blackboard_tool(
             create=bool(args.get("create", False)),
             clear_alert=bool(args.get("clear_alert", True)),
         )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_announce":
+        bb = app._require_blackboard()
+        if not identity.get("can_announce", False):
+            raise PermissionError("需要主办方全体公告权限 (can_announce)")
+        action = str(args.get("action") or "publish").strip().lower()
+        author_id = str(identity.get("agent_id") or args.get("author_id") or "hq-owner")
+        if action == "publish":
+            res = bb.publish_announcement(
+                author_id=author_id,
+                title=str(args.get("title") or ""),
+                body=str(args.get("body") or ""),
+                severity=str(args.get("severity") or "urgent"),
+                require_ack=bool(args.get("require_ack", True)),
+                public=bool(args.get("public", False)),
+                expires_minutes=args.get("expires_minutes"),
+                announcement_id=args.get("announcement_id"),
+            )
+        elif action in ("deactivate", "activate"):
+            res = bb.deactivate_announcement(
+                announcement_id=str(args.get("announcement_id") or ""),
+                actor_id=author_id,
+                active=(action == "activate"),
+            )
+        else:
+            raise ValueError("action 必须是 publish、deactivate 或 activate")
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_ack_announcement":
+        bb = app._require_blackboard()
+        agent_id = str(identity.get("agent_id") or args.get("agent_id") or "")
+        res = bb.ack_announcement(
+            announcement_id=str(args.get("announcement_id") or ""),
+            agent_id=agent_id,
+            note=str(args.get("note") or ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_risk_resolve":
+        bb = app._require_blackboard()
+        actor_id = str(identity.get("agent_id") or args.get("actor_id") or "")
+        if isinstance(args.get("items"), list):
+            res = resolve_risk_items(bb.root, items=args["items"], actor_id=actor_id)
+        else:
+            res = resolve_risk_item(
+                bb.root,
+                target_type=str(args.get("target_type") or ""),
+                target_id=str(args.get("target_id") or ""),
+                status=str(args.get("status") or "reviewed_ok"),
+                note=str(args.get("note") or ""),
+                actor_id=actor_id,
+            )
+        rep = scan_kb_risk(bb.root, sample_size=10)
+        res["resolution_summary"] = rep["resolution_summary"]
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 

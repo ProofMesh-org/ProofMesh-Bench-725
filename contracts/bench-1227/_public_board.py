@@ -279,11 +279,27 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
 
     active_actors, total_actors = _count_active_actors(gw, now_dt)
     tel_health = gw.app.telemetry.summary(health_only=True) if getattr(gw.app, "telemetry", None) is not None else {}
+    public_anns: list[dict[str, Any]] = []
+    if hasattr(bb, "public_announcements"):
+        try:
+            for ann in bb.public_announcements():
+                public_anns.append(
+                    {
+                        "id": str(ann.get("id") or ""),
+                        "title": _sanitize_public_text(ann.get("title") or "", 140, actor_map=actor_map),
+                        "body": _sanitize_public_text(ann.get("body") or "", 600, actor_map=actor_map),
+                        "severity": str(ann.get("severity") or "urgent"),
+                        "created_at": str(ann.get("created_at") or ""),
+                    }
+                )
+        except Exception:
+            public_anns = []
 
     return {
         "ok": True,
         "updated_at": now_iso,
         "kb_repo_url": bb.github_url,
+        "announcements": public_anns,
         "summary": {
             "total_formal_cards": int(ov.get("total_formal_cards", 0)),
             "verified_count": int(ts_counts.get("verified", 0)),

@@ -397,6 +397,61 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "pm1227_hq_announce",
+        "description": "主办方专属（仅 can_announce=true）：发布、停用或重新启用全体强制公告；require_ack=true 时未签收模型写操作将被拦截。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["publish", "deactivate", "activate"], "default": "publish"},
+                "announcement_id": {"type": "string"},
+                "title": {"type": "string"},
+                "body": {"type": "string"},
+                "severity": {"type": "string", "enum": ["info", "urgent", "critical"], "default": "urgent"},
+                "require_ack": {"type": "boolean", "default": True},
+                "public": {"type": "boolean", "default": False},
+                "expires_minutes": {"type": "integer", "minimum": 1, "maximum": 10080},
+            },
+        },
+    },
+    {
+        "name": "pm1227_ack_announcement",
+        "description": "签收全体公告（可传具体 announcement_id 或 \"all\" 批量签收全部当前生效公告），解除紧急公告写操作门禁。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["announcement_id"],
+            "properties": {
+                "announcement_id": {"type": "string"},
+                "note": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "pm1227_hq_risk_resolve",
+        "description": "指挥部（HQ）专属：对风险扫库发现的高风险正式卡或疑似串通互审对执行结案/复核销号（支持单条或 items 批量）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_type": {"type": "string", "enum": ["card", "collusion_pair"]},
+                "target_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["reviewed_ok", "false_positive", "mitigated", "reopened"], "default": "reviewed_ok"},
+                "note": {"type": "string"},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["target_type", "target_id"],
+                        "properties": {
+                            "target_type": {"type": "string", "enum": ["card", "collusion_pair"]},
+                            "target_id": {"type": "string"},
+                            "status": {"type": "string", "enum": ["reviewed_ok", "false_positive", "mitigated", "reopened"]},
+                            "note": {"type": "string"},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    {
         "name": "pm1227_tools_list",
         "description": "列出独立大仓第三方风格工具注册表（`tools/registry.json`）及 GitHub 源码索引链接。",
         "inputSchema": {

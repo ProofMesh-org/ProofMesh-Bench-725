@@ -33,6 +33,7 @@ _here = str(Path(__file__).resolve().parent)
 if _here not in _sys.path:
     _sys.path.insert(0, _here)
 
+from _blackboard_announcements import _AnnouncementMixin
 from _blackboard_bounties import _BountyMixin
 from _blackboard_drafts import _DraftMixin
 from _blackboard_routes import _RouteMixin
@@ -107,7 +108,7 @@ def _run_three_way_replay(
     )
 
 
-class BlackboardStore(_BountyMixin, _DraftMixin, _RouteMixin):
+class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin):
     """独立知识大仓之上的轻量化大黑板与工具库访问器。"""
 
     def __init__(

@@ -44,6 +44,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "blackboard",
         "calibration",
         "variant_matrix",
+        "_blackboard_announcements",
         "_blackboard_bounties",
         "_blackboard_common",
         "_blackboard_drafts",
