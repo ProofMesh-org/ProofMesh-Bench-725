@@ -41,6 +41,7 @@ try:
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
+    from _model_catalog import ModelCatalogError, catalog_payload
     from _risk_audit import scan_kb_risk
     from _gateway_protocol import (
         MAX_MCP_BODY_BYTES, MAX_REGISTER_BODY_BYTES,
@@ -222,6 +223,10 @@ class BlackboardGatewayServer:
                     self._send_json(200, build_probe_snapshot(gw))
                     return
 
+                if path == "/models":
+                    self._send_json(200, catalog_payload())
+                    return
+
                 if path == "/admin/agents":
                     identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
                     if identity is None:
@@ -321,10 +326,33 @@ class BlackboardGatewayServer:
                     if not _REGISTER_AGENT_RE.fullmatch(agent_id) or any(agent_id.casefold().startswith(p) for p in _RESERVED_AGENT_PREFIXES):
                         self._send_json(400, {"ok": False, "error": "invalid_agent_id"})
                         return
+                    agent_client = body.get("agent_client")
+                    if agent_client is None:
+                        agent_client = body.get("client_tool")
+                    if agent_client is None:
+                        agent_client = body.get("harness")
                     try:
-                        result = gw.auth.register_agent(agent_id, model_id=body.get("model_id"))
+                        result = gw.auth.register_agent(
+                            agent_id,
+                            model_id=body.get("model_id"),
+                            agent_client=agent_client,
+                        )
                     except FileExistsError:
                         self._send_json(409, {"ok": False, "error": "agent_id_collision"})
+                        return
+                    except ModelCatalogError as exc:
+                        cat = catalog_payload()
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "error": exc.code,
+                                "message": str(exc),
+                                "catalog_url": "/models",
+                                "s_tier_models": [m["model_id"] for m in cat["s_tier_models"]],
+                                "allowed_models": [m["model_id"] for m in cat["models"]],
+                            },
+                        )
                         return
                     except (RuntimeError, OSError, ValueError):
                         self._send_json(503, {"ok": False, "error": "token_store_unavailable"})
@@ -372,8 +400,8 @@ class BlackboardGatewayServer:
                     if identity is None:
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
-                    if not identity.get("can_curate", False):
-                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                    if not identity.get("can_revoke", identity.get("can_curate", False)):
+                        self._send_json(403, {"ok": False, "error": "revoke_permission_required"})
                         return
                     body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
                     if body is None:

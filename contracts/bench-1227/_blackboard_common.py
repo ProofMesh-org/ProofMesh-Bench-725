@@ -15,8 +15,13 @@ DEFAULT_KB_GITHUB_URL = "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227"
 DEFAULT_KB_REF = "main"
 DEFAULT_BOUNTY_TTL_MINUTES = 60
 SHORT_BOUNTY_TTL_MINUTES = 30
-VALID_MODEL_TIERS = ("S", "A", "B")
+VALID_MODEL_TIERS = ("S", "A", "B", "L")
 _S_TIER_PATTERNS = (
+    r"(?:^|[-_/:\s])gpt[-_\s]?6\.3[-_\s]?astra(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])gpt[-_\s]?6\.2[-_\s]?(?:sol|astra)(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])gemini[-_\s]?4[-_\s]?(?:neon|carbon|helium)(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])claude[-_\s]?fable[-_\s]?5[.\-]2(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])claude[-_\s]?opus[-_\s]?5[.\-][56](?:$|[-_.\da-z\s])",
     r"(?:^|[-_/:])opus(?:$|[-_.\d])",
     r"(?:^|[-_/:])gpt[-_]?5(?:$|[-_.\da-z])",
     r"(?:^|[-_/:])o[134](?:$|[-_.\d])",
@@ -303,7 +308,7 @@ def _tier_max_overrides() -> dict[str, int]:
             continue
         k, v = part.split("=", 1)
         tk = k.strip().upper()
-        if tk not in ("A", "B"):
+        if tk not in ("A", "B", "L"):
             continue
         try:
             out[tk] = max(30, min(int(v.strip()), 10080))
@@ -323,9 +328,10 @@ def _max_lease_minutes(bounty: dict[str, Any], model_tier: str, ttl: int) -> int
         if not short and "A" in overrides:
             return max(overrides["A"], ttl)
         return max(120, 3 * ttl) if short else max(240, ttl)
-    # B 级（默认/轻量/未认证声明）
-    if not short and "B" in overrides:
-        return max(overrides["B"], ttl)
+    # B / L 级（低级/其他/未认证声明）
+    override_key = "L" if tier == "L" and "L" in overrides else "B"
+    if not short and override_key in overrides:
+        return max(overrides[override_key], ttl)
     return max(90, 3 * ttl) if short else max(120, 2 * ttl)
 
 

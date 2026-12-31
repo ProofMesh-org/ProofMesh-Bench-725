@@ -100,12 +100,22 @@ class _BountyMixin:
                 raise RuntimeError(
                     f"悬赏 {bid} 已被认领或关闭（status={target.get('status')}, claimed_by={target.get('claimed_by')}）"
                 )
+            norm_tier = _resolve_model_tier(explicit_tier=model_tier)
+            req_tier = str(target.get("min_model_tier") or "L").strip().upper()
+            if req_tier == "S" and not can_curate and norm_tier != "S":
+                if reaped:
+                    doc["updated_at"] = _format_iso(now_dt)
+                    doc["bounties"] = bounties
+                    _atomic_write_json(bp, doc)
+                raise PermissionError(
+                    f"悬赏 {bid} 要求 S 级高级模型（min_model_tier=S），当前账号档位为 {norm_tier}；"
+                    "低级/其他模型请认领 min_model_tier=L 的低错风险标准化任务"
+                )
             now_str = _format_iso(now_dt)
             tier = _lease_minutes(target)
             ttl = _lease_minutes(target, ttl_minutes) if ttl_minutes is not None else tier
             if not can_curate:
                 ttl = min(ttl, tier)
-            norm_tier = _resolve_model_tier(explicit_tier=model_tier)
             max_mins = _max_lease_minutes(target, norm_tier, ttl)
             target["claim_generation"] = target.get("claim_generation", 0) + 1
             target["model_tier"] = norm_tier
@@ -284,12 +294,16 @@ class _BountyMixin:
                     priority = str(item.get("priority") or "P1").strip().upper()
                     if priority not in VALID_PRIORITIES:
                         raise ValueError(f"悬赏 {bid} 优先级非法：{priority!r}，可选 {VALID_PRIORITIES}")
+                    min_model_tier = str(item.get("min_model_tier") or "L").strip().upper()
+                    if min_model_tier not in ("S", "L"):
+                        raise ValueError(f"悬赏 {bid} min_model_tier 非法：{min_model_tier!r}，仅允许 'S' 或 'L'")
                     bounties.append(
                         {
                             "id": bid,
                             "title": title[:160],
                             "role": role,
                             "task_type": _task_type(item),
+                            "min_model_tier": min_model_tier,
                             "requires_double_review": _requires_double_review(item),
                             "claim_generation": 0,
                             "bounty_revision": 1,
@@ -329,11 +343,11 @@ class _BountyMixin:
                 return "\n".join(lines)
 
             b_rows = [
-                f"| `{b.get('id')}` | `{b.get('role')}` | {b.get('priority', '-')} | {b.get('title', '')} | {b.get('claimed_by') or '待认领'} |"
+                f"| `{b.get('id')}` | `{b.get('role')}` | `{str(b.get('min_model_tier') or 'L').upper()}` | {b.get('priority', '-')} | {b.get('title', '')} | {b.get('claimed_by') or '待认领'} |"
                 for b in bounties
                 if b.get("status") in ("open", "claimed")
             ]
-            bounty_table = "\n".join(b_rows) if b_rows else "| （暂无开放悬赏） | - | - | - | - |"
+            bounty_table = "\n".join(b_rows) if b_rows else "| （暂无开放悬赏） | - | - | - | - | - |"
             note_line = f"\n- **本轮修剪备注**：{note.strip()}" if note.strip() else ""
 
             md = (
@@ -346,8 +360,8 @@ class _BountyMixin:
                 f"- **轻量主持人（编辑部）协议**：[`blackboard/MODERATOR_PROTOCOL.md`]({self.github_blob('blackboard/MODERATOR_PROTOCOL.md')})\n\n"
                 "---\n\n"
                 "## 一、悬赏看板（Open / Claimed Bounties）\n\n"
-                "| ID | 生态位 | 优先级 | 任务摘要 | 认领人 |\n"
-                "| --- | --- | --- | --- | --- |\n"
+                "| ID | 生态位 | 最低档位 | 优先级 | 任务摘要 | 认领人 |\n"
+                "| --- | --- | --- | --- | --- | --- |\n"
                 f"{bounty_table}\n\n"
                 "机读表："
                 f"[`blackboard/bounties.json`]({self.github_blob('blackboard/bounties.json')})\n\n"

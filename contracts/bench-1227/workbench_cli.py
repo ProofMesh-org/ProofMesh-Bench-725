@@ -181,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gw.add_argument("--git-interval", type=float, default=30.0)
     p_gw.add_argument("--public-url", default="", help="公开 HTTPS 反代域名（用于 GET /join.md）")
     p_gw.add_argument("--double-review", action="store_true", help="强制开启跨家族双审模式（默认单人非作者审核）")
+    p_gw.add_argument("--freeform-models", action="store_true", help="关闭严格 PM 模型目录选择（默认强制从 GET /models 选择）")
 
     args = parser.parse_args(argv)
 
@@ -326,6 +327,11 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["PM1227_SINGLE_REVIEW_MODE"] = "0"
         elif "PM1227_SINGLE_REVIEW_MODE" not in os.environ:
             os.environ["PM1227_SINGLE_REVIEW_MODE"] = "1"
+        if args.freeform_models:
+            os.environ["PM1227_STRICT_MODEL_CATALOG"] = "0"
+        elif "PM1227_STRICT_MODEL_CATALOG" not in os.environ:
+            os.environ["PM1227_STRICT_MODEL_CATALOG"] = "1"
+        strict_model_catalog = os.environ.get("PM1227_STRICT_MODEL_CATALOG", "").strip().lower() in {"1", "true", "yes"}
         review_mode = "double" if os.environ.get("PM1227_SINGLE_REVIEW_MODE", "").strip().lower() not in {"1", "true", "yes"} else "single"
         app = build_app_from_env()
         auth = GatewayAuth.from_json_file(args.tokens_file) if args.tokens_file else GatewayAuth()
@@ -355,6 +361,8 @@ def main(argv: list[str] | None = None) -> int:
             "channel_plugin_loaded": app.extension_registry.has_tool("ext_blackboard_post_channel"),
             "certified_reviewer_families": auth.certified_reviewer_families(),
             "review_mode": review_mode,
+            "strict_model_catalog": strict_model_catalog,
+            "models_endpoint": "/models",
             "git_sync": bool(gw.git_sync),
             "registration_enabled": bool(gw.registration_passkey and auth.token_file is not None),
             "public_base_url": gw.public_base_url,
