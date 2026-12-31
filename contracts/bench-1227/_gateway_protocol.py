@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -44,6 +45,8 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_route_explore_leave",
     "pm1227_blackboard_list_drafts",
     "pm1227_blackboard_get_draft",
+    "pm1227_blackboard_get_card",
+    "pm1227_blackboard_withdraw_draft",
     "pm1227_tools_list",
     "pm1227_extensions_list",
     "pm1227_blackboard_post",
@@ -51,7 +54,11 @@ _DRAFT_QUESTION_TOOLS = frozenset({
 })
 _SCOPED_TOOLS = {
     "draft_question": _DRAFT_QUESTION_TOOLS,
-    "reviewer": _DRAFT_QUESTION_TOOLS | {"pm1227_blackboard_review"},
+    "reviewer": _DRAFT_QUESTION_TOOLS | {
+        "pm1227_blackboard_review",
+        "pm1227_blackboard_claim_review",
+        "pm1227_lean_verify",
+    },
 }
 _WRITE_TOOLS = frozenset(
     {
@@ -60,6 +67,8 @@ _WRITE_TOOLS = frozenset(
         "pm1227_blackboard_release",
         "pm1227_blackboard_renew",
         "pm1227_blackboard_post",
+        "pm1227_blackboard_withdraw_draft",
+        "pm1227_blackboard_claim_review",
         "pm1227_blackboard_curate",
         "pm1227_route_advise",
         "pm1227_route_propose",
@@ -220,9 +229,28 @@ def _check_and_bind_identity(
         args["author_id"] = agent_id
         return args, None
 
+    if tool_name == "pm1227_blackboard_withdraw_draft":
+        supplied = str(args.get("actor_id") or "").strip()
+        if supplied and supplied != agent_id and not can_curate:
+            return args, f"禁止冒名撤回他人草稿（令牌归属 {agent_id}）"
+        args["actor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_blackboard_claim_review":
+        if not (can_review or can_curate):
+            return args, "pm1227_blackboard_claim_review 需要复核或指挥部权限 (can_review / can_curate)"
+        supplied = str(args.get("reviewer_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名登记审稿软锁（令牌归属 {agent_id}）"
+        args["reviewer_id"] = agent_id
+        return args, None
+
     if tool_name == "pm1227_blackboard_review":
         if not can_review:
             return args, "当前令牌无复核权限 (can_review=false)"
+        bounty_action_hq_only = os.environ.get("PM1227_BOUNTY_ACTION_HQ_ONLY", "").strip().lower() in {"1", "true", "yes"}
+        if bounty_action_hq_only and args.get("bounty_action") is not None and str(args.get("bounty_action")).strip() and not can_curate:
+            return args, "仅指挥部 (can_curate) 允许通过 bounty_action 结单或重开悬赏；普通持证审稿员请省略 bounty_action，专注卡片本身复核"
         supplied = str(args.get("reviewer_id") or "").strip()
         if supplied and supplied != agent_id:
             return args, f"禁止冒名复核（令牌归属 {agent_id}）"

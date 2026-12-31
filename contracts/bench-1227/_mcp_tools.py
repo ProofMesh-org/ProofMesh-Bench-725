@@ -258,6 +258,31 @@ def _call_blackboard_tool(
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
+    if name == "pm1227_blackboard_get_card":
+        res = app._require_blackboard().get_card(str(args["entry_id"]))
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_withdraw_draft":
+        res = app._require_blackboard().withdraw_draft(
+            str(args["entry_id"]),
+            str(args.get("actor_id") or identity.get("agent_id") or ""),
+            reason=str(args.get("reason") or ""),
+            can_curate=identity.get("can_curate") is True,
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_claim_review":
+        res = app._require_blackboard().claim_draft_review(
+            str(args["entry_id"]),
+            str(args.get("reviewer_id") or identity.get("agent_id") or ""),
+            ttl_minutes=int(args.get("ttl_minutes", 15)),
+            note=str(args.get("note") or ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
     if name == "pm1227_blackboard_review":
         bb = app._require_blackboard()
         has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
@@ -284,6 +309,7 @@ def _call_blackboard_tool(
                 core_route=args.get("core_route", False),
                 counterexample_ref=args.get("counterexample_ref"),
                 lemma_gap=args.get("lemma_gap"),
+                allow_post_promotion_append=bool(args.get("allow_post_promotion_append", False)),
             )
         if args.get("refresh_atlas", True) and res.get("trust_state") != "draft" and app.atlas_client is not None:
             res["atlas_stats"] = app.atlas_client.refresh()
@@ -333,6 +359,7 @@ def _call_blackboard_tool(
             max_pending_drafts=max_pending_drafts,
             require_evidence=require_evidence,
             can_curate=can_curate,
+            revises=args.get("revises"),
         )
         app.telemetry.record(
             tool=name,
@@ -354,7 +381,7 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_routes_overview":
-        res = app._require_blackboard().routes_overview()
+        res = app._require_blackboard().routes_overview(agent_id=identity.get("agent_id"))
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
