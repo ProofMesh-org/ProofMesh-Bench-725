@@ -228,9 +228,9 @@ class _BountyMixin:
                     f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
                 )
             now_str = self._now_iso()
-            # F-010: 若当前作者已提交绑定本悬赏且非 needs_revision 的在审交付稿，退单时转入 in_review 防他人误重领。
+            # F-010: 对正式代次租约（claim_generation > 0），若当前作者已提交绑定本悬赏且非 needs_revision 的在审交付稿，退单时转入 in_review 防他人误重领。
             pending_delivery_ids: list[str] = []
-            if not force:
+            if not force and int(target.get("claim_generation", 0)) > 0:
                 drafts_dir = self._drafts_dir()
                 if drafts_dir.is_dir():
                     for p in sorted(drafts_dir.glob("*.json")):

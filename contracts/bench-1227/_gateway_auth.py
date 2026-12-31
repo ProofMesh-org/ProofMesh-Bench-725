@@ -74,6 +74,7 @@ class GatewayAuth:
                 "agent_id": agent_id,
                 "model_id": info.get("model_id"),
                 "declared_model_id": info.get("declared_model_id"),
+                "declared_model_family": info.get("declared_model_family"),
                 "agent_client": agent_client,
                 "model_family": provisioned_family(info),
                 "model_tier": _resolve_model_tier(info.get("model_id"), info.get("model_tier")),
