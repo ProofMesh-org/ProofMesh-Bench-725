@@ -224,7 +224,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_release",
-        "description": "认领者主动退单或编辑部强制释放悬赏，使其恢复为 open 状态。",
+        "description": "认领者主动退单或编辑部强制释放悬赏：未交付（或编辑部强制释放）时恢复 open；若已提交绑定本悬赏的在审交付稿，退单时自动转入 in_review 等待复核，不会退回 open。",
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "actor_id"],
