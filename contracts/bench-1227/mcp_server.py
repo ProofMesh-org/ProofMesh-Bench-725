@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1227 数学研究台（V3.0）轻量化 MCP Server（stdio JSON-RPC 2.0）。
 
-暴露 25 个核心工具，另有 2 个仅限网关鉴权的校准工具，并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
+暴露 37 个核心工具，另有 2 个仅限网关鉴权的校准工具，并支持按需动态挂载 `ext_*` 拓展工具，零重型决策引擎依赖：
 1.  `pm1227_atlas_query`       — Rust 常驻倒排检索（四态可信度 + 条件强隔离 + 失活标记）
 2.  `pm1227_atlas_refresh`     — 增量刷新 `kb/v3/` 与 Lean 语料（忽略 `_drafts/`）
 3.  `pm1227_pm_list_work`      — 读取 ProofMesh `/api/v4/projects/{p}/work`
@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import math
 import stat
@@ -212,7 +213,17 @@ class Research1227App:
                 return result
 
             if name == "pm1227_lean_verify":
-                timeout_secs = float(args.get("timeout_secs", DEFAULT_LEAN_TIMEOUT_SECS))
+                if os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}:
+                    res = {"ok": False, "status": "rejected", "reason": "lean_verify_disabled"}
+                    self.telemetry.record(
+                        tool=name,
+                        ok=False,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        error_category="lean_verify_disabled",
+                        meta=meta,
+                    )
+                    return _mcp_tool_result(res, is_error=True)
+                timeout_secs = float(args["timeout_secs"]) if args.get("timeout_secs") is not None else None
                 with self._lean_semaphore:
                     if args.get("removed_source") is not None:
                         res = three_way_replay(
@@ -262,6 +273,19 @@ class Research1227App:
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
+            known_names = sorted(
+                {s["name"] for s in TOOL_SPECS}
+                | ({s["name"] for s in _CALIBRATION_SPECS} if (meta or {}).get("calibrate") else set())
+                | {s["name"] for s in self.extension_registry.tool_specs()}
+            )
+            suggestions: list[str] = []
+            for prefixed in (f"pm1227_{name}", f"ext_{name}"):
+                if prefixed in known_names and prefixed not in suggestions:
+                    suggestions.append(prefixed)
+            for cand in difflib.get_close_matches(name, known_names, n=3, cutoff=0.45):
+                if cand not in suggestions:
+                    suggestions.append(cand)
+            suggestions = suggestions[:3]
             self.telemetry.record(
                 tool=name,
                 ok=False,
@@ -270,7 +294,15 @@ class Research1227App:
                 error_message=f"未知工具：{name}",
                 meta=meta,
             )
-            return _mcp_tool_result({"ok": False, "error": f"unknown_tool:{name}"}, is_error=True)
+            return _mcp_tool_result(
+                {
+                    "ok": False,
+                    "error": f"unknown_tool:{name}",
+                    "message": f"未知工具：{name}",
+                    "suggestions": suggestions,
+                },
+                is_error=True,
+            )
 
         except pm_bridge.BridgeError as exc:
             self.telemetry.record(

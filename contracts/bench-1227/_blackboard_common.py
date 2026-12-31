@@ -15,8 +15,13 @@ DEFAULT_KB_GITHUB_URL = "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227"
 DEFAULT_KB_REF = "main"
 DEFAULT_BOUNTY_TTL_MINUTES = 60
 SHORT_BOUNTY_TTL_MINUTES = 30
-VALID_MODEL_TIERS = ("S", "A", "B")
+VALID_MODEL_TIERS = ("S", "A", "B", "L")
 _S_TIER_PATTERNS = (
+    r"(?:^|[-_/:\s])gpt[-_\s]?6\.3[-_\s]?astra(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])gpt[-_\s]?6\.2[-_\s]?(?:sol|astra)(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])gemini[-_\s]?4[-_\s]?(?:neon|carbon|helium)(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])claude[-_\s]?fable[-_\s]?5[.\-]2(?:$|[-_.\da-z\s])",
+    r"(?:^|[-_/:\s])claude[-_\s]?opus[-_\s]?5[.\-][56](?:$|[-_.\da-z\s])",
     r"(?:^|[-_/:])opus(?:$|[-_.\d])",
     r"(?:^|[-_/:])gpt[-_]?5(?:$|[-_.\da-z])",
     r"(?:^|[-_/:])o[134](?:$|[-_.\d])",
@@ -213,8 +218,17 @@ def _is_core(doc: dict[str, Any]) -> bool:
     return bool(doc.get("core_route")) or any(str(tag).strip().casefold() in {"core", "analytic"} for tag in tags)
 
 
+def _is_single_review_mode() -> bool:
+    """单人非作者审核模式开关（网关默认开启；旧双审单测未设环境变量时保持兼容）。"""
+    return os.environ.get("PM1227_SINGLE_REVIEW_MODE", "").strip().lower() in {"1", "true", "yes"}
+
+
 def _review_gate(doc: dict[str, Any], record: dict[str, Any]) -> str | None:
-    """在写入前判定是否留在草稿队列。异源分歧交由 HQ，后续投票不能覆盖。"""
+    """在写入前判定是否留在草稿队列。单审模式下不强制跨品牌第二审。"""
+    if _is_single_review_mode():
+        if record["decision"] == "needs_revision":
+            return "needs_revision"
+        return None
     history = doc.get("review_history") or []
     core = _is_core(doc) or doc.get("verification_status") in ("needs_second_review", "disputed")
     family = _verified_family(record)
@@ -262,6 +276,8 @@ def _task_type(bounty: dict[str, Any]) -> str:
 
 
 def _requires_double_review(bounty: dict[str, Any]) -> bool:
+    if _is_single_review_mode():
+        return False
     return _task_type(bounty) == "analytic" or _is_core(bounty) or bool(bounty.get("requires_double_review"))
 
 
@@ -292,7 +308,7 @@ def _tier_max_overrides() -> dict[str, int]:
             continue
         k, v = part.split("=", 1)
         tk = k.strip().upper()
-        if tk not in ("A", "B"):
+        if tk not in ("A", "B", "L"):
             continue
         try:
             out[tk] = max(30, min(int(v.strip()), 10080))
@@ -312,9 +328,10 @@ def _max_lease_minutes(bounty: dict[str, Any], model_tier: str, ttl: int) -> int
         if not short and "A" in overrides:
             return max(overrides["A"], ttl)
         return max(120, 3 * ttl) if short else max(240, ttl)
-    # B 级（默认/轻量/未认证声明）
-    if not short and "B" in overrides:
-        return max(overrides["B"], ttl)
+    # B / L 级（低级/其他/未认证声明）
+    override_key = "L" if tier == "L" and "L" in overrides else "B"
+    if not short and override_key in overrides:
+        return max(overrides[override_key], ttl)
     return max(90, 3 * ttl) if short else max(120, 2 * ttl)
 
 

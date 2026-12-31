@@ -102,6 +102,7 @@ class T07NonBlockingAndTelemetryTests(unittest.TestCase):
                             "arguments": {
                                 "entry_id": "fast-post", "category": "handoffs", "author_id": "carol",
                                 "goal": "Fast goal", "findings": "Quick note", "barriers": "None",
+                                "evidence": ["smoke:fast-post"],
                             },
                         },
                     },

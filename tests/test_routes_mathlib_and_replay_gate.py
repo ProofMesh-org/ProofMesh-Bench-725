@@ -109,6 +109,87 @@ class RoutesBoardAndSyncTests(unittest.TestCase):
             self.assertEqual(rt["tier"], "D")
             self.assertFalse(rt["needs_hq_review"])
 
+    def test_member_route_propose_gate_cap_and_hq_adjudication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _make_kb_repo(Path(td) / "kb")
+            bb = BlackboardStore(repo)
+            app = Research1227App(blackboard=bb, telemetry_path=Path(td) / "tel.jsonl")
+            auth = GatewayAuth({
+                "hq": {"agent_id": "hq-1", "can_curate": True, "can_review": True},
+                "l-basic": {"agent_id": "low-basic", "model_tier": "L", "can_review": False, "scope": "draft_question"},
+                "s-node": {"agent_id": "high-s", "model_tier": "S", "can_review": False, "scope": "draft_question"},
+                "l-rev": {"agent_id": "low-rev", "model_tier": "L", "can_review": True, "scope": "reviewer"},
+            })
+            gw = BlackboardGatewayServer(app, port=0, auth=auth)
+            gw.start_background()
+            self.addCleanup(gw.shutdown)
+            host, port = gw.server_address
+            base = f"http://{host}:{port}"
+
+            def call(tok: str, tool: str, args: dict):
+                return _http_json(
+                    f"{base}/mcp", method="POST",
+                    headers={"Authorization": f"Bearer {tok}"},
+                    body={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+                )
+
+            # 1. L 级未考证节点无权新建路线提案 -> 403
+            st, _ = call("l-basic", "pm1227_route_propose", {
+                "route_id": "route-prop-deny", "agent_id": "low-basic",
+                "title": "Blocked", "summary": "s", "rationale": "r",
+            })
+            self.assertEqual(st, 403)
+
+            # 2. 冒名提案 -> 403
+            st, _ = call("s-node", "pm1227_route_propose", {
+                "route_id": "route-prop-spoof", "agent_id": "hq-1",
+                "title": "Spoof", "summary": "s", "rationale": "r",
+            })
+            self.assertEqual(st, 403)
+
+            # 3. S 级可连续提案 2 条，均强制初始 40 分 C 级 + 待 HQ 复审
+            for idx in (1, 2):
+                st, pay = call("s-node", "pm1227_route_propose", {
+                    "route_id": f"route-prop-{idx}", "agent_id": "high-s",
+                    "title": f"新路线 {idx}", "summary": "从黑板讨论挖掘", "rationale": "可验证的新切口",
+                })
+                self.assertEqual(st, 200)
+                self.assertFalse(pay["result"].get("isError", False))
+                rt = json.loads(pay["result"]["content"][0]["text"])["route"]
+                self.assertEqual(rt["weight"], 40)
+                self.assertEqual(rt["tier"], "C")
+                self.assertEqual(rt["status"], "active")
+                self.assertTrue(rt["needs_hq_review"])
+                self.assertEqual(rt["proposed_by"], "high-s")
+
+            # 4. 第 3 条触发单人 2 条上限
+            st, pay = call("s-node", "pm1227_route_propose", {
+                "route_id": "route-prop-3", "agent_id": "high-s",
+                "title": "超限路线", "summary": "s", "rationale": "r",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(pay["result"]["isError"])
+            self.assertIn("上限", pay["result"]["content"][0]["text"])
+
+            # 5. 持证 L 级审稿员也可新建提案
+            st, pay = call("l-rev", "pm1227_route_propose", {
+                "route_id": "route-prop-rev", "agent_id": "low-rev",
+                "title": "持证成员路线", "summary": "s", "rationale": "r",
+            })
+            self.assertEqual(st, 200)
+            self.assertFalse(pay["result"].get("isError", False))
+
+            # 6. HQ 调权升格并清除预警后生效
+            st, pay = call("hq", "pm1227_hq_route_decide", {
+                "route_id": "route-prop-1", "editor_id": "hq-1",
+                "weight": 80, "status": "active", "note": "HQ 认可升 A 级",
+            })
+            self.assertEqual(st, 200)
+            rt = json.loads(pay["result"]["content"][0]["text"])["route"]
+            self.assertEqual(rt["weight"], 80)
+            self.assertEqual(rt["tier"], "A")
+            self.assertFalse(rt["needs_hq_review"])
+
     def test_curate_syncs_channel_summary_to_board_json_in_whitelist(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             work = Path(td) / "work"

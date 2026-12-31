@@ -280,14 +280,15 @@ def promote_draft_to_kb_v3(
             ):
                 raise ValueError("Lean artifact is not bound to this offline draft")
             target_stmt = draft.get("target_statement")
-            result = verify_lean_source(
-                raw.decode("utf-8"),
-                declaration=declaration,
-                expected_type=target_stmt.strip() if isinstance(target_stmt, str) and target_stmt.strip() else None,
-                command=lean_command,
-            )
-            result.pop("command", None)
-            kernel = dict(result, source_sha256=sha, source_path=path)
+            if isinstance(target_stmt, str) and target_stmt.strip():
+                result = verify_lean_source(
+                    raw.decode("utf-8"), declaration=declaration,
+                    expected_type=target_stmt, command=lean_command,
+                )
+                result.pop("command", None)
+                kernel = dict(result, source_sha256=sha, source_path=path, target_statement=target_stmt)
+                if not _is_valid_lean_verified_receipt(kernel) or result.get("expected_type") != target_stmt:
+                    raise ValueError(f"Lean target verification failed: {result.get('reason') or 'target not matched'}")
         doc = _review_document(draft, decision, reviewer_id, author_id, review_note, statement_false, kernel)
         if review_receipt is not None:
             bound = draft.get("pm_delivery_receipt")
@@ -402,6 +403,7 @@ def handoff_from_dict(data: dict[str, Any], *, allow_trusted_state: bool = False
         verification_status = "unverified"
     return ResearchHandoff(
         goal=str(data.get("goal", "")),
+        target_statement=data.get("target_statement"),
         findings=str(data.get("findings", "")),
         assumptions=list(data.get("assumptions") or []),
         evidence=list(data.get("evidence") or []),

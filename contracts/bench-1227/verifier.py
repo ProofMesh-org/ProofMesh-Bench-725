@@ -62,9 +62,29 @@ _NAMESPACE = re.compile(rf"^\s*namespace\s+({_LEAN_NAME.pattern})\s*$")
 _SECTION = re.compile(rf"^\s*(?:noncomputable\s+)?section(?:\s+({_LEAN_NAME.pattern}))?\s*$")
 _END = re.compile(rf"^\s*end(?:\s+({_LEAN_NAME.pattern}))?\s*$")
 _PRINT_AXIOMS = re.compile(rf"^[ \t]*#print[ \t]+axioms[ \t]+{_LEAN_NAME.pattern}[ \t]*(?=\r?$)", re.M)
-_UNSAFE = re.compile(r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|native_decide|run_cmd|"
-                     r"run_tac|elab|elab_rules|macro|macro_rules|syntax|unsafe|initialize|builtin_initialize|"
-                     r"implemented_by|m4KernelWitness)\b|#(?:eval|exit|run|guard_msgs)\b")
+_UNSAFE = re.compile(
+    r"\b(?:axiom|constant|opaque|partial|sorry|admit|sorryAx|native_decide|run_cmd|"
+    r"run_tac|run_meta|run_elab|by_elab|term_elab|command_elab|tactic_elab|attr_elab|"
+    r"elab|elab_rules|elab_as_elim|macro|macro_rules|macro_expander|deriving_handler|"
+    r"syntax|unsafe|initialize|builtin_initialize|builtin_init|implemented_by|"
+    r"addDecl|addAndCompile|enableInitializersExecution|unsafeBaseIO|importModules|"
+    r"skipKernelTC|m4KernelWitness)\b"
+    r"|#(?:eval|exit|run|guard_msgs|reduce|check_failure)\b"
+    r"|\bset_option\s+debug(?:\.[A-Za-z0-9_']+)*\b"
+    r"|@\[[^\]]*\b(?:command_elab|term_elab|tactic|macro|macro_expander|init|builtin_init|"
+    r"elab|implemented_by|extern|export|csimp|unsafe)\b[^\]]*\]"
+)
+_IMPORT_LINE = re.compile(r"^\s*((?:(?:public|private|meta)\s+)*)import\s+(.+?)\s*$", re.M)
+_FORBIDDEN_IMPORT_PREFIXES = (
+    "Lean",
+    "Lake",
+    "LeanElab",
+    "Init.System",
+    "Std.Internal.IO",
+)
+_FORBIDDEN_IMPORT_SEGMENTS = frozenset({"IO", "FFI", "FilePath", "Process"})
+_DEFAULT_ALLOWED_IMPORT_PREFIXES = ("Init", "Std")
+_BWRAP_PROBE_CACHE: dict[str, bool] = {}
 _PLACEHOLDER = re.compile(r"\b(?:sorry|sorryAx|admit)\b")
 _RAW = re.compile(r"(?<![\w'])r(#*)\"")
 _CHAR = re.compile(r"(?<![\w'])'(?:\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|.)|[^'\\\n])'")
@@ -151,11 +171,137 @@ def _strip_comments_and_strings(source: str) -> str:
     return "".join(masked)
 
 
-def _prohibited(source: str) -> bool:
+def _allowed_import_prefixes() -> tuple[str, ...]:
+    prefixes = list(_DEFAULT_ALLOWED_IMPORT_PREFIXES)
+    raw = os.environ.get("PM1227_LEAN_ALLOWED_IMPORTS", "").strip()
+    if raw:
+        for item in raw.split(","):
+            tok = item.strip()
+            if tok and tok not in prefixes:
+                prefixes.append(tok)
+    if os.environ.get("PM1227_LEAN_PROJECT_DIR", "").strip():
+        for extra in ("Mathlib", "Batteries", "Aesop"):
+            if extra not in prefixes:
+                prefixes.append(extra)
+    return tuple(prefixes)
+
+
+def _matches_prefix(mod: str, prefix: str) -> bool:
+    return mod == prefix or mod.startswith(prefix + ".")
+
+
+def _check_imports(stripped: str) -> str | None:
+    """严格 import 白名单校验；永久拦截 Lean/Lake/IO 等内部模块与 meta import。"""
+    allowed = _allowed_import_prefixes()
+    for match in _IMPORT_LINE.finditer(stripped):
+        modifiers = match.group(1) or ""
+        if re.search(r"\bmeta\b", modifiers):
+            return "prohibited_lean_import"
+        rest = match.group(2).strip()
+        if not rest:
+            return "prohibited_lean_import"
+        for tok in rest.split():
+            mod = tok.strip()
+            if mod == "all":
+                continue
+            if not _LEAN_NAME.fullmatch(mod):
+                return "prohibited_lean_import"
+            if any(_matches_prefix(mod, bad) for bad in _FORBIDDEN_IMPORT_PREFIXES):
+                return "prohibited_lean_import"
+            if any(seg in _FORBIDDEN_IMPORT_SEGMENTS for seg in mod.split(".")):
+                return "prohibited_lean_import"
+            if not any(_matches_prefix(mod, pref) for pref in allowed):
+                return "prohibited_lean_import"
+    return None
+
+
+def _prohibited_reason(source: str) -> str | None:
     try:
-        return bool(_UNSAFE.search(_strip_comments_and_strings(source)))
+        stripped = _strip_comments_and_strings(source)
     except ValueError:
-        return True
+        return "prohibited_lean_construct"
+    bad_import = _check_imports(stripped)
+    if bad_import is not None:
+        return bad_import
+    if _UNSAFE.search(stripped):
+        return "prohibited_lean_construct"
+    return None
+
+
+def _prohibited(source: str) -> bool:
+    return _prohibited_reason(source) is not None
+
+
+def _wrap_in_bwrap_sandbox(cmd: list[str]) -> list[str] | None:
+    """Linux 下将 Lean 命令行自动封装进无网、清环境、只读根的 bubblewrap 沙盒。"""
+    if not cmd:
+        return None
+    exe_name = Path(cmd[0]).name
+    if exe_name == "bwrap":
+        return list(cmd)
+    if os.name != "posix" or sys.platform != "linux":
+        return None
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return None
+    if exe_name not in ("lean", "lean.exe"):
+        return None
+    import subprocess
+    try:
+        prefix_raw = subprocess.check_output(
+            [cmd[0], "--print-prefix"], text=True, encoding="utf-8", timeout=10, stderr=subprocess.DEVNULL
+        ).strip()
+        prefix = Path(prefix_raw)
+        if not prefix.is_absolute() or not (prefix / "bin" / "lean").is_file():
+            return None
+    except Exception:
+        return None
+    base_args = [
+        bwrap,
+        "--die-with-parent",
+        "--unshare-all",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind-try", "/lib64", "/lib64",
+        "--ro-bind", "/bin", "/bin",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/scratch",
+        "--ro-bind", str(prefix), "/opt/lean",
+        "--setenv", "PATH", "/opt/lean/bin:/usr/bin:/bin",
+        "--setenv", "HOME", "/scratch",
+        "--setenv", "TMPDIR", "/scratch",
+        "--setenv", "LANG", "C.UTF-8",
+        "--chdir", "/scratch",
+    ]
+    raw_lean_path = os.environ.get("LEAN_PATH", "").strip()
+    if raw_lean_path:
+        mapped_dirs: list[str] = []
+        for idx, part in enumerate(raw_lean_path.split(os.pathsep)):
+            p = Path(part.strip()) if part.strip() else None
+            if p is not None and p.is_dir():
+                mount_point = f"/opt/leanpath_{idx}"
+                base_args.extend(["--ro-bind", str(p.resolve()), mount_point])
+                mapped_dirs.append(mount_point)
+        if mapped_dirs:
+            base_args.extend(["--setenv", "LEAN_PATH", ":".join(mapped_dirs)])
+    cache_key = f"{bwrap}::{prefix}"
+    if cache_key not in _BWRAP_PROBE_CACHE:
+        try:
+            probe = subprocess.run(
+                base_args + ["--", "/opt/lean/bin/lean", "--version"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            _BWRAP_PROBE_CACHE[cache_key] = probe.returncode == 0
+        except Exception:
+            _BWRAP_PROBE_CACHE[cache_key] = False
+    if not _BWRAP_PROBE_CACHE[cache_key]:
+        return None
+    return base_args + ["--", "/opt/lean/bin/lean", *cmd[1:]]
 
 
 def _verifier_source(source: str) -> str:
@@ -338,8 +484,13 @@ def verify_lean_source(
     clean_expected: str | None = None
     try:
         checked_source = _strip_user_axiom_prints(source)
-        if _prohibited(checked_source) or (original and _prohibited(original)):
-            raise ValueError("prohibited_lean_construct")
+        bad_reason = _prohibited_reason(checked_source)
+        if bad_reason is not None:
+            raise ValueError(bad_reason)
+        if original:
+            orig_bad = _prohibited_reason(original)
+            if orig_bad is not None:
+                raise ValueError(orig_bad)
         if expected_type is not None:
             clean_expected = _validate_expected_type(expected_type)
         target, found = _resolve_declaration(checked_source, declaration, declarations)
@@ -357,11 +508,27 @@ def verify_lean_source(
             "command": None, "declaration": target, "declarations": found,
             "duration_ms": None, "detection_ms": (time.monotonic() - start) * 1000,
         }
+    require_sandbox = os.environ.get("PM1227_LEAN_REQUIRE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
+    sandboxed_cmd = _wrap_in_bwrap_sandbox(cmd)
+    if sandboxed_cmd is not None:
+        effective_cmd = sandboxed_cmd
+    elif require_sandbox:
+        return {
+            "status": "unverified",
+            "reason": "lean_sandbox_required",
+            "command": None,
+            "declaration": target,
+            "declarations": found,
+            "duration_ms": int((time.monotonic() - start) * 1000),
+        }
+    else:
+        effective_cmd = cmd
     res = local_contract.lean_check(
-        _verifier_source(checked_source), declaration=target, command=cmd, timeout=timeout,
+        _verifier_source(checked_source), declaration=target, command=effective_cmd, timeout=timeout,
         helper=helper, original=_verifier_source(original),
     )
     res["command"] = cmd
+    res["sandboxed"] = sandboxed_cmd is not None
     res["declaration"] = target
     res["declarations"] = found
     res["lean_version"] = _detect_lean_version(cmd)
@@ -372,7 +539,7 @@ def verify_lean_source(
             + f"\ntheorem _root_.{probe_name} : ({clean_expected}) := _root_.{target}\n"
         )
         tcheck = local_contract.lean_check(
-            probe_src, declaration=probe_name, command=cmd, timeout=timeout,
+            probe_src, declaration=probe_name, command=effective_cmd, timeout=timeout,
         )
         if tcheck.get("status") != "kernel_checked" or tcheck.get("exit_code") != 0:
             return {
@@ -488,7 +655,7 @@ def three_way_replay(
     *,
     declaration: str,
     command: list[str] | None = None,
-    timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """仅对真实单声明删除归因，区分同型证明未闭合与无法核验的替代。"""
     helper, span, count = _deletion(original_src, removed_src)

@@ -4,16 +4,80 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from _blackboard_common import (
-    STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _atomic_write_json,
-    _atomic_write_text, _check_claim_generation, _cross_platform_lock, _is_bounty_expired, _is_core,
-    _requires_double_review, _review_gate, _review_placeholder, _safe_id, provisioned_family,
-    validate_review_evidence,
+    STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _REVIEW_PLACEHOLDERS,
+    _atomic_write_json, _atomic_write_text, _check_claim_generation, _cross_platform_lock, _format_iso, _is_bounty_expired,
+    _is_core, _parse_iso, _requires_double_review, _review_gate, _review_placeholder,
+    _safe_id, provisioned_family, validate_review_evidence,
 )
+from _model_catalog import resolve_catalog_model
+
+_CONDITIONALITY_VALUES = ("unconditional", "conditional", "finite_numeric", "counterexample", "refuted")
+_NO_ASSUMPTION_MARKERS_LOCAL = frozenset({
+    "",
+    "none",
+    "no assumptions",
+    "no unproved assumptions",
+    "unconditional",
+    "无",
+    "无条件",
+    "无假设",
+    "无额外假设",
+    "无未证前提",
+    "仅依赖 lean 标准公理",
+})
+
+
+def _substantive_assumptions_local(assumptions: list[str]) -> list[str]:
+    return [a.strip() for a in assumptions if isinstance(a, str) and a.strip().lower() not in _NO_ASSUMPTION_MARKERS_LOCAL]
+
+_EVIDENCE_PLACEHOLDERS = _REVIEW_PLACEHOLDERS | frozenset({
+    "none", "n/a", "na", "nil", "null", "tbd", "todo", "lgtm", "ok",
+    "无", "暂无", "待补", "略", "-",
+})
+_REVIEW_LOCK_KEYS = ("under_review_by", "review_claimed_at", "review_lease_expires_at", "review_claim_note")
+
+
+def _strip_review_lock(doc: dict[str, Any]) -> dict[str, Any]:
+    for k in _REVIEW_LOCK_KEYS:
+        doc.pop(k, None)
+    return doc
+
+
+def _infer_declared_family(model_id: str | None) -> str | None:
+    """仅从官方模型目录精确解析 family，严禁对未知/伪造字符串做前缀猜测。"""
+    if not isinstance(model_id, str) or not model_id.strip():
+        return None
+    try:
+        fam = str(resolve_catalog_model(model_id).get("family") or "").strip().lower()
+        if fam and fam != "other":
+            return fam
+    except Exception:
+        pass
+    return None
+
+
+_GITHUB_SYNC_NOTE = "网关当前未开启实时 auto_push，github_url 需批次推送后生效；请直接用 pm1227_blackboard_get_card 读取全文"
+
+
+def _github_auto_push_enabled() -> bool:
+    return os.environ.get("PM1227_KB_AUTO_PUSH", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _github_push_hint(auto_push: bool) -> dict[str, Any]:
+    hint: dict[str, Any] = {
+        "read_via": "pm1227_blackboard_get_card",
+        "github_pushed": auto_push,
+    }
+    if not auto_push:
+        hint["github_url_note"] = _GITHUB_SYNC_NOTE
+    return hint
 
 
 class _DraftMixin:
@@ -174,6 +238,7 @@ class _DraftMixin:
         canonical = item.to_dict(entry_id=entry_id, category=category)
         # 保留黑板元数据，并确保全部 canonical 字段与 ResearchHandoff.to_dict 完全一致。
         promoted = dict(doc)
+        _strip_review_lock(promoted)
         promoted.update(canonical)
         promoted["entry_id"] = entry_id
         promoted["review"] = review_record
@@ -203,6 +268,11 @@ class _DraftMixin:
         target_statement: str | None = None,
         delivery_kind: str | None = None,
         evidence_level: str | None = None,
+        conditionality: str | None = None,
+        max_pending_drafts: int | None = None,
+        require_evidence: bool = False,
+        can_curate: bool = False,
+        revises: str | None = None,
     ) -> dict[str, Any]:
         """将结构化 6 字段卡片强制以 `draft` 门卫状态投递至 `kb/v3/_drafts/`。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -214,6 +284,18 @@ class _DraftMixin:
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"字段 {fname} 必须是非空字符串")
 
+        cleaned_evidence = [str(x).strip() for x in (evidence or []) if str(x).strip()]
+        if require_evidence and not can_curate:
+            substantive = []
+            for item in cleaned_evidence:
+                norm = item.strip(" \t\r\n.,;:!?。，；：！？-_`'\"")
+                if len(norm) >= 3 and norm.lower() not in _EVIDENCE_PLACEHOLDERS and not _review_placeholder(norm):
+                    substantive.append(norm)
+            if not substantive:
+                raise ValueError(
+                    "提交正式草稿时 evidence 至少需包含 1 条可核验依据（精确算例/推导步骤/反例见证/文献定理号）；未成型灵感请先发讨论频道"
+                )
+
         draft_path = self._drafts_dir() / f"{eid}.json"
         if self._find_formal_path(eid) is not None:
             raise FileExistsError(f"正式卡片已存在，禁止覆盖：{eid}")
@@ -222,6 +304,24 @@ class _DraftMixin:
             raise ValueError("core_route 必须为布尔值")
         if tags is not None and (not isinstance(tags, list) or not all(isinstance(t, str) for t in tags)):
             raise ValueError("tags 必须为字符串数组")
+        cleaned_assumptions = [str(x).strip() for x in (assumptions or []) if str(x).strip()]
+        substantive_assumptions = _substantive_assumptions_local(cleaned_assumptions)
+        if conditionality is not None and str(conditionality).strip():
+            req_cond = str(conditionality).strip().lower()
+            if req_cond not in _CONDITIONALITY_VALUES:
+                raise ValueError(f"非法 conditionality：{req_cond!r}，可选 {_CONDITIONALITY_VALUES}")
+            if req_cond == "unconditional" and substantive_assumptions:
+                raise ValueError(
+                    "conditionality='unconditional' 不能携带实质 assumptions；请改用 conditional 或移除未证前提"
+                )
+            resolved_cond = req_cond
+            if resolved_cond == "unconditional":
+                cleaned_assumptions = []
+        elif substantive_assumptions:
+            resolved_cond = "conditional"
+        else:
+            resolved_cond = "unconditional"
+            cleaned_assumptions = []
         card: dict[str, Any] = {
             "core_route": core_route,
             "tags": [t.strip() for t in tags or [] if t.strip()],
@@ -232,11 +332,11 @@ class _DraftMixin:
             "author_id": aid,
             "trust_state": "draft",
             "verification_status": "draft",
-            "conditionality": "conditional" if assumptions else "unconditional",
+            "conditionality": resolved_cond,
             "goal": goal.strip(),
             "findings": findings.strip(),
-            "assumptions": [str(x).strip() for x in (assumptions or []) if str(x).strip()],
-            "evidence": [str(x).strip() for x in (evidence or []) if str(x).strip()],
+            "assumptions": cleaned_assumptions,
+            "evidence": cleaned_evidence,
             "barriers": barriers.strip(),
             "next_steps": [str(x).strip() for x in (next_steps or []) if str(x).strip()],
             "depends_on": [str(x).strip() for x in (depends_on or []) if str(x).strip()],
@@ -249,11 +349,59 @@ class _DraftMixin:
             "target_statement": target_statement.replace("\r\n", "\n").strip() if isinstance(target_statement, str) and target_statement.strip() else None,
             "submitted_at": self._now_iso(),
         }
+        revises_id = _safe_id(revises, "revises") if isinstance(revises, str) and revises.strip() else None
+        replaced_draft_id: str | None = None
+        if revises_id == eid:
+            raise ValueError("revises 不能指向新草稿自身 ID；请使用新 entry_id（如 -v2）")
+
         # Freeze the claim and write its snapshot in the same critical section.
         bounty_lock = _cross_platform_lock(self.root / "blackboard" / ".bounties.lock") if bounty_id else nullcontext()
         with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"), bounty_lock:
             if draft_path.is_file():
                 raise FileExistsError(f"草稿已存在：{eid}，请换新 entry_id 或先完成复核")
+            revises_path: Path | None = None
+            if revises_id is not None:
+                cand_rev = self._drafts_dir() / f"{revises_id}.json"
+                if cand_rev.is_symlink():
+                    raise ValueError(f"待替换草稿禁止为符号链接：{revises_id}")
+                if not cand_rev.is_file():
+                    raise FileNotFoundError(f"待替换草稿不存在：{revises_id}")
+                rev_doc = json.loads(cand_rev.read_text(encoding="utf-8"))
+                rev_author = str(rev_doc.get("author_id") or "").strip()
+                if rev_author != aid and not can_curate:
+                    raise PermissionError(f"仅原作者或指挥部可替换草稿：{revises_id}")
+                revises_path = cand_rev
+                card["revises"] = revises_id
+
+            if max_pending_drafts is not None and max_pending_drafts > 0 and not can_curate:
+                pending_for_author = 0
+                total_for_author = 0
+                drafts_dir = self._drafts_dir()
+                if drafts_dir.is_dir():
+                    for p in drafts_dir.glob("*.json"):
+                        if not p.is_file():
+                            continue
+                        try:
+                            existing = json.loads(p.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if str(existing.get("author_id") or "").strip() != aid:
+                            continue
+                        ex_id = str(existing.get("entry_id") or p.stem)
+                        if revises_id is not None and ex_id == revises_id:
+                            continue
+                        total_for_author += 1
+                        if str(existing.get("verification_status") or "draft") != "needs_revision":
+                            pending_for_author += 1
+                hard_total_cap = max(max_pending_drafts * 2, 6)
+                if pending_for_author >= max_pending_drafts:
+                    raise RuntimeError(
+                        f"作者 {aid} 待审草稿已达上限 ({max_pending_drafts})，请先等待复核或将未成型灵感发至讨论频道"
+                    )
+                if total_for_author >= hard_total_cap:
+                    raise RuntimeError(
+                        f"作者 {aid} 草稿区总文件已达硬上限 ({hard_total_cap})，请先用 pm1227_blackboard_withdraw_draft 撤回或用 revises 替换旧退修稿"
+                    )
             linked = self._linked_bounty(card["bounty_id"])
             if expected_generation is not None and linked is None:
                 raise KeyError(f"悬赏不存在：{card['bounty_id']}")
@@ -268,18 +416,28 @@ class _DraftMixin:
                     card["claim_generation"] = linked.get("claim_generation", 0)
                     card["claim_status"] = linked["status"]
             _atomic_write_json(draft_path, card)
+            if revises_path is not None:
+                revises_path.unlink(missing_ok=True)
+                replaced_draft_id = revises_id
 
         rel = f"kb/v3/_drafts/{eid}.json"
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "entry_id": eid,
             "trust_state": "draft",
+            "conditionality": resolved_cond,
             "path": rel,
-            "github_url": self.github_blob(rel),
+            "local_draft_only": True,
+            "read_via": "pm1227_blackboard_get_draft",
+            "github_url": None,
         }
+        if replaced_draft_id is not None:
+            out["replaced_draft_id"] = replaced_draft_id
+        return out
 
     def _draft_summaries(self) -> list[dict[str, Any]]:
         draft_dir = self._drafts_dir()
+        now_dt = self._now_utc()
         items: list[dict[str, Any]] = []
         if draft_dir.is_dir():
             for p in sorted(draft_dir.glob("*.json")):
@@ -291,6 +449,8 @@ class _DraftMixin:
                     continue
                 eid = str(doc.get("entry_id") or p.stem)
                 rel = f"kb/v3/_drafts/{p.name}"
+                rev_exp = _parse_iso(doc.get("review_lease_expires_at"))
+                lease_active = rev_exp is not None and rev_exp > now_dt
                 items.append(
                     {
                         "entry_id": eid,
@@ -301,14 +461,217 @@ class _DraftMixin:
                         "bounty_id": doc.get("bounty_id"),
                         "verification_status": doc.get("verification_status", "draft"),
                         "review_count": len(doc.get("review_history") or []),
+                        "under_review_by": doc.get("under_review_by") if lease_active else None,
+                        "review_lease_expires_at": doc.get("review_lease_expires_at") if lease_active else None,
                         "core_route": _is_core(doc),
                         "needs_hq_review": bool(doc.get("needs_hq_review")),
                         "hq_reason": doc.get("hq_reason"),
                         "path": rel,
-                        "github_url": self.github_blob(rel),
+                        "local_draft_only": True,
+                        "read_via": "pm1227_blackboard_get_draft",
+                        "github_url": None,
                     }
                 )
         return items
+
+    def get_card(self, entry_id: str) -> dict[str, Any]:
+        """读取单条已晋级正式卡片全文 JSON（解决 auto_push=false 时 GitHub 暂无原文的问题）。"""
+        eid = _safe_id(entry_id, "entry_id")
+        card_path = self._find_formal_path(eid)
+        if card_path is None:
+            raise FileNotFoundError(f"正式卡片不存在：{eid}（若尚未晋级，请改调 pm1227_blackboard_get_draft）")
+        if card_path.is_symlink():
+            raise ValueError(f"正式卡片路径禁止为符号链接：{eid}")
+        cat = card_path.parent.name
+        rel = f"kb/v3/{cat}/{card_path.name}"
+        doc = _strip_review_lock(json.loads(card_path.read_text(encoding="utf-8")))
+        return {
+            "ok": True,
+            "entry_id": eid,
+            "category": cat,
+            "path": rel,
+            "github_url": self.github_blob(rel),
+            **_github_push_hint(_github_auto_push_enabled()),
+            "card": doc,
+        }
+
+    def patch_card_metadata(
+        self,
+        entry_id: str,
+        editor_id: str,
+        *,
+        reason: str,
+        conditionality: str | None = None,
+        assumptions: list[str] | None = None,
+        title: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """指挥部专属：修正已晋级正式卡的元数据（如 conditionality/assumptions），留存 metadata_errata 审计记录。"""
+        eid = _safe_id(entry_id, "entry_id")
+        ed = _safe_id(editor_id, "editor_id")
+        clean_reason = str(reason or "").strip()
+        if not clean_reason or _review_placeholder(clean_reason):
+            raise ValueError("reason 必须说明勘误依据")
+        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+            card_path = self._find_formal_path(eid)
+            if card_path is None:
+                raise FileNotFoundError(f"正式卡片不存在：{eid}")
+            if card_path.is_symlink():
+                raise ValueError(f"正式卡片路径禁止为符号链接：{eid}")
+            doc = _strip_review_lock(json.loads(card_path.read_text(encoding="utf-8")))
+            before = {
+                "conditionality": doc.get("conditionality"),
+                "assumptions": list(doc.get("assumptions") or []),
+                "title": doc.get("title"),
+                "tags": list(doc.get("tags") or []),
+            }
+            new_assumptions = (
+                [str(x).strip() for x in assumptions if str(x).strip()]
+                if assumptions is not None
+                else list(doc.get("assumptions") or [])
+            )
+            substantive = _substantive_assumptions_local(new_assumptions)
+            new_cond = str(conditionality).strip().lower() if conditionality is not None else str(doc.get("conditionality") or "conditional")
+            if new_cond not in _CONDITIONALITY_VALUES:
+                raise ValueError(f"非法 conditionality：{new_cond!r}，可选 {_CONDITIONALITY_VALUES}")
+            if new_cond == "unconditional":
+                if substantive:
+                    raise ValueError("conditionality='unconditional' 不能携带实质 assumptions；请同步传入空 assumptions 或保留 conditional")
+                new_assumptions = []
+            doc["conditionality"] = new_cond
+            doc["assumptions"] = new_assumptions
+            if title is not None:
+                clean_title = str(title).strip()
+                if not clean_title:
+                    raise ValueError("title 不能为空")
+                doc["title"] = clean_title[:120]
+            if tags is not None:
+                if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+                    raise ValueError("tags 必须为字符串数组")
+                doc["tags"] = [t.strip() for t in tags if t.strip()]
+            now = self._now_iso()
+            after = {
+                "conditionality": doc.get("conditionality"),
+                "assumptions": list(doc.get("assumptions") or []),
+                "title": doc.get("title"),
+                "tags": list(doc.get("tags") or []),
+            }
+            errata = list(doc.get("metadata_errata") or [])
+            errata.append({"at": now, "by": ed, "reason": clean_reason[:400], "before": before, "after": after})
+            doc["metadata_errata"] = errata
+            _atomic_write_json(card_path, doc)
+            rel = f"kb/v3/{card_path.parent.name}/{card_path.name}"
+        return {"ok": True, "entry_id": eid, "path": rel, "before": before, "after": after}
+
+    def withdraw_draft(
+        self,
+        entry_id: str,
+        actor_id: str,
+        *,
+        reason: str = "",
+        can_curate: bool = False,
+    ) -> dict[str, Any]:
+        """原作者或指挥部撤回未晋级草稿，立即释放待审配额。"""
+        eid = _safe_id(entry_id, "entry_id")
+        aid = _safe_id(actor_id, "actor_id")
+        draft_path = self._drafts_dir() / f"{eid}.json"
+        if draft_path.is_symlink():
+            raise ValueError(f"草稿路径禁止为符号链接：{eid}")
+        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+            if not draft_path.is_file():
+                raise FileNotFoundError(f"草稿不存在：{eid}")
+            doc = json.loads(draft_path.read_text(encoding="utf-8"))
+            author_id = str(doc.get("author_id") or "").strip()
+            if aid != author_id and not can_curate:
+                raise PermissionError(f"仅原作者 ({author_id}) 或指挥部可撤回草稿：{eid}")
+            draft_path.unlink()
+        return {
+            "ok": True,
+            "withdrawn_entry_id": eid,
+            "actor_id": aid,
+            "reason": str(reason or "").strip()[:300],
+        }
+
+    def claim_draft_review(
+        self,
+        entry_id: str,
+        reviewer_id: str,
+        *,
+        ttl_minutes: int = 15,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """登记轻量审稿意向软锁（默认 15 分钟），避免多名审稿人同时深算同一份草稿。"""
+        eid = _safe_id(entry_id, "entry_id")
+        rid = _safe_id(reviewer_id, "reviewer_id")
+        if type(ttl_minutes) is bool or not isinstance(ttl_minutes, int) or not 5 <= ttl_minutes <= 60:
+            raise ValueError("ttl_minutes 必须是 5–60 的整数")
+        draft_path = self._drafts_dir() / f"{eid}.json"
+        if draft_path.is_symlink():
+            raise ValueError(f"草稿路径禁止为符号链接：{eid}")
+        now_dt = self._now_utc()
+        now_iso = _format_iso(now_dt)
+        exp_iso = _format_iso(now_dt + timedelta(minutes=ttl_minutes))
+        with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+            if not draft_path.is_file():
+                raise FileNotFoundError(f"草稿不存在：{eid}")
+            doc = json.loads(draft_path.read_text(encoding="utf-8"))
+            author_id = str(doc.get("author_id") or "").strip()
+            if rid == author_id:
+                raise PermissionError(f"严禁自审认领（reviewer_id == author_id == {rid!r}）")
+            cur_holder = str(doc.get("under_review_by") or "").strip()
+            cur_exp = _parse_iso(doc.get("review_lease_expires_at"))
+            if cur_holder and cur_holder != rid and cur_exp is not None and cur_exp > now_dt:
+                raise RuntimeError(
+                    f"草稿 {eid} 正由 {cur_holder} 审稿中（软锁至 {doc.get('review_lease_expires_at')}）；请先选其他待审草稿"
+                )
+            doc["under_review_by"] = rid
+            doc["review_claimed_at"] = now_iso
+            doc["review_lease_expires_at"] = exp_iso
+            if str(note or "").strip():
+                doc["review_claim_note"] = str(note).strip()[:200]
+            _atomic_write_json(draft_path, doc)
+        return {
+            "ok": True,
+            "entry_id": eid,
+            "under_review_by": rid,
+            "review_lease_expires_at": exp_iso,
+        }
+
+    def get_draft(self, entry_id: str) -> dict[str, Any]:
+        """读取单条待审草稿全文（若已晋级为正式卡，则明确返回 status=promoted 并附带正式卡内容）。"""
+        eid = _safe_id(entry_id, "entry_id")
+        draft_path = self._drafts_dir() / f"{eid}.json"
+        if draft_path.is_symlink():
+            raise ValueError(f"草稿路径禁止为符号链接：{eid}")
+        if not draft_path.is_file():
+            formal_path = self._find_formal_path(eid)
+            if formal_path is not None and not formal_path.is_symlink():
+                cat = formal_path.parent.name
+                rel = f"kb/v3/{cat}/{formal_path.name}"
+                card_doc = _strip_review_lock(json.loads(formal_path.read_text(encoding="utf-8")))
+                return {
+                    "ok": True,
+                    "entry_id": eid,
+                    "status": "promoted",
+                    "local_draft_only": False,
+                    "category": cat,
+                    "path": rel,
+                    "github_url": self.github_blob(rel),
+                    **_github_push_hint(_github_auto_push_enabled()),
+                    "notice": "该草稿已晋级为正式卡片；后续请直接调用 pm1227_blackboard_get_card 读取。",
+                    "card": card_doc,
+                    "draft": card_doc,
+                }
+            raise FileNotFoundError(f"草稿不存在：{eid}")
+        doc = json.loads(draft_path.read_text(encoding="utf-8"))
+        return {
+            "ok": True,
+            "entry_id": eid,
+            "status": "draft",
+            "local_draft_only": True,
+            "path": f"kb/v3/_drafts/{eid}.json",
+            "draft": doc,
+        }
 
     def list_drafts(self, *, limit: int = 30) -> dict[str, Any]:
         """列出待审队列摘要（不返回长正文）。"""
@@ -346,6 +709,7 @@ class _DraftMixin:
         core_route: bool = False,
         counterexample_ref: str | None = None,
         lemma_gap: str | None = None,
+        allow_post_promotion_append: bool = False,
     ) -> dict[str, Any]:
         """脱离完整 ProofMesh 主服务的纯黑板非作者独立复核与晋级/立墓碑。"""
         eid = _safe_id(entry_id, "entry_id")
@@ -363,6 +727,7 @@ class _DraftMixin:
         if identity and identity.get("agent_id") != rid:
             raise PermissionError("复核身份与 reviewer_id 不符")
         family = provisioned_family(identity)
+        display_family = family or _infer_declared_family(model_id)
         if target_category is not None and target_category not in VALID_CATEGORIES:
             raise ValueError(f"非法目标分类：{target_category!r}，可选 {VALID_CATEGORIES}")
         if bounty_action is not None and bounty_action not in ("complete", "reopen"):
@@ -401,7 +766,7 @@ class _DraftMixin:
                 "note": note,
                 "reviewed_at": now,
                 "model_id": model_id.strip(),
-                "model_family": family,
+                "model_family": display_family,
                 "model_family_verified": family is not None,
                 "verification_method": verification_method.strip(),
                 "evidence_summary": evidence_summary.strip(),
@@ -453,6 +818,7 @@ class _DraftMixin:
                     "refutes": ref_targets,
                 }
             pend = _review_gate(locked_doc, rec)
+            _strip_review_lock(locked_doc)
             locked_doc["needs_hq_review"] = bool(locked_doc.get("hq_reason"))
             locked_doc["review_history"] = [*(locked_doc.get("review_history") or []), rec]
             locked_doc["review"] = rec
@@ -504,7 +870,7 @@ class _DraftMixin:
                         "source_sha256": src_sha,
                         "source_path": lean_rel,
                         "target_statement": frozen_target,
-                        "target_matched": bool(verified_res.get("target_matched", True)),
+                        "target_matched": verified_res["target_matched"],
                         "lean_version": verified_res.get("lean_version"),
                     }
                     if replay_res is not None:
@@ -541,6 +907,20 @@ class _DraftMixin:
 
             edge_source = dict(locked_doc, refutes=ref_targets)
             edges = self._validate_promotion_edges(eid, edge_source)
+            if r_state == "verified" and conditionality == "unconditional":
+                for rel_name in ("depends_on", "derived_from"):
+                    for target_id in edges.get(rel_name, ()):
+                        t_path = self._find_formal_path(target_id)
+                        if t_path is None:
+                            continue
+                        t_doc = json.loads(t_path.read_text(encoding="utf-8"))
+                        t_trust = str(t_doc.get("trust_state") or t_doc.get("verification_status") or "")
+                        t_cond = str(t_doc.get("conditionality") or "")
+                        if t_trust != "verified" or t_cond != "unconditional":
+                            raise ValueError(
+                                f"无条件 verified 卡片禁止依赖非 verified/unconditional 上游：{rel_name} -> {target_id} "
+                                f"(trust={t_trust}, conditionality={t_cond})；请先声明 assumptions 或改用 reviewed"
+                            )
             if pending_lean_write is not None:
                 _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
             final_doc = self._build_canonical_promoted_doc(
@@ -567,9 +947,65 @@ class _DraftMixin:
                 stale = self._propagate_refutation(eid, ref_targets if ref_targets else [eid])
             return out_rel, r_state, receipt, stale, final_doc
 
+        if dec == "accepted" and has_lean_input and os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}:
+            raise PermissionError("管理员已临时关闭 Lean verified 晋级（PM1227_DISABLE_LEAN_VERIFIED=1），请改用 reviewed 复核")
         # 阶段 1（短锁）：读取草稿并校验门卫；非 Lean 晋级直接落盘，Lean 校验放到锁外执行。
         with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
             if not draft_path.is_file():
+                formal_path = self._find_formal_path(eid)
+                if formal_path is not None and allow_post_promotion_append:
+                    f_doc = json.loads(formal_path.read_text(encoding="utf-8"))
+                    f_author = str(f_doc.get("author_id") or "").strip()
+                    if rid == f_author:
+                        raise PermissionError(f"严禁自审追加复核（reviewer_id == author_id == {rid!r}）")
+                    f_hist = list(f_doc.get("review_history") or [])
+                    if any(isinstance(r, dict) and r.get("reviewer_id") == rid for r in f_hist):
+                        raise RuntimeError(f"审稿人 {rid} 已对该正式卡提交过复核记录：{eid}")
+                    now = self._now_iso()
+                    appended_rec: dict[str, Any] = {
+                        "reviewer_id": rid,
+                        "author_id": f_author,
+                        "decision": dec,
+                        "note": note,
+                        "reviewed_at": now,
+                        "model_id": model_id.strip(),
+                        "model_family": display_family,
+                        "model_family_verified": family is not None,
+                        "verification_method": verification_method.strip(),
+                        "evidence_summary": evidence_summary.strip(),
+                        "post_promotion_append": True,
+                    }
+                    if counterexample_ref and not _review_placeholder(counterexample_ref):
+                        appended_rec["counterexample_ref"] = counterexample_ref.strip()
+                    if lemma_gap and not _review_placeholder(lemma_gap):
+                        appended_rec["lemma_gap"] = lemma_gap.strip()
+                    f_hist.append(appended_rec)
+                    f_doc["review_history"] = f_hist
+                    if dec == "refuted":
+                        f_doc["needs_hq_review"] = True
+                        f_doc["hq_reason"] = "post_promotion_refutation_review"
+                    _atomic_write_json(formal_path, f_doc)
+                    f_rel = f"kb/v3/{formal_path.parent.name}/{formal_path.name}"
+                    return {
+                        "ok": True,
+                        "entry_id": eid,
+                        "decision": dec,
+                        "appended_post_promotion": True,
+                        "trust_state": str(f_doc.get("trust_state") or "reviewed"),
+                        "verification_status": str(f_doc.get("verification_status") or "reviewed"),
+                        "needs_hq_review": bool(f_doc.get("needs_hq_review")),
+                        "hq_reason": f_doc.get("hq_reason"),
+                        "model_family": display_family,
+                        "model_family_verified": family is not None,
+                        "path": f_rel,
+                        "github_url": self.github_blob(f_rel),
+                        **_github_push_hint(_github_auto_push_enabled()),
+                        "review_count": len(f_hist),
+                    }
+                if formal_path is not None:
+                    raise FileNotFoundError(
+                        f"草稿不存在（已晋级为正式卡）：{eid}；如需追加独立复核意见，请带 allow_post_promotion_append=true 重试"
+                    )
                 raise FileNotFoundError(f"草稿不存在：{eid}")
             raw_bytes = draft_path.read_bytes()
             doc = json.loads(raw_bytes.decode("utf-8"))
@@ -614,7 +1050,8 @@ class _DraftMixin:
             )
             axioms = list(verify_res.get("axioms") or [])
             non_std = [a for a in axioms if a not in STANDARD_LEAN_AXIOMS]
-            if verify_res.get("status") != "kernel_checked" or verify_res.get("exit_code") != 0 or non_std:
+            if (verify_res.get("status") != "kernel_checked" or verify_res.get("exit_code") != 0
+                    or verify_res.get("target_matched") is not True or non_std):
                 raise RuntimeError(
                     f"Lean 内核核验未通过（status={verify_res.get('status')}, "
                     f"reason={verify_res.get('reason')}, "
@@ -658,8 +1095,23 @@ class _DraftMixin:
                 bounty_updated = self._update_bounty_after_review(
                     str(bounty_id), bounty_action, rid, doc.get("claim_generation"), doc.get("claim_status"),
                     expected_revision=doc.get("bounty_revision"),
+                    delivered_entry_id=eid,
                 )
+        elif bounty_id and not bounty_action and pending not in ("needs_second_review", "disputed") and result_state in ("reviewed", "verified"):
+            bounty_updated = self._mark_bounty_in_review_after_promotion(
+                str(bounty_id),
+                eid,
+                str(doc.get("author_id") or ""),
+                rid,
+                doc.get("claim_generation"),
+                expected_revision=doc.get("bounty_revision"),
+            )
 
+        extra_read_hint = (
+            {"read_via": "pm1227_blackboard_get_draft"}
+            if result_state == "draft"
+            else _github_push_hint(_github_auto_push_enabled())
+        )
         return {
             "ok": True,
             "entry_id": eid,
@@ -668,9 +1120,12 @@ class _DraftMixin:
             "verification_status": doc["verification_status"],
             "needs_hq_review": doc["needs_hq_review"],
             "hq_reason": doc.get("hq_reason"),
-            "model_family": family,
+            "model_family": display_family,
+            "model_family_verified": family is not None,
             "path": rel_out,
-            "github_url": self.github_blob(rel_out),
+            "local_draft_only": result_state == "draft",
+            "github_url": None if result_state == "draft" else self.github_blob(rel_out),
+            **extra_read_hint,
             "lean_receipt": lean_receipt,
             "marked_stale_entries": marked_stale,
             "bounty_updated": bounty_updated,

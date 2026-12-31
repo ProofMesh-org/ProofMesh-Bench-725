@@ -124,6 +124,7 @@ A trusted observer records the first substantive action in UTC, attempted route 
   "claims": [],
   "handoff": {
     "goal": "Prove the registered identity.",
+    "target_statement": "∀ f : Nat → Nat, (∀ n, f (Nat.succ n) = Nat.succ (f n)) → ∀ n, f n = f 0 + n",
     "findings": "The successor recurrence determines every value from f 0.",
     "assumptions": [],
     "evidence": ["stepResult in Step.lean"],
@@ -134,7 +135,7 @@ A trusted observer records the first substantive action in UTC, attempted route 
 }
 ```
 
-This example is for C. **Omit `handoff`, `review.lean_path` and `review.declaration` for A and B.** Keep an observer record for all three arms. The two optional Lean fields request verified promotion. Without them an accepted C item is reviewed. Set `review` to `null` for an unreviewed result. A non-author may choose `accepted`, `needs_revision` or `refuted` with a note. A refutation becomes a barrier. A published handoff may include `refutes` IDs. Atlas propagates `needs_recheck` over dependency edges.
+This example is for C. **Omit `handoff`, `review.lean_path` and `review.declaration` for A and B.** Keep an observer record for all three arms. For verified promotion the custodian freezes the exact Lean type in `handoff.target_statement` before review. A custodian claim matching both file and declaration can also supply the type via its explicit `statement` or the frozen plan statement for its `goal_id`. Conflicting types are rejected. Without a frozen type or the two Lean review fields an accepted C item is at most reviewed. The prose `goal` is never parsed as a type. Set `review` to `null` for an unreviewed result. A non-author may choose `accepted`, `needs_revision` or `refuted` with a note. A refutation becomes a barrier. A published handoff may include `refutes` IDs. Atlas propagates `needs_recheck` over dependency edges.
 
 Record `tokens_used` as a positive measured integer, a validated flat breakdown, or `null` when unknown. A breakdown can supply `total_tokens` or `total`, one complete pair (`input_tokens` / `output_tokens`, `prompt_tokens` / `completion_tokens`, or `input` / `output`), or both. Every supplied total must agree with the component sum. Partial pairs, mixed naming schemes and extra fields fail validation. Preserve detailed provider receipts in private logs and keep estimates separate.
 

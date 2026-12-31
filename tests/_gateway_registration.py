@@ -92,17 +92,43 @@ class RegistrationCases:
 
         for tool in ("pm1227_pm_create_work", "pm1227_pm_claim", "pm1227_pm_review",
                      "pm1227_pm_submit_handoff", "pm1227_blackboard_review", "pm1227_blackboard_curate",
-                     "pm1227_blackboard_claim", "pm1227_blackboard_renew", "pm1227_blackboard_release", "pm1227_atlas_refresh",
+                     "pm1227_hq_route_decide", "pm1227_atlas_refresh",
                      "pm1227_lean_verify", "ext_future_tool"):
             with self.subTest(tool=tool):
                 self.assertEqual(call(tool)[0], 403)
         self.assertEqual(_http_json(base + "/admin/promote-reviewer", method="POST", headers=headers,
                                     body={"agent_id": "agent-new"})[0], 403)
+        # 自注册账号应可领悬赏、续租、主动退单，但禁止冒名与强制释放。
+        gw.app.blackboard.curate_digest(
+            editor_id="editor",
+            add_bounties=[{"id": "bty-reg-test", "title": "Self-reg claim test", "role": "explorer"}],
+        )
+        self.assertEqual(call("pm1227_blackboard_claim", bounty_id="bty-reg-test",
+                              agent_id="agent-other", role="explorer")[0], 403)
+        status, claim_resp = call("pm1227_blackboard_claim", bounty_id="bty-reg-test",
+                                  agent_id="agent-new", role="explorer")
+        self.assertEqual(status, 200)
+        self.assertFalse(claim_resp["result"]["isError"])
+        claim_data = json.loads(claim_resp["result"]["content"][0]["text"])
+        self.assertEqual(claim_data["bounty"]["claimed_by"], "agent-new")
+        gen = claim_data["bounty"]["claim_generation"]
+        status, renew_resp = call("pm1227_blackboard_renew", bounty_id="bty-reg-test",
+                                  agent_id="agent-new", progress_note="progress 1", expected_generation=gen)
+        self.assertEqual(status, 200)
+        self.assertFalse(renew_resp["result"]["isError"])
+        self.assertEqual(call("pm1227_blackboard_release", bounty_id="bty-reg-test",
+                              actor_id="agent-new", reason="try force", force=True)[0], 403)
+        status, rel_resp = call("pm1227_blackboard_release", bounty_id="bty-reg-test",
+                                actor_id="agent-new", reason="done", expected_generation=gen)
+        self.assertEqual(status, 200)
+        self.assertFalse(rel_resp["result"]["isError"])
+        self.assertEqual(json.loads(rel_resp["result"]["content"][0]["text"])["bounty"]["status"], "open")
         status, response = call("pm1227_blackboard_overview")
         self.assertEqual(status, 200)
         self.assertFalse(response["result"]["isError"])
         status, response = call("pm1227_blackboard_post", entry_id="draft-01", category="problems",
-                                goal="Check endpoint", findings="Open question", barriers="Missing bound")
+                                goal="Check endpoint", findings="Open question", barriers="Missing bound",
+                                evidence=["boundary:n=0"])
         self.assertEqual(status, 200)
         self.assertFalse(response["result"]["isError"])
         self.assertEqual(gw.app.blackboard.list_drafts()["drafts"][0]["author_id"], "agent-new")

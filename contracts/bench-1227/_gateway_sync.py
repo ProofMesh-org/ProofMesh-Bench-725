@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
+from _blackboard_common import _cross_platform_lock
 from _gateway_protocol import _now_iso
+
+_URL_CREDS_RE = re.compile(r"(https?://)[^@\s/]+@", re.IGNORECASE)
+
+
+def _sanitize_error(msg: str | None) -> str | None:
+    if not msg:
+        return None
+    return _URL_CREDS_RE.sub(r"\1***@", str(msg))[:500]
 
 _BENCH_DIR = str(Path(__file__).resolve().parent)
 _PUBLIC_KB_V3_FILES = ("kb/v3/README.md", "kb/v3/seed-v1.txt")
@@ -122,9 +132,12 @@ class GitSyncWorker:
             }
 
     def _run_git(self, *args: str, timeout: float = 45.0) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
         return subprocess.run(
             ["git", *args],
             cwd=str(self.repo_dir),
+            env=env,
             text=True,
             capture_output=True,
             timeout=timeout,
@@ -149,7 +162,7 @@ class GitSyncWorker:
                 self._last_pushed_commit = pushed_commit
             if remote_ahead is not None:
                 self._remote_ahead = max(0, int(remote_ahead))
-            self._last_error = error[:500] if error else None
+            self._last_error = _sanitize_error(error)
             self._dirty = dirty
 
     def _remote_ahead_count(self) -> int | None:
@@ -167,16 +180,17 @@ class GitSyncWorker:
             return None
 
     def _push_with_retry(self, current_sha: str | None) -> tuple[bool, str | None, int, str | None]:
-        """执行推送（冲突时自动 rebase 重试一次），返回 (ok, sha, ahead, error)。"""
+        """执行推送（冲突时在 writer_lock 下自动 rebase 重试一次），返回 (ok, sha, ahead, error)。"""
         push = self._run_git("push", "origin", self.branch, timeout=60.0)
         if push.returncode != 0:
-            pull = self._run_git("pull", "--rebase", "--autostash", "origin", self.branch, timeout=60.0)
+            with self.writer_lock:
+                pull = self._run_git("pull", "--rebase", "--autostash", "origin", self.branch, timeout=60.0)
             if pull.returncode == 0:
                 push = self._run_git("push", "origin", self.branch, timeout=60.0)
         head = self._run_git("rev-parse", "HEAD")
         sha = head.stdout.strip() if head.returncode == 0 else current_sha
         if push.returncode != 0:
-            err = (push.stderr or push.stdout).strip()
+            err = _sanitize_error((push.stderr or push.stdout).strip())
             ahead = self._remote_ahead_count()
             return False, sha, (ahead if ahead is not None else 1), f"git_push_failed:{err}"
         ahead = self._remote_ahead_count()
@@ -269,7 +283,11 @@ class GitSyncWorker:
             self._set_result(error=val_err, dirty=True)
             return self.status()
 
-        with self.writer_lock:
+        with (
+            self.writer_lock,
+            _cross_platform_lock(self.repo_dir / "kb" / "v3" / "_drafts" / ".drafts.lock"),
+            _cross_platform_lock(self.repo_dir / "blackboard" / ".bounties.lock"),
+        ):
             # 清理历史残留暂存，防止夹带禁止路径被一并提交。
             staged_err = self._check_staged_whitelist()
             if staged_err is not None:

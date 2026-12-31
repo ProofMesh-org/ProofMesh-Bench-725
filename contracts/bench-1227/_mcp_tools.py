@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import client as pm_bridge
+from _risk_audit import resolve_risk_item, resolve_risk_items, scan_kb_risk
 from handoff import handoff_from_dict, review_pm_handoff
 
 if TYPE_CHECKING:
@@ -253,6 +255,36 @@ def _call_blackboard_tool(
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
+    if name == "pm1227_blackboard_get_draft":
+        res = app._require_blackboard().get_draft(str(args["entry_id"]))
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_get_card":
+        res = app._require_blackboard().get_card(str(args["entry_id"]))
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_withdraw_draft":
+        res = app._require_blackboard().withdraw_draft(
+            str(args["entry_id"]),
+            str(args.get("actor_id") or identity.get("agent_id") or ""),
+            reason=str(args.get("reason") or ""),
+            can_curate=identity.get("can_curate") is True,
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_blackboard_claim_review":
+        res = app._require_blackboard().claim_draft_review(
+            str(args["entry_id"]),
+            str(args.get("reviewer_id") or identity.get("agent_id") or ""),
+            ttl_minutes=int(args.get("ttl_minutes", 15)),
+            note=str(args.get("note") or ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
     if name == "pm1227_blackboard_review":
         bb = app._require_blackboard()
         has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
@@ -279,6 +311,7 @@ def _call_blackboard_tool(
                 core_route=args.get("core_route", False),
                 counterexample_ref=args.get("counterexample_ref"),
                 lemma_gap=args.get("lemma_gap"),
+                allow_post_promotion_append=bool(args.get("allow_post_promotion_append", False)),
             )
         if args.get("refresh_atlas", True) and res.get("trust_state") != "draft" and app.atlas_client is not None:
             res["atlas_stats"] = app.atlas_client.refresh()
@@ -286,6 +319,25 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_blackboard_post":
+        has_identity = bool(identity)
+        can_curate = identity.get("can_curate") is True
+        raw_cap = os.environ.get("PM1227_MAX_PENDING_DRAFTS_PER_AUTHOR")
+        if raw_cap is not None and raw_cap.strip() != "":
+            try:
+                max_pending_drafts: int | None = max(0, min(100, int(raw_cap.strip())))
+            except ValueError:
+                max_pending_drafts = 3
+        elif has_identity:
+            max_pending_drafts = 3
+        else:
+            max_pending_drafts = None
+
+        raw_req_ev = os.environ.get("PM1227_REQUIRE_DRAFT_EVIDENCE")
+        if raw_req_ev is not None and raw_req_ev.strip() != "":
+            require_evidence = raw_req_ev.strip().lower() not in {"0", "false", "no", "off"}
+        else:
+            require_evidence = has_identity
+
         res = app._require_blackboard().post_card(
             entry_id=str(args["entry_id"]),
             category=str(args["category"]),
@@ -298,12 +350,19 @@ def _call_blackboard_tool(
             evidence=args.get("evidence"),
             next_steps=args.get("next_steps"),
             depends_on=args.get("depends_on"),
+            derived_from=args.get("derived_from"),
+            supersedes=args.get("supersedes"),
             refutes=args.get("refutes"),
             core_route=args.get("core_route", False),
             tags=args.get("tags"),
             target_statement=args.get("target_statement"),
+            conditionality=args.get("conditionality"),
             bounty_id=args.get("bounty_id"),
             expected_generation=args.get("expected_generation"),
+            max_pending_drafts=max_pending_drafts,
+            require_evidence=require_evidence,
+            can_curate=can_curate,
+            revises=args.get("revises"),
         )
         app.telemetry.record(
             tool=name,
@@ -325,7 +384,7 @@ def _call_blackboard_tool(
         return _mcp_tool_result(res)
 
     if name == "pm1227_routes_overview":
-        res = app._require_blackboard().routes_overview()
+        res = app._require_blackboard().routes_overview(agent_id=identity.get("agent_id"))
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
@@ -336,6 +395,58 @@ def _call_blackboard_tool(
             str(args["stance"]),
             str(args["rationale"]),
             evidence_ref=str(args.get("evidence_ref") or ""),
+            math_feasibility=str(args.get("math_feasibility") or ""),
+            engineering_feasibility=str(args.get("engineering_feasibility") or ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_propose":
+        res = app._require_blackboard().propose_route(
+            str(args["route_id"]),
+            str(args["agent_id"]),
+            str(args["title"]),
+            str(args["summary"]),
+            rationale=str(args["rationale"]),
+            tags=args.get("tags"),
+            evidence_ref=str(args.get("evidence_ref") or ""),
+            source_refs=args.get("source_refs"),
+            can_curate=identity.get("can_curate") is True,
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_explore_join":
+        res = app._require_blackboard().join_route_exploration(
+            str(args["route_id"]),
+            str(args.get("agent_id") or identity.get("agent_id") or ""),
+            str(args["focus_angle"]),
+            sources_checked=args.get("sources_checked"),
+            ttl_minutes=args.get("ttl_minutes"),
+            can_curate=identity.get("can_curate") is True,
+            model_tier=identity.get("model_tier"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_explore_renew":
+        res = app._require_blackboard().renew_route_exploration(
+            str(args["route_id"]),
+            str(args.get("agent_id") or identity.get("agent_id") or ""),
+            progress_note=str(args.get("progress_note") or ""),
+            artifact_ref=str(args.get("artifact_ref") or ""),
+            ttl_minutes=args.get("ttl_minutes"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_route_explore_leave":
+        res = app._require_blackboard().leave_route_exploration(
+            str(args["route_id"]),
+            str(args.get("actor_id") or identity.get("agent_id") or ""),
+            summary=str(args.get("summary") or ""),
+            force=bool(args.get("force", False)),
+            target_agent_id=args.get("target_agent_id"),
         )
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
@@ -353,6 +464,77 @@ def _call_blackboard_tool(
             create=bool(args.get("create", False)),
             clear_alert=bool(args.get("clear_alert", True)),
         )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_patch_card_metadata":
+        res = app._require_blackboard().patch_card_metadata(
+            str(args["entry_id"]),
+            str(args.get("editor_id") or identity.get("agent_id") or ""),
+            reason=str(args["reason"]),
+            conditionality=args.get("conditionality"),
+            assumptions=args.get("assumptions"),
+            title=args.get("title"),
+            tags=args.get("tags"),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_announce":
+        bb = app._require_blackboard()
+        if not identity.get("can_announce", False):
+            raise PermissionError("需要主办方全体公告权限 (can_announce)")
+        action = str(args.get("action") or "publish").strip().lower()
+        author_id = str(identity.get("agent_id") or args.get("author_id") or "hq-owner")
+        if action == "publish":
+            res = bb.publish_announcement(
+                author_id=author_id,
+                title=str(args.get("title") or ""),
+                body=str(args.get("body") or ""),
+                severity=str(args.get("severity") or "urgent"),
+                require_ack=bool(args.get("require_ack", True)),
+                public=bool(args.get("public", False)),
+                expires_minutes=args.get("expires_minutes"),
+                announcement_id=args.get("announcement_id"),
+            )
+        elif action in ("deactivate", "activate"):
+            res = bb.deactivate_announcement(
+                announcement_id=str(args.get("announcement_id") or ""),
+                actor_id=author_id,
+                active=(action == "activate"),
+            )
+        else:
+            raise ValueError("action 必须是 publish、deactivate 或 activate")
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_ack_announcement":
+        bb = app._require_blackboard()
+        agent_id = str(identity.get("agent_id") or args.get("agent_id") or "")
+        res = bb.ack_announcement(
+            announcement_id=str(args.get("announcement_id") or ""),
+            agent_id=agent_id,
+            note=str(args.get("note") or ""),
+        )
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
+    if name == "pm1227_hq_risk_resolve":
+        bb = app._require_blackboard()
+        actor_id = str(identity.get("agent_id") or args.get("actor_id") or "")
+        if isinstance(args.get("items"), list):
+            res = resolve_risk_items(bb.root, items=args["items"], actor_id=actor_id)
+        else:
+            res = resolve_risk_item(
+                bb.root,
+                target_type=str(args.get("target_type") or ""),
+                target_id=str(args.get("target_id") or ""),
+                status=str(args.get("status") or "reviewed_ok"),
+                note=str(args.get("note") or ""),
+                actor_id=actor_id,
+            )
+        rep = scan_kb_risk(bb.root, sample_size=10)
+        res["resolution_summary"] = rep["resolution_summary"]
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
