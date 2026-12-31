@@ -35,8 +35,13 @@ _ROLE_LABELS = {
 }
 
 
-def _sanitize_public_text(value: Any, max_len: int = 360) -> str:
-    """清洗自由文本中的凭据、IP、邮箱与本地绝对路径，并安全截断。"""
+def _sanitize_public_text(
+    value: Any,
+    max_len: int = 360,
+    *,
+    actor_map: dict[str, str] | None = None,
+) -> str:
+    """清洗自由文本中的凭据、IP、邮箱、本地绝对路径与真实参与者代号，并安全截断。"""
     if value is None:
         return ""
     text = str(value).replace("\r\n", "\n").strip()
@@ -44,6 +49,13 @@ def _sanitize_public_text(value: Any, max_len: int = 360) -> str:
         return ""
     for pat in _SECRET_PATTERNS:
         text = pat.sub("[已脱敏]", text)
+    if actor_map:
+        for raw_id in sorted(actor_map, key=len, reverse=True):
+            if raw_id and raw_id in text:
+                text = text.replace(raw_id, actor_map[raw_id])
+    for raw_id, label in _ROLE_LABELS.items():
+        if raw_id in text:
+            text = text.replace(raw_id, label)
     text = re.sub(r"[ \t]+", " ", text)
     if len(text) > max_len:
         text = text[: max_len - 1].rstrip() + "…"
@@ -72,7 +84,10 @@ def _remain_minutes(iso_str: Any, now_dt: datetime) -> int | None:
     return max(0, int(round((dt - now_dt).total_seconds() / 60.0)))
 
 
-def _scan_public_formal_cards(bb: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _scan_public_formal_cards(
+    bb: Any,
+    actor_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """扫描正式 `kb/v3/` 目录（跳过 `_drafts/`），生成脱敏卡片清单。"""
     kb_v3 = Path(bb.root) / "kb" / "v3"
     all_cards: list[dict[str, Any]] = []
@@ -106,16 +121,16 @@ def _scan_public_formal_cards(bb: Any) -> tuple[list[dict[str, Any]], list[dict[
             all_cards.append(
                 {
                     "_sort": sort_key,
-                    "entry_id": eid,
+                    "entry_id": _sanitize_public_text(eid, 120, actor_map=actor_map),
                     "category": cat,
-                    "title": _sanitize_public_text(doc.get("title") or doc.get("goal") or eid, 120),
+                    "title": _sanitize_public_text(doc.get("title") or doc.get("goal") or eid, 120, actor_map=actor_map),
                     "trust_state": trust_state,
-                    "conditionality": _sanitize_public_text(doc.get("conditionality") or "conditional", 32),
-                    "goal": _sanitize_public_text(doc.get("goal") or doc.get("summary") or "", 240),
-                    "findings": _sanitize_public_text(doc.get("findings") or doc.get("statement") or doc.get("summary") or "", 380),
-                    "barriers": _sanitize_public_text(doc.get("barriers") or "", 240),
-                    "assumptions": [_sanitize_public_text(a, 140) for a in raw_assumptions[:3] if str(a).strip()],
-                    "tags": [_sanitize_public_text(t, 40) for t in raw_tags[:6] if str(t).strip()],
+                    "conditionality": _sanitize_public_text(doc.get("conditionality") or "conditional", 32, actor_map=actor_map),
+                    "goal": _sanitize_public_text(doc.get("goal") or doc.get("summary") or "", 240, actor_map=actor_map),
+                    "findings": _sanitize_public_text(doc.get("findings") or doc.get("statement") or doc.get("summary") or "", 380, actor_map=actor_map),
+                    "barriers": _sanitize_public_text(doc.get("barriers") or "", 240, actor_map=actor_map),
+                    "assumptions": [_sanitize_public_text(a, 140, actor_map=actor_map) for a in raw_assumptions[:3] if str(a).strip()],
+                    "tags": [_sanitize_public_text(t, 40, actor_map=actor_map) for t in raw_tags[:6] if str(t).strip()],
                     "needs_recheck": bool(doc.get("needs_recheck", False)),
                     "updated_at": updated_at,
                     "github_url": bb.github_blob(rel),
@@ -195,9 +210,9 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         routes.append(
             {
                 "route_id": str(rt.get("route_id") or ""),
-                "title": _sanitize_public_text(rt.get("title") or "", 120),
-                "summary": _sanitize_public_text(rt.get("summary") or "", 260),
-                "tags": [_sanitize_public_text(t, 40) for t in (rt.get("tags") or [])[:5]],
+                "title": _sanitize_public_text(rt.get("title") or "", 120, actor_map=actor_map),
+                "summary": _sanitize_public_text(rt.get("summary") or "", 260, actor_map=actor_map),
+                "tags": [_sanitize_public_text(t, 40, actor_map=actor_map) for t in (rt.get("tags") or [])[:5]],
                 "weight": int(rt.get("weight", 0)),
                 "tier": str(rt.get("tier") or "B"),
                 "status": str(rt.get("status") or "active"),
@@ -224,16 +239,16 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         hb = b.get("last_heartbeat") if isinstance(b.get("last_heartbeat"), dict) else {}
         item = {
             "id": str(b.get("id") or ""),
-            "title": _sanitize_public_text(b.get("title") or "", 140),
+            "title": _sanitize_public_text(b.get("title") or "", 140, actor_map=actor_map),
             "role": str(b.get("role") or "explorer"),
             "priority": str(b.get("priority") or "P1"),
             "min_model_tier": str(b.get("min_model_tier") or "L").upper(),
             "status": "open" if expired else status,
-            "summary": _sanitize_public_text(b.get("summary") or "", 260),
+            "summary": _sanitize_public_text(b.get("summary") or "", 260, actor_map=actor_map),
             "assignee_label": _anonymize_actor(b.get("claimed_by") or b.get("completed_by"), actor_map)
             if (b.get("claimed_by") or b.get("completed_by")) and not expired
             else None,
-            "progress_note": _sanitize_public_text(hb.get("progress_note") or hb.get("artifact_ref") or "", 240),
+            "progress_note": _sanitize_public_text(hb.get("progress_note") or hb.get("artifact_ref") or "", 240, actor_map=actor_map),
             "remain_minutes": _remain_minutes(b.get("lease_expires_at"), now_dt) if (status == "claimed" and not expired) else None,
         }
         if status == "completed":
@@ -243,7 +258,7 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         elif status in ("open",) or expired:
             open_list.append(item)
 
-    recent_cards, pillars, tombstones = _scan_public_formal_cards(bb)
+    recent_cards, pillars, tombstones = _scan_public_formal_cards(bb, actor_map)
 
     discussions: list[dict[str, Any]] = []
     try:
@@ -252,7 +267,7 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         posts = []
     for p in posts:
         fields = p.get("fields") if isinstance(p.get("fields"), dict) else {}
-        clean_fields = {str(k): _sanitize_public_text(v, 300) for k, v in fields.items()}
+        clean_fields = {str(k): _sanitize_public_text(v, 300, actor_map=actor_map) for k, v in fields.items()}
         discussions.append(
             {
                 "channel": str(p.get("channel") or "finding"),
