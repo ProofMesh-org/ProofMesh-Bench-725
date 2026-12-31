@@ -163,7 +163,7 @@ class BetaSoakTests(unittest.TestCase):
 
             def heartbeat(key):
                 return self.rpc(leases[key]["claimed_by"], BOARD + "renew", bounty_id=key,
-                                progress_note="Replayed endpoint")["bounty"]
+                                progress_note="Replayed endpoint", artifact_ref=f"endpoint:{key}")["bounty"]
 
             def renew_at(minute, *keys):
                 clock.return_value = start + timedelta(minutes=minute)
@@ -202,7 +202,10 @@ class BetaSoakTests(unittest.TestCase):
             for stale in self.wave(late_review, ("complete", "reopen")):
                 self.assertEqual(stale["trust_state"], "reviewed")
                 self.assertIsNone(stale["bounty_updated"])
-            self.assertIn(current, self.request("/api/blackboard")["overview"]["claimed_bounties"])
+            self.assertIn(
+            {**current, "held_minutes": 0, "bound_draft_ids": []},
+            self.request("/api/blackboard")["overview"]["claimed_bounties"],
+        )
             # A new draft posted while open can still complete a previously leased bounty.
             self.rpc(owner, BOARD + "release", bounty_id="short")
             self.post(owner, "fresh", "short")
