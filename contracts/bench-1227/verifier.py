@@ -488,7 +488,7 @@ def three_way_replay(
     *,
     declaration: str,
     command: list[str] | None = None,
-    timeout: float = DEFAULT_LEAN_TIMEOUT_SECS,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """仅对真实单声明删除归因，区分同型证明未闭合与无法核验的替代。"""
     helper, span, count = _deletion(original_src, removed_src)

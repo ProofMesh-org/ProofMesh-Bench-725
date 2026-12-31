@@ -57,6 +57,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "gateway",
         "_gateway_auth",
         "_gateway_pages",
+        "_gateway_probe",
         "_gateway_protocol",
         "_gateway_sync",
         "handoff",

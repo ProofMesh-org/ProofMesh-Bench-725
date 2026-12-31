@@ -252,6 +252,11 @@ def _call_blackboard_tool(
         app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
         return _mcp_tool_result(res)
 
+    if name == "pm1227_blackboard_get_draft":
+        res = app._require_blackboard().get_draft(str(args["entry_id"]))
+        app.telemetry.record(tool=name, ok=True, duration_ms=(time.perf_counter() - t0) * 1000.0, meta=meta)
+        return _mcp_tool_result(res)
+
     if name == "pm1227_blackboard_review":
         bb = app._require_blackboard()
         has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
@@ -316,6 +321,8 @@ def _call_blackboard_tool(
             evidence=args.get("evidence"),
             next_steps=args.get("next_steps"),
             depends_on=args.get("depends_on"),
+            derived_from=args.get("derived_from"),
+            supersedes=args.get("supersedes"),
             refutes=args.get("refutes"),
             core_route=args.get("core_route", False),
             tags=args.get("tags"),

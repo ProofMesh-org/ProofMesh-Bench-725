@@ -170,7 +170,12 @@ def detect_pm_atlas_bin(explicit: str | Path | None = None) -> Path | None:
     env_bin = os.environ.get("PM_ATLAS_BIN", "").strip()
     if env_bin and Path(env_bin).is_file():
         return Path(env_bin)
+    repo_root = Path(__file__).resolve().parents[2]
     candidates = [
+        repo_root / "rust" / "target" / "release" / "pm-atlas",
+        repo_root / "rust" / "target" / "debug" / "pm-atlas",
+        repo_root / "rust" / "target" / "release" / "pm-atlas.exe",
+        repo_root / "rust" / "target" / "debug" / "pm-atlas.exe",
         Path(os.environ.get("TEMP", "")) / "pm725_v3_target" / "release" / "pm-atlas.exe",
         Path(os.environ.get("TEMP", "")) / "pm725_v3_target" / "debug" / "pm-atlas.exe",
         Path(os.environ.get("TEMP", "")) / "pm725_v3_target" / "release" / "pm-atlas",
