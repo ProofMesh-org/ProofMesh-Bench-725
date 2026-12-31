@@ -212,6 +212,16 @@ class Research1227App:
                 return result
 
             if name == "pm1227_lean_verify":
+                if os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}:
+                    res = {"ok": False, "status": "rejected", "reason": "lean_verify_disabled"}
+                    self.telemetry.record(
+                        tool=name,
+                        ok=False,
+                        duration_ms=(time.perf_counter() - t0) * 1000.0,
+                        error_category="lean_verify_disabled",
+                        meta=meta,
+                    )
+                    return _mcp_tool_result(res, is_error=True)
                 timeout_secs = float(args["timeout_secs"]) if args.get("timeout_secs") is not None else None
                 with self._lean_semaphore:
                     if args.get("removed_source") is not None:

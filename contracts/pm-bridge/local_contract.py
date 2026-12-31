@@ -304,16 +304,44 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     proc.kill()
 
 
+_LEAN_ENV_ALLOWLIST = (
+    "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL",
+    "LEAN_PATH", "LEAN_SYSROOT", "ELAN_HOME",
+    "SYSTEMROOT", "COMSPEC", "WINDIR",
+)
+
+
+def _sanitized_lean_env() -> dict[str, str]:
+    """仅向 Lean 子进程传递最小白名单环境变量，剥离全部令牌与密钥。"""
+    return {k: v for k, v in os.environ.items() if k in _LEAN_ENV_ALLOWLIST}
+
+
+def _posix_lean_rlimits(timeout: float):
+    def _apply() -> None:
+        try:
+            import resource
+            cpu_secs = max(30, int(timeout) + 10)
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_secs, cpu_secs))
+            fsize = 64 * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+        except Exception:
+            pass
+    return _apply
+
+
 def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple[int, str, str, bool]:
-    """Run Lean in its own process group so a timeout cannot orphan it."""
-    proc = subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        encoding="utf-8",
-        start_new_session=(os.name == "posix"),
-    )
+    """Run Lean in its own process group with minimal env and POSIX resource limits."""
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "encoding": "utf-8",
+        "env": _sanitized_lean_env(),
+        "start_new_session": (os.name == "posix"),
+    }
+    if os.name == "posix":
+        popen_kwargs["preexec_fn"] = _posix_lean_rlimits(timeout)
+    proc = subprocess.Popen(command, **popen_kwargs)
     try:
         stdout, stderr = proc.communicate(program + "\n", timeout=timeout)
     except subprocess.TimeoutExpired:

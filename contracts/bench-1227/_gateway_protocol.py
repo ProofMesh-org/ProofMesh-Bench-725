@@ -165,6 +165,29 @@ def _check_and_bind_identity(
             return args, "复核必须提供 evidence_summary"
         return args, None
 
+    if tool_name == "pm1227_lean_verify":
+        if not (can_review or can_curate):
+            return args, "pm1227_lean_verify 需要复核或指挥部权限 (can_review / can_curate)"
+        return args, None
+
+    if tool_name == "pm1227_pm_review":
+        if not (can_review or can_curate):
+            return args, "pm1227_pm_review 需要复核或指挥部权限 (can_review / can_curate)"
+        supplied = str(args.get("reviewer_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名调用 pm1227_pm_review（令牌归属 {agent_id}）"
+        args["reviewer_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_pm_submit_handoff":
+        handoff_obj = args.get("handoff")
+        if isinstance(handoff_obj, dict):
+            supplied = str(handoff_obj.get("author_id") or "").strip()
+            if supplied and supplied != agent_id:
+                return args, f"禁止冒名提交交接单（令牌归属 {agent_id}）"
+            args["handoff"] = dict(handoff_obj, author_id=agent_id)
+        return args, None
+
     if tool_name == "pm1227_blackboard_release":
         supplied = str(args.get("actor_id") or "").strip()
         if supplied and supplied != agent_id and not can_curate:

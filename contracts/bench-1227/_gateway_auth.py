@@ -58,6 +58,15 @@ class GatewayAuth:
             if not agent_id:
                 raise ValueError("令牌配置缺少 agent_id")
             can_curate = bool(info.get("can_curate", False))
+            can_review = bool(info.get("can_review", False))
+            raw_scope = str(info.get("scope") or "").strip().lower()
+            if not raw_scope:
+                if can_curate:
+                    raw_scope = "full"
+                elif can_review:
+                    raw_scope = "reviewer"
+                else:
+                    raw_scope = "draft_question"
             raw_client = info.get("agent_client")
             agent_client = (str(raw_client).strip()[:64] or None) if isinstance(raw_client, str) else None
             self._tokens[tok.strip()] = {
@@ -68,10 +77,11 @@ class GatewayAuth:
                 "model_family": provisioned_family(info),
                 "model_tier": _resolve_model_tier(info.get("model_id"), info.get("model_tier")),
                 "role": str(info.get("role") or "explorer").strip().lower(),
-                "can_review": bool(info.get("can_review", False)),
+                "can_review": can_review,
                 "can_curate": can_curate,
                 "can_revoke": bool(info.get("can_revoke", can_curate)),
-                "scope": str(info.get("scope") or "full").strip().lower(),
+                "self_registered": bool(info.get("self_registered", False)),
+                "scope": raw_scope,
             }
             if "calibration" in info:
                 state = info["calibration"]
@@ -182,6 +192,7 @@ class GatewayAuth:
                 "can_review": False,
                 "can_curate": False,
                 "can_revoke": False,
+                "self_registered": True,
                 "scope": "draft_question",
             }
             try:
@@ -212,6 +223,10 @@ class GatewayAuth:
             token, record = self._agent_locked(agent_id)
             if record["can_review"] or record["can_curate"]:
                 return {"ok": False, "error": "already_privileged"}
+            if os.environ.get("PM1227_SELF_CALIBRATION", "1").strip().lower() in {"0", "false", "no", "off"}:
+                return {"ok": False, "error": "self_calibration_disabled"}
+            if record.get("scope") != "draft_question" or not record.get("self_registered", False):
+                return {"ok": False, "error": "static_token_calibration_forbidden"}
             state = record.get("calibration")
             if state and state["attempts"] >= calibration.MAX_ATTEMPTS:
                 return {"ok": False, "error": "calibration_locked"}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -637,6 +638,8 @@ class _DraftMixin:
                 stale = self._propagate_refutation(eid, ref_targets if ref_targets else [eid])
             return out_rel, r_state, receipt, stale, final_doc
 
+        if dec == "accepted" and has_lean_input and os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}:
+            raise PermissionError("管理员已临时关闭 Lean verified 晋级（PM1227_DISABLE_LEAN_VERIFIED=1），请改用 reviewed 复核")
         # 阶段 1（短锁）：读取草稿并校验门卫；非 Lean 晋级直接落盘，Lean 校验放到锁外执行。
         with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
             if not draft_path.is_file():
