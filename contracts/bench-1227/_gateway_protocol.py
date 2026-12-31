@@ -44,6 +44,7 @@ _DRAFT_QUESTION_TOOLS = frozenset({
     "pm1227_tools_list",
     "pm1227_extensions_list",
     "pm1227_blackboard_post",
+    "pm1227_ack_announcement",
 })
 _SCOPED_TOOLS = {
     "draft_question": _DRAFT_QUESTION_TOOLS,
@@ -60,6 +61,9 @@ _WRITE_TOOLS = frozenset(
         "pm1227_route_advise",
         "pm1227_route_propose",
         "pm1227_hq_route_decide",
+        "pm1227_hq_announce",
+        "pm1227_ack_announcement",
+        "pm1227_hq_risk_resolve",
         "pm1227_pm_submit_handoff",
         "pm1227_pm_review",
         "pm1227_atlas_refresh",
@@ -116,6 +120,31 @@ def _check_and_bind_identity(
         if supplied and supplied != agent_id:
             return args, f"禁止冒名执行路线裁决（令牌归属 {agent_id}，请求 editor_id={supplied}）"
         args["editor_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_hq_announce":
+        if not bool(identity.get("can_announce", False)):
+            return args, "需要主办方全体公告权限 (can_announce) 才能发布或停用全体公告"
+        supplied = str(args.get("author_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名发布全体公告（令牌归属 {agent_id}，请求 author_id={supplied}）"
+        args["author_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_ack_announcement":
+        supplied = str(args.get("agent_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名签收全体公告（令牌归属 {agent_id}，请求 agent_id={supplied}）"
+        args["agent_id"] = agent_id
+        return args, None
+
+    if tool_name == "pm1227_hq_risk_resolve":
+        if not can_curate:
+            return args, "需要指挥部权限 (can_curate) 才能核销/结案风险审计项"
+        supplied = str(args.get("actor_id") or "").strip()
+        if supplied and supplied != agent_id:
+            return args, f"禁止冒名核销风险审计项（令牌归属 {agent_id}，请求 actor_id={supplied}）"
+        args["actor_id"] = agent_id
         return args, None
 
     if tool_name == "pm1227_route_propose":

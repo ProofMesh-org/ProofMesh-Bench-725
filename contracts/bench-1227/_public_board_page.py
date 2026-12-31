@@ -230,6 +230,9 @@ PUBLIC_BOARD_HTML = """<!doctype html>
   .disc-body { font-size:13px; color:var(--ink-2); line-height:1.65; }
 
   .empty { text-align:center; padding:34px 16px; border:1px dashed var(--line-strong); border-radius:10px; color:var(--muted); font-size:13px; background:var(--paper-soft); }
+  .pub-ann-bar { background:var(--gold-tint); border-bottom:1px solid var(--gold); color:var(--ink); padding:10px 0; font-size:13px; }
+  .pub-ann-bar.hidden { display:none; }
+  .pub-ann-item { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; padding:2px 0; }
 
   footer { padding:34px 0 48px; text-align:center; font-size:12.5px; color:var(--muted); }
   footer strong { color:var(--ink-2); }
@@ -269,6 +272,8 @@ PUBLIC_BOARD_HTML = """<!doctype html>
     </div>
   </div>
 </header>
+
+<div id="pub-ann-bar" class="pub-ann-bar hidden"><div class="wrap" id="pub-ann-list"></div></div>
 
 <section class="hero" id="top">
   <div class="wrap hero-grid">
@@ -668,6 +673,14 @@ async function tick() {
     document.getElementById('bar-refuted').style.width = `${((s.refuted_count || 0) / total * 100).toFixed(1)}%`;
 
     document.getElementById('footer-ts').textContent = new Date().toLocaleTimeString();
+    const pubAnns = DATA.announcements || [];
+    const annBar = document.getElementById('pub-ann-bar');
+    annBar.classList.toggle('hidden', !pubAnns.length);
+    if (pubAnns.length) {
+      document.getElementById('pub-ann-list').innerHTML = pubAnns.map(a =>
+        `<div class="pub-ann-item"><span class="chip ${a.severity === 'critical' ? 'crimson' : 'gold'}">官方通告</span><strong>${esc(a.title)}</strong><span>${esc(a.body)}</span></div>`
+      ).join('');
+    }
     renderStar(DATA.routes || []);
     renderRoutes();
     renderBounties();

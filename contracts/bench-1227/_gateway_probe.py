@@ -89,17 +89,36 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
         "collusion_pair_count": 0,
         "stale_recheck_count": 0,
         "unconditional_unverified_count": 0,
+        "high_risk_pending_count": 0,
+        "high_risk_resolved_count": 0,
+        "collusion_pending_count": 0,
+        "collusion_resolved_count": 0,
+        "pending_total": 0,
+        "resolved_total": 0,
     }
     if bb is not None:
         try:
             rrep = scan_kb_risk(bb.root, sample_size=5)
             tc = rrep.get("tier_counts") or {}
+            rs = rrep.get("resolution_summary") or {}
+            high_cnt = int(tc.get("high", 0))
+            col_cnt = len(rrep.get("collusion_pairs") or [])
+            high_pend = int(rs.get("high_risk_pending", high_cnt))
+            high_res = int(rs.get("high_risk_resolved", 0))
+            col_pend = int(rs.get("collusion_pending", col_cnt))
+            col_res = int(rs.get("collusion_resolved", 0))
             risk_summary = {
-                "high_risk_count": int(tc.get("high", 0)),
+                "high_risk_count": high_cnt,
                 "medium_risk_count": int(tc.get("medium", 0)),
-                "collusion_pair_count": len(rrep.get("collusion_pairs") or []),
+                "collusion_pair_count": col_cnt,
                 "stale_recheck_count": len(rrep.get("stale_recheck_ids") or []),
                 "unconditional_unverified_count": len(rrep.get("unconditional_unverified_ids") or []),
+                "high_risk_pending_count": high_pend,
+                "high_risk_resolved_count": high_res,
+                "collusion_pending_count": col_pend,
+                "collusion_resolved_count": col_res,
+                "pending_total": int(rs.get("total_pending", high_pend + col_pend)),
+                "resolved_total": int(rs.get("total_resolved", high_res + col_res)),
             }
         except Exception:
             pass
@@ -172,17 +191,23 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
             "code": "insufficient_certified_families",
             "message": f"存在 {double_review_cnt} 个双审悬赏，但当前已认证审稿家族仅 {len(certified_fams)} 个（需 ≥2）",
         })
-    if risk_summary["high_risk_count"] > 0:
+    if risk_summary["high_risk_pending_count"] > 0:
         anomalies.append({
             "severity": "warn",
             "code": "high_risk_cards_detected",
-            "message": f"风险扫库发现 {risk_summary['high_risk_count']} 张高风险正式卡待 HQ 抽查",
+            "message": (
+                f"风险扫库发现 {risk_summary['high_risk_pending_count']} 张高风险正式卡待处理"
+                f"（已复核 {risk_summary['high_risk_resolved_count']}）"
+            ),
         })
-    if risk_summary["collusion_pair_count"] > 0:
+    if risk_summary["collusion_pending_count"] > 0:
         anomalies.append({
             "severity": "warn",
             "code": "collusion_pairs_detected",
-            "message": f"风险扫库发现 {risk_summary['collusion_pair_count']} 组同对高频互审（≥3 次）疑似串通",
+            "message": (
+                f"风险扫库发现 {risk_summary['collusion_pending_count']} 组疑似串通互审对待处理"
+                f"（已复核 {risk_summary['collusion_resolved_count']}）"
+            ),
         })
     if not subsystems["atlas_enabled"]:
         anomalies.append({"severity": "warn", "code": "atlas_disabled", "message": "pm-atlas 常驻检索引擎未加载"})
