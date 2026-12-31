@@ -18,6 +18,10 @@ def _post(args, ctx):
 def _list(args, ctx):
     if "channel" in args and not isinstance(args["channel"], str):
         raise ValueError("channel 必须为字符串")
+    if "query" in args and not isinstance(args["query"], str):
+        raise ValueError("query 必须为字符串")
+    if "author_id" in args and not isinstance(args["author_id"], str):
+        raise ValueError("author_id 必须为字符串")
     return ctx.list_channel_posts(**args)
 
 
@@ -55,13 +59,15 @@ TOOLS = [
     },
     {
         "name": CHANNEL_LIST,
-        "description": "列出最近的频道消息，可按频道筛选。",
+        "description": "列出最近的频道消息，可按频道、关键词（如 bounty_id）或作者筛选。",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "channel": _CHANNEL,
                 "limit": {"type": "integer", "minimum": 1, "maximum": CHANNEL_LIST_LIMIT, "default": 20},
+                "query": {"type": "string", "maxLength": 120, "description": "可选：按 post_id/author_id/正文字段做不区分大小写子串筛选（如 bty-hq-s23）"},
+                "author_id": {"type": "string", "description": "可选：精确按作者 ID 筛选"},
             },
         },
         "handler": _list,

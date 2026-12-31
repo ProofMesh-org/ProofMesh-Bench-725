@@ -332,10 +332,35 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             stream.write(raw)
         return {"ok": True, "post": post}
 
-    def list_channel_posts(self, *, channel: str | None = None, limit: int = 20) -> dict[str, Any]:
-        """每个频道只读末尾的有限字节，再合并为最新消息列表。"""
+    def list_channel_posts(
+        self,
+        *,
+        channel: str | None = None,
+        limit: int = 20,
+        query: str | None = None,
+        author_id: str | None = None,
+    ) -> dict[str, Any]:
+        """每个频道只读末尾的有限字节，再合并为最新消息列表；支持按 query / author_id 筛选。"""
         if type(limit) is not int or not 1 <= limit <= CHANNEL_LIST_LIMIT:
             raise ValueError(f"limit 必须是 1–{CHANNEL_LIST_LIMIT} 的整数")
+        needle: str | None = None
+        if query is not None:
+            if not isinstance(query, str):
+                raise ValueError("query 必须为字符串")
+            q = query.strip()
+            if len(q) > 120:
+                raise ValueError("query 长度不能超过 120 字符")
+            if q:
+                needle = q.lower()
+        author_filter: str | None = None
+        if author_id is not None:
+            if not isinstance(author_id, str):
+                raise ValueError("author_id 必须为字符串")
+            af = author_id.strip()
+            if af:
+                author_filter = _safe_id(af, "author_id")
+        filtering = needle is not None or author_filter is not None
+        scan_limit = min(500, max(limit * 10, 200)) if filtering else limit
         posts = []
         for name in CHANNEL_FIELDS if channel is None else (channel,):
             path = self._channel_path(name)
@@ -343,24 +368,36 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
                 continue
             with path.open("rb") as stream:
                 size = stream.seek(0, os.SEEK_END)
-                stream.seek(max(0, size - limit * _CHANNEL_RECORD_BYTES))
-                lines = stream.read(limit * _CHANNEL_RECORD_BYTES).split(b"\n")
+                stream.seek(max(0, size - scan_limit * _CHANNEL_RECORD_BYTES))
+                lines = stream.read(scan_limit * _CHANNEL_RECORD_BYTES).split(b"\n")
             # Ignore an incomplete final append and never return arbitrary imported metadata.
-            for line in lines[:-1][-limit:]:
+            for line in lines[:-1][-scan_limit:]:
                 try:
                     row = json.loads(line)
                     if row["channel"] != name or not isinstance(row["created_at"], str):
                         continue
-                    posts.append({
+                    post_obj = {
                         "post_id": _safe_id(row["post_id"]), "channel": name,
                         "author_id": _safe_id(row["author_id"]),
                         "fields": _channel_fields(name, row["fields"]),
                         "created_at": row["created_at"],
-                    })
+                    }
                 except (KeyError, TypeError, ValueError, RecursionError):
                     continue
+                if author_filter is not None and post_obj["author_id"] != author_filter:
+                    continue
+                if needle is not None:
+                    haystack = " ".join(
+                        [post_obj["post_id"], post_obj["author_id"], *post_obj["fields"].values()]
+                    ).lower()
+                    if needle not in haystack:
+                        continue
+                posts.append(post_obj)
         posts.sort(key=lambda row: row["created_at"], reverse=True)
-        return {"ok": True, "posts": posts[:limit]}
+        out: dict[str, Any] = {"ok": True, "posts": posts[:limit]}
+        if filtering:
+            out["matched_total"] = len(posts)
+        return out
 
     def list_tools(self, *, category: str | None = None) -> dict[str, Any]:
         """读取第三方工具库风格注册表（`tools/registry.json`）。"""
