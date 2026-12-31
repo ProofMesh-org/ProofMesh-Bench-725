@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import math
 import stat
@@ -272,6 +273,19 @@ class Research1227App:
                 )
                 return _mcp_tool_result(res, is_error=not ok)
 
+            known_names = sorted(
+                {s["name"] for s in TOOL_SPECS}
+                | ({s["name"] for s in _CALIBRATION_SPECS} if (meta or {}).get("calibrate") else set())
+                | {s["name"] for s in self.extension_registry.tool_specs()}
+            )
+            suggestions: list[str] = []
+            for prefixed in (f"pm1227_{name}", f"ext_{name}"):
+                if prefixed in known_names and prefixed not in suggestions:
+                    suggestions.append(prefixed)
+            for cand in difflib.get_close_matches(name, known_names, n=3, cutoff=0.45):
+                if cand not in suggestions:
+                    suggestions.append(cand)
+            suggestions = suggestions[:3]
             self.telemetry.record(
                 tool=name,
                 ok=False,
@@ -280,7 +294,15 @@ class Research1227App:
                 error_message=f"未知工具：{name}",
                 meta=meta,
             )
-            return _mcp_tool_result({"ok": False, "error": f"unknown_tool:{name}"}, is_error=True)
+            return _mcp_tool_result(
+                {
+                    "ok": False,
+                    "error": f"unknown_tool:{name}",
+                    "message": f"未知工具：{name}",
+                    "suggestions": suggestions,
+                },
+                is_error=True,
+            )
 
         except pm_bridge.BridgeError as exc:
             self.telemetry.record(

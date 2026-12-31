@@ -38,6 +38,7 @@ try:
     import calibration
     from blackboard import provisioned_family
     from extensions import CHANNEL_LIST, CHANNEL_POST
+    from _mcp_specs import TOOL_SPECS, _CALIBRATION_SPECS
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
@@ -737,25 +738,31 @@ class BlackboardGatewayServer:
                         return
                     tool_name = str(params.get("name") or "")
                     if identity is not None:
-                        identity_args = dict(params.get("arguments") or {})
-                        bound_args, err = _check_and_bind_identity(tool_name, identity_args, identity)
-                        if err is not None:
-                            gw.app.telemetry.record(
-                                tool=tool_name, ok=False, error_category="forbidden", meta=meta,
-                                duration_ms=(time.perf_counter() - request_started) * 1000,
-                            )
-                            self._send_json(
-                                403,
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": msg.get("id"),
-                                    "error": {"code": -32003, "message": err},
-                                },
-                                extra_headers=req_hdr,
-                            )
-                            return
-                        params["arguments"] = bound_args
-                        msg = dict(msg, params=params)
+                        known_tools = (
+                            {s["name"] for s in TOOL_SPECS}
+                            | ({s["name"] for s in _CALIBRATION_SPECS} if gw.auth.calibrate else set())
+                            | {s["name"] for s in gw.app.extension_registry.tool_specs()}
+                        )
+                        if tool_name in known_tools or tool_name.startswith("ext_"):
+                            identity_args = dict(params.get("arguments") or {})
+                            bound_args, err = _check_and_bind_identity(tool_name, identity_args, identity)
+                            if err is not None:
+                                gw.app.telemetry.record(
+                                    tool=tool_name, ok=False, error_category="forbidden", meta=meta,
+                                    duration_ms=(time.perf_counter() - request_started) * 1000,
+                                )
+                                self._send_json(
+                                    403,
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "id": msg.get("id"),
+                                        "error": {"code": -32003, "message": err},
+                                    },
+                                    extra_headers=req_hdr,
+                                )
+                                return
+                            params["arguments"] = bound_args
+                            msg = dict(msg, params=params)
 
                 pending_anns: dict[str, list[dict[str, Any]]] = {"active": [], "pending_ack": []}
                 if method == "tools/call" and identity is not None and gw.app.blackboard is not None:

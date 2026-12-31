@@ -105,10 +105,19 @@ class ExtensionContext:
             return {"ok": False, "error": "blackboard_not_configured"}
         return self._blackboard.post_channel(channel=channel, author_id=author_id, fields=fields)
 
-    def list_channel_posts(self, *, channel: str | None = None, limit: int = 20) -> dict[str, Any]:
+    def list_channel_posts(
+        self,
+        *,
+        channel: str | None = None,
+        limit: int = 20,
+        query: str | None = None,
+        author_id: str | None = None,
+    ) -> dict[str, Any]:
         if self._blackboard is None:
             return {"ok": False, "error": "blackboard_not_configured"}
-        return self._blackboard.list_channel_posts(channel=channel, limit=limit)
+        return self._blackboard.list_channel_posts(
+            channel=channel, limit=limit, query=query, author_id=author_id
+        )
 
     def post_draft(
         self,

@@ -68,6 +68,47 @@ class _BountyMixin:
             _atomic_write_json(bp, doc)
             return dict(target)
 
+    def _mark_bounty_in_review_after_promotion(
+        self,
+        bounty_id: str,
+        entry_id: str,
+        author_id: str,
+        reviewer_id: str,
+        expected_generation: int | None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any] | None:
+        """非 HQ 审稿晋级后（未传 bounty_action），将对应活跃悬赏自动转入 in_review 防超时重开。"""
+        if expected_generation is None or int(expected_generation) <= 0:
+            return None
+        bp = self._bounties_path()
+        with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
+            doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
+            bounties = list(doc.get("bounties") or [])
+            target = next((b for b in bounties if b.get("id") == bounty_id), None)
+            if target is None:
+                return None
+            if int(target.get("claim_generation", 0)) <= 0:
+                return None
+            if int(target.get("claim_generation", 0)) != int(expected_generation):
+                return None
+            current_rev = int(target.get("bounty_revision") or 1)
+            if expected_revision is not None and current_rev != int(expected_revision):
+                return None
+            if str(target.get("status") or "") not in ("claimed", "in_review"):
+                return None
+            now = self._now_iso()
+            target["status"] = "in_review"
+            target["delivered_entry_id"] = entry_id
+            target["delivered_by"] = author_id or target.get("claimed_by")
+            target["reviewed_by"] = reviewer_id
+            target["awaiting_hq_acceptance"] = True
+            target["lease_expires_at"] = None
+            target["updated_at"] = now
+            doc["updated_at"] = now
+            doc["bounties"] = bounties
+            _atomic_write_json(bp, doc)
+            return dict(target)
+
     def claim_bounty(
         self,
         bounty_id: str,
@@ -248,9 +289,10 @@ class _BountyMixin:
                             pending_delivery_ids.append(str(ddoc.get("entry_id") or p.stem))
             if pending_delivery_ids:
                 target["status"] = "in_review"
-                target["delivered_by"] = aid
+                target["delivered_by"] = target.get("delivered_by") or aid
                 target["delivered_at"] = now_str
                 target["in_review_draft_ids"] = pending_delivery_ids
+                target["awaiting_hq_acceptance"] = True
                 target["last_released_by"] = aid
                 target["release_reason"] = str(reason or "已提交交付稿等待复核").strip()[:300]
                 target["released_at"] = now_str
@@ -331,26 +373,75 @@ class _BountyMixin:
                     min_model_tier = str(item.get("min_model_tier") or "L").strip().upper()
                     if min_model_tier not in ("S", "L"):
                         raise ValueError(f"悬赏 {bid} min_model_tier 非法：{min_model_tier!r}，仅允许 'S' 或 'L'")
-                    bounties.append(
-                        {
-                            "id": bid,
-                            "title": title[:160],
-                            "role": role,
-                            "task_type": _task_type(item),
-                            "min_model_tier": min_model_tier,
-                            "requires_double_review": _requires_double_review(item),
-                            "claim_generation": 0,
-                            "bounty_revision": 1,
-                            "priority": priority,
-                            "status": "open",
-                            "claimed_by": None,
-                            "claimed_role": None,
-                            "claimed_at": None,
-                            "lease_expires_at": None,
-                            "created_at": now,
-                            "created_by": eid,
-                        }
-                    )
+                    raw_summary = item.get("summary")
+                    summary_val: str | None = None
+                    if raw_summary is not None:
+                        if not isinstance(raw_summary, str):
+                            raise ValueError(f"悬赏 {bid} summary 必须为字符串")
+                        s = raw_summary.strip()
+                        if s:
+                            summary_val = s[:2000]
+                    # 绝不静默丢弃超长标题后半句：超长时保留前 240 字作标题并自动将全文写入 summary。
+                    if len(title) > 240 and summary_val is None:
+                        summary_val = title[:2000]
+                    raw_acc = item.get("acceptance_criteria")
+                    if raw_acc is None and "acceptance" in item:
+                        raw_acc = item.get("acceptance")
+                    acceptance_val: str | list[str] | None = None
+                    if raw_acc is not None:
+                        if isinstance(raw_acc, str):
+                            acc_s = raw_acc.strip()
+                            if acc_s:
+                                acceptance_val = acc_s[:2000]
+                        elif isinstance(raw_acc, list) and all(isinstance(x, str) for x in raw_acc):
+                            acc_list = [x.strip()[:400] for x in raw_acc if x.strip()][:16]
+                            if acc_list:
+                                acceptance_val = acc_list
+                        else:
+                            raise ValueError(f"悬赏 {bid} acceptance_criteria 必须为字符串或字符串数组")
+                    raw_refs = item.get("refs")
+                    refs_val: list[str] | None = None
+                    if raw_refs is not None:
+                        if not isinstance(raw_refs, list) or not all(isinstance(x, str) for x in raw_refs):
+                            raise ValueError(f"悬赏 {bid} refs 必须为字符串数组")
+                        cleaned_refs = [x.strip()[:240] for x in raw_refs if x.strip()][:24]
+                        if cleaned_refs:
+                            refs_val = cleaned_refs
+                    raw_spec_ref = item.get("spec_ref")
+                    spec_ref_val: str | None = None
+                    if raw_spec_ref is not None:
+                        if not isinstance(raw_spec_ref, str):
+                            raise ValueError(f"悬赏 {bid} spec_ref 必须为字符串")
+                        sr = raw_spec_ref.strip()
+                        if sr:
+                            spec_ref_val = sr[:200]
+                    new_bounty: dict[str, Any] = {
+                        "id": bid,
+                        "title": title[:240],
+                        "role": role,
+                        "task_type": _task_type(item),
+                        "min_model_tier": min_model_tier,
+                        "requires_double_review": _requires_double_review(item),
+                        "claim_generation": 0,
+                        "bounty_revision": 1,
+                        "priority": priority,
+                        "status": "open",
+                        "claimed_by": None,
+                        "claimed_role": None,
+                        "claimed_at": None,
+                        "lease_expires_at": None,
+                        "created_at": now,
+                        "created_by": eid,
+                    }
+                    if summary_val is not None:
+                        new_bounty["summary"] = summary_val
+                    if acceptance_val is not None:
+                        new_bounty["acceptance_criteria"] = acceptance_val
+                    if refs_val is not None:
+                        new_bounty["refs"] = refs_val
+                    if spec_ref_val is not None:
+                        new_bounty["spec_ref"] = spec_ref_val
+                    bounties.append(new_bounty)
                     existing_ids.add(bid)
                     added_ids.append(bid)
                     bounties_dirty = True
@@ -377,7 +468,7 @@ class _BountyMixin:
                 return "\n".join(lines)
 
             b_rows = [
-                f"| `{b.get('id')}` | `{b.get('role')}` | `{str(b.get('min_model_tier') or 'L').upper()}` | {b.get('priority', '-')} | {b.get('title', '')} | {b.get('claimed_by') or '待认领'} |"
+                f"| `{b.get('id')}` | `{b.get('role')}` | `{str(b.get('min_model_tier') or 'L').upper()}` | {b.get('priority', '-')} | {str(b.get('title', '')).replace(chr(10), ' ').replace('|', chr(92) + '|')} | {b.get('claimed_by') or '待认领'} |"
                 for b in bounties
                 if b.get("status") in ("open", "claimed")
             ]

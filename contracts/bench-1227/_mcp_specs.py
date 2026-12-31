@@ -375,7 +375,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "editor_id": {"type": "string"},
                 "note": {"type": "string"},
                 "add_bounties": {"type": "array", "items": {"type": "object"},
-                                 "description": "每项含 id、title、role，可选 task_type 指定短租或长租任务类型"},
+                                 "description": "每项含 id、title（超 240 字自动保留全文至 summary）、role，可选 task_type、min_model_tier、summary、acceptance_criteria、refs、spec_ref"},
                 "close_bounty_ids": {"type": "array", "items": {"type": "string"}},
             },
         },

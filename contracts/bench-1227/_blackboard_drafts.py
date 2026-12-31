@@ -62,6 +62,23 @@ def _infer_declared_family(model_id: str | None) -> str | None:
     return None
 
 
+_GITHUB_SYNC_NOTE = "网关当前未开启实时 auto_push，github_url 需批次推送后生效；请直接用 pm1227_blackboard_get_card 读取全文"
+
+
+def _github_auto_push_enabled() -> bool:
+    return os.environ.get("PM1227_KB_AUTO_PUSH", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _github_push_hint(auto_push: bool) -> dict[str, Any]:
+    hint: dict[str, Any] = {
+        "read_via": "pm1227_blackboard_get_card",
+        "github_pushed": auto_push,
+    }
+    if not auto_push:
+        hint["github_url_note"] = _GITHUB_SYNC_NOTE
+    return hint
+
+
 class _DraftMixin:
     def _find_formal_path(self, entry_id: str) -> Path | None:
         kb_v3 = self._kb_v3_dir()
@@ -475,6 +492,7 @@ class _DraftMixin:
             "category": cat,
             "path": rel,
             "github_url": self.github_blob(rel),
+            **_github_push_hint(_github_auto_push_enabled()),
             "card": doc,
         }
 
@@ -640,7 +658,7 @@ class _DraftMixin:
                     "category": cat,
                     "path": rel,
                     "github_url": self.github_blob(rel),
-                    "read_via": "pm1227_blackboard_get_card",
+                    **_github_push_hint(_github_auto_push_enabled()),
                     "notice": "该草稿已晋级为正式卡片；后续请直接调用 pm1227_blackboard_get_card 读取。",
                     "card": card_doc,
                     "draft": card_doc,
@@ -952,7 +970,7 @@ class _DraftMixin:
                         "note": note,
                         "reviewed_at": now,
                         "model_id": model_id.strip(),
-                        "model_family": family,
+                        "model_family": display_family,
                         "model_family_verified": family is not None,
                         "verification_method": verification_method.strip(),
                         "evidence_summary": evidence_summary.strip(),
@@ -978,9 +996,11 @@ class _DraftMixin:
                         "verification_status": str(f_doc.get("verification_status") or "reviewed"),
                         "needs_hq_review": bool(f_doc.get("needs_hq_review")),
                         "hq_reason": f_doc.get("hq_reason"),
-                        "model_family": family,
+                        "model_family": display_family,
+                        "model_family_verified": family is not None,
                         "path": f_rel,
                         "github_url": self.github_blob(f_rel),
+                        **_github_push_hint(_github_auto_push_enabled()),
                         "review_count": len(f_hist),
                     }
                 if formal_path is not None:
@@ -1078,7 +1098,21 @@ class _DraftMixin:
                     expected_revision=doc.get("bounty_revision"),
                     delivered_entry_id=eid,
                 )
+        elif bounty_id and not bounty_action and pending not in ("needs_second_review", "disputed") and result_state in ("reviewed", "verified"):
+            bounty_updated = self._mark_bounty_in_review_after_promotion(
+                str(bounty_id),
+                eid,
+                str(doc.get("author_id") or ""),
+                rid,
+                doc.get("claim_generation"),
+                expected_revision=doc.get("bounty_revision"),
+            )
 
+        extra_read_hint = (
+            {"read_via": "pm1227_blackboard_get_draft"}
+            if result_state == "draft"
+            else _github_push_hint(_github_auto_push_enabled())
+        )
         return {
             "ok": True,
             "entry_id": eid,
@@ -1092,6 +1126,7 @@ class _DraftMixin:
             "path": rel_out,
             "local_draft_only": result_state == "draft",
             "github_url": None if result_state == "draft" else self.github_blob(rel_out),
+            **extra_read_hint,
             "lean_receipt": lean_receipt,
             "marked_stale_entries": marked_stale,
             "bounty_updated": bounty_updated,
