@@ -8,7 +8,9 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = REPO_ROOT / "contracts" / "bench-1227"
@@ -208,6 +210,50 @@ class T08LeasesAndAuthDefaultsTests(unittest.TestCase):
                             self.assertEqual(current["last_heartbeat"]["progress_note"], "progress")
                         else:
                             self.assertEqual(current["status"], "open")
+
+    def test_late_submission_requires_a_live_claim_even_at_same_generation(self):
+        for case in ("release", "reap", "expired", "other_author", "in_review"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                bb = BlackboardStore(_make_kb_repo(Path(td)))
+                bid = "bty-race-1"
+                claim = bb.claim_bounty(bid, "alice", "explorer")["bounty"]
+                gen = claim["claim_generation"]
+                post = dict(entry_id="late", category="routes", author_id="alice",
+                            goal="Goal", findings="Result", barriers="Open", bounty_id=bid)
+                if case == "in_review":
+                    bb.post_card(**dict(post, entry_id="pending"), expected_generation=gen)
+                if case in ("release", "in_review"):
+                    bb.release_bounty(bid, "alice", expected_generation=gen)
+                if case == "other_author":
+                    post["author_id"] = "bob"
+
+                # At the exact expiry boundary the on-disk record may still be claimed.
+                now = (datetime.fromisoformat(claim["lease_expires_at"].replace("Z", "+00:00"))
+                       if case in ("expired", "reap") else bb._now_utc())
+                with patch.object(bb, "_now_utc", return_value=now):
+                    if case == "reap":
+                        self.assertIn(bid, bb.curate_digest(editor_id="editor")["reaped_expired_ids"])
+                    path = bb.root / "blackboard/bounties.json"
+                    before = path.read_bytes()
+                    bounty = json.loads(before)["bounties"][0]
+                    self.assertEqual(bounty["claim_generation"], gen)
+                    status = {"release": "open", "reap": "open", "in_review": "in_review"}
+                    self.assertEqual(bounty["status"], status.get(case, "claimed"))
+                    with self.assertRaisesRegex(RuntimeError, "stale_claim_generation"):
+                        bb.post_card(**post, expected_generation=gen)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertFalse((bb.root / "kb/v3/_drafts/late.json").exists())
+
+                if case in ("release", "reap"):
+                    # Only a fresh submission without a lease token may bind the open bounty.
+                    res = bb.post_card(**post)
+                    self.assertEqual(json.loads((bb.root / res["path"]).read_bytes())["claim_status"], "open")
+                    review = bb.review_draft(
+                        "late", "bob", "accepted", "Reviewed open submission",
+                        model_id="local", verification_method="analytic_check",
+                        evidence_summary="Checked the open result", bounty_action="complete",
+                    )
+                    self.assertEqual(review["bounty_updated"]["status"], "completed")
 
     def test_generation_is_strict_and_force_is_separate(self):
         with tempfile.TemporaryDirectory() as td:

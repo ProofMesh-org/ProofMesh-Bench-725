@@ -410,9 +410,13 @@ class _DraftMixin:
                 card["bounty_revision"] = int(linked.get("bounty_revision") or 1)
                 owned = (linked.get("status") == "claimed" and linked.get("claimed_by") == aid
                          and not _is_bounty_expired(linked, self._now_utc()))
-                if owned or expected_generation is not None:
+                # Release and reap preserve the generation. A leased request must
+                # never fall back to an open submission or an unbound draft.
+                if expected_generation is not None and not owned:
+                    raise RuntimeError("stale_claim_generation: 投稿需要本人当前有效的认领")
+                if owned:
                     _check_claim_generation(linked, expected_generation)
-                if linked.get("status") == "open" or owned:
+                if owned or linked.get("status") == "open":
                     card["claim_generation"] = linked.get("claim_generation", 0)
                     card["claim_status"] = linked["status"]
             _atomic_write_json(draft_path, card)
