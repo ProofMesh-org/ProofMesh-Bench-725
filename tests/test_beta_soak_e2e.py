@@ -128,7 +128,8 @@ class BetaSoakTests(unittest.TestCase):
 
     def post(self, token, key, bounty=None):
         return self.rpc(token, BOARD + "post", entry_id=key, category="routes", goal="Test endpoint",
-                        findings="soakmarker at n=30", barriers="Missing bound", bounty_id=bounty)
+                        findings="soakmarker at n=30", barriers="Missing bound",
+                        evidence=["soak:n=30"], bounty_id=bounty)
 
     def review(self, token, key, decision="accepted", **args):
         return self.rpc(token, BOARD + "review", entry_id=key, decision=decision, note="Checked n=30",
