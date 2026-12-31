@@ -18,8 +18,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ProofMesh-org/ProofMesh-KB-725-1227
-          # Keep retrieval scores and corpus fixtures reproducible across live board syncs.
-          # kb-audit.yml independently checks the current KB main branch.
+          # 固定静态基准快照以保证 retrieval_v3_eval 与检索回归可复现；最新 main 仍由 kb-audit.yml 持续审计。
           ref: 9a362c79e668ceb98d2376d0f29cf8d4a3ddeaac
           path: external_kb
           persist-credentials: false

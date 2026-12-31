@@ -1,7 +1,7 @@
 """Optional structured discussion channels. Only the gateway binds token identities."""
 
 from blackboard import CHANNEL_FIELDS, CHANNEL_FIELD_LIMIT, CHANNEL_LIST_LIMIT
-from extensions import CHANNEL_LIST, CHANNEL_POST
+from extensions import CHANNEL_LIST, CHANNEL_POST, CHANNEL_RETRACT
 
 EXTENSION_MANIFEST = {
     "id": "blackboard-channels",
@@ -23,6 +23,10 @@ def _list(args, ctx):
     if "author_id" in args and not isinstance(args["author_id"], str):
         raise ValueError("author_id 必须为字符串")
     return ctx.list_channel_posts(**args)
+
+
+def _retract(args, ctx):
+    return ctx.retract_channel_post(**args)
 
 
 def _template(channel, keys):
@@ -68,8 +72,24 @@ TOOLS = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": CHANNEL_LIST_LIMIT, "default": 20},
                 "query": {"type": "string", "maxLength": 120, "description": "可选：按 post_id/author_id/正文字段做不区分大小写子串筛选（如 bty-hq-s23）"},
                 "author_id": {"type": "string", "description": "可选：精确按作者 ID 筛选"},
+                "include_retracted": {"type": "boolean", "default": False, "description": "可选：是否包含已撤回消息"},
             },
         },
         "handler": _list,
+    },
+    {
+        "name": CHANNEL_RETRACT,
+        "description": "撤回自己发布的频道消息（保留追加墓碑，不篡改原始记录）。",
+        "inputSchema": {
+            "type": "object",
+            "required": ["post_id", "author_id"],
+            "additionalProperties": False,
+            "properties": {
+                "post_id": {"type": "string"},
+                "author_id": {"type": "string"},
+                "reason": {"type": "string", "maxLength": 300},
+            },
+        },
+        "handler": _retract,
     },
 ]

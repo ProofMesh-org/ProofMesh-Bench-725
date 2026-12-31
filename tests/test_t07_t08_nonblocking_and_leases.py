@@ -255,6 +255,24 @@ class T08LeasesAndAuthDefaultsTests(unittest.TestCase):
                     )
                     self.assertEqual(review["bounty_updated"]["status"], "completed")
 
+    def test_rejected_revision_cannot_replace_original_after_reap(self):
+        with tempfile.TemporaryDirectory() as td:
+            bb = BlackboardStore(_make_kb_repo(Path(td)))
+            bid = "bty-race-1"
+            claim = bb.claim_bounty(bid, "alice", "explorer")["bounty"]
+            fields = dict(category="routes", author_id="alice", goal="Goal", findings="Result",
+                          barriers="Open", expected_generation=claim["claim_generation"])
+            first = bb.post_card(entry_id="first", bounty_id=bid, **fields)
+            path = bb.root / first["path"]
+            before = path.read_bytes()
+            expiry = datetime.fromisoformat(claim["lease_expires_at"].replace("Z", "+00:00"))
+            with patch.object(bb, "_now_utc", return_value=expiry):
+                self.assertIn(bid, bb.curate_digest(editor_id="editor")["reaped_expired_ids"])
+            with self.assertRaisesRegex(RuntimeError, "stale_claim_generation"):
+                bb.post_card(entry_id="late", revises="first", **fields)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(path.with_name("late.json").exists())
+
     def test_generation_is_strict_and_force_is_separate(self):
         with tempfile.TemporaryDirectory() as td:
             bb = BlackboardStore(_make_kb_repo(Path(td)))
