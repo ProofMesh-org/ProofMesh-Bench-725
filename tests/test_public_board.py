@@ -77,7 +77,7 @@ class PublicBoardTests(unittest.TestCase):
                                 "claimed_by": "real-user-alice",
                                 "lease_expires_at": "2099-01-01T00:00:00Z",
                                 "last_heartbeat": {
-                                    "progress_note": "进度正常，Bearer SuperSecretToken1234567890 与 passkey=abc999 已处理",
+                                    "progress_note": "进度正常，由 real-user-alice 推进，Bearer SuperSecretToken1234567890 与 passkey=abc999 已处理",
                                 },
                             }
                         ],
