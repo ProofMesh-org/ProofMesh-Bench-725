@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -329,7 +330,8 @@ def _posix_lean_rlimits(timeout: float):
     return _apply
 
 
-def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple[int, str, str, bool]:
+def _run_lean_command(command: list[str], program: str, timeout: float, *,
+                      supervised: bool = False) -> tuple[int, str, str, bool]:
     """Run Lean in its own process group with minimal env and POSIX resource limits."""
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.PIPE,
@@ -337,7 +339,7 @@ def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple
         "stderr": subprocess.PIPE,
         "encoding": "utf-8",
         "env": _sanitized_lean_env(),
-        "start_new_session": (os.name == "posix"),
+        "start_new_session": (os.name == "posix" and not supervised),
     }
     if os.name == "posix":
         popen_kwargs["preexec_fn"] = _posix_lean_rlimits(timeout)
@@ -345,7 +347,10 @@ def _run_lean_command(command: list[str], program: str, timeout: float) -> tuple
     try:
         stdout, stderr = proc.communicate(program + "\n", timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
+        if supervised:
+            proc.kill()  # The gateway owns the process group and checks it before releasing its slot.
+        else:
+            _kill_process_group(proc)
         try:
             stdout, stderr = proc.communicate(timeout=1.0)
         except subprocess.TimeoutExpired:
@@ -367,8 +372,15 @@ def _run_lean_driver(request: dict[str, Any]) -> int:
     args = (nonce, request["source"], target, request["helper"], request["original"])
     program = _LEAN_DRIVER + "run_cmd report " + " ".join(json.dumps(s, ensure_ascii=False) for s in args)
     try:
+        deadline = request.get("online_deadline")
+        timeout = request["timeout"]
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                print(json.dumps({"reason": "timeout"}), file=sys.stderr)
+                return 2
         returncode, stdout, stderr, timed_out = _run_lean_command(
-            request["command"], program, request["timeout"]
+            request["command"], program, timeout, supervised=deadline is not None
         )
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         reason = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "lean_missing"
@@ -430,8 +442,83 @@ def _run_lean_driver(request: dict[str, Any]) -> int:
     return 1 if data.get("failed") else 0
 
 
+class _OnlineAbort(RuntimeError):
+    """No online kernel receipt may survive this outcome."""
+
+
+def _reap_online_driver(proc: subprocess.Popen[str]) -> bool:
+    """The driver and its supervised child share one POSIX process group."""
+    clean = True
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        clean = False
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        clean = False
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                clean = False
+    # The group may outlive its leader until adopted children have been reaped.
+    for _ in range(20):
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return clean
+        except OSError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def _online_driver(command: list[str], payload: str, deadline: float,
+                   cancelled: Callable[[], bool] | None) -> subprocess.CompletedProcess[str]:
+    if os.name != "posix":
+        raise _OnlineAbort("lean_supervisor_unavailable")
+    if cancelled and cancelled():
+        raise _OnlineAbort("lean_disconnected")
+    if time.monotonic() >= deadline:
+        raise _OnlineAbort("timeout")
+    proc = subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8", start_new_session=True, env=_sanitized_lean_env(),
+    )
+    try:
+        data: str | None = payload
+        while True:
+            if cancelled and cancelled():
+                raise _OnlineAbort("lean_disconnected")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise _OnlineAbort("timeout")
+            try:
+                stdout, stderr = proc.communicate(data, timeout=min(left, 0.25))
+            except subprocess.TimeoutExpired:
+                data = None  # Continue the same operation. Never resubmit the request.
+                continue
+            return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    finally:
+        try:
+            clean = _reap_online_driver(proc)
+        except Exception as exc:
+            raise _OnlineAbort("lean_cleanup_unconfirmed") from exc
+        if not clean:
+            raise _OnlineAbort("lean_cleanup_unconfirmed")
+
+
 def lean_check(source: str, *, declaration: str = "smoke_true", command: list[str] | None = None,
-               timeout: float = 20.0, helper: str = "", original: str = "") -> dict[str, Any]:
+               timeout: float = 20.0, helper: str = "", original: str = "",
+               online_deadline: float | None = None, cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
     """Check the exact local target. Keep untrusted Lean output off the receipt channel."""
     if re.search(r"\b(sorry|sorryAx|admit)\b", source):
         return {"status": "rejected", "reason": "placeholder_proof_forbidden", "duration_ms": None}
@@ -440,13 +527,24 @@ def lean_check(source: str, *, declaration: str = "smoke_true", command: list[st
     start = time.monotonic()
     request = dict(source=source, declaration=declaration, command=command or ["lean", "--stdin"],
                    timeout=timeout, helper=helper, original=original)
-    # The isolated adapter owns the raw Lean pipes and enforces the Lean timeout.
-    # Its stdout is reserved for a single normalized, trusted axiom line.
+    # Only the adapter owns the raw Lean pipes. The online caller also supervises
+    # the adapter itself and waits for group cleanup before accepting a receipt.
+    driver = [sys.executable, "-I", "-B", "-X", "utf8", __file__, "--lean-driver"]
     try:
-        proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", __file__, "--lean-driver"],
-                              input=json.dumps(request), encoding="utf-8", capture_output=True,
-                              timeout=timeout + 5)
+        if online_deadline is not None:
+            deadline = min(online_deadline, start + timeout)
+            request["online_deadline"] = deadline
+            proc = _online_driver(driver, json.dumps(request), deadline, cancelled)
+            if time.monotonic() >= deadline:
+                raise _OnlineAbort("timeout")
+            if cancelled and cancelled():
+                raise _OnlineAbort("lean_disconnected")
+        else:
+            proc = subprocess.run(driver, input=json.dumps(request), encoding="utf-8",
+                                  capture_output=True, timeout=timeout + 5)
         meta = json.loads(proc.stderr or "{}")
+    except _OnlineAbort as exc:
+        return {"status": "unverified", "reason": str(exc), "duration_ms": int((time.monotonic()-start)*1000)}
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         reason = ("timeout" if isinstance(exc, subprocess.TimeoutExpired) else
                   "lean_missing" if isinstance(exc, OSError) else "lean_driver_failed")

@@ -16,8 +16,11 @@ import re
 import shlex
 import shutil
 import sys
+import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +55,86 @@ def _effective_timeout_bounds() -> tuple[float, float]:
     max_secs = max(60.0, _parse("PM1227_LEAN_MAX_TIMEOUT_SECS", MAX_LEAN_TIMEOUT_SECS))
     def_secs = min(max_secs, _parse("PM1227_LEAN_DEFAULT_TIMEOUT_SECS", DEFAULT_LEAN_TIMEOUT_SECS))
     return def_secs, max_secs
+
+
+# One context per admitted online request. Local CLI and offline callers keep
+# their existing per-compilation policy. Never change process-wide env per call.
+class LeanAdmissionError(RuntimeError):
+    """An online verification could not safely start or complete."""
+
+
+_ONLINE_LEAN_DEADLINE: ContextVar[float | None] = ContextVar("online_lean_deadline", default=None)
+_ONLINE_CANCEL: ContextVar[Callable[[], bool] | None] = ContextVar("online_cancel", default=None)
+_ONLINE_SLOT = threading.BoundedSemaphore(1)
+_CLEANUP_FAILED = threading.Event()
+
+
+def _client_gone() -> bool:
+    cancelled = _ONLINE_CANCEL.get()
+    try:
+        return bool(cancelled and cancelled())
+    except Exception:
+        return True
+
+
+def check_online_lean() -> None:
+    """Recheck while holding the commit lock, before accepting a kernel result."""
+    deadline = _ONLINE_LEAN_DEADLINE.get()
+    if deadline is None:
+        return
+    if _CLEANUP_FAILED.is_set():
+        raise LeanAdmissionError("lean_cleanup_unconfirmed")
+    if _client_gone():
+        raise LeanAdmissionError("lean_disconnected")
+    if time.monotonic() >= deadline:
+        raise LeanAdmissionError("timeout")
+
+
+@contextmanager
+def online_lean_budget(seconds: float, cancelled: Callable[[], bool] | None = None) -> Iterator[None]:
+    if not _ONLINE_SLOT.acquire(blocking=False):
+        raise LeanAdmissionError("lean_busy")
+    token = _ONLINE_LEAN_DEADLINE.set(time.monotonic() + seconds)
+    peer = _ONLINE_CANCEL.set(cancelled)
+    try:
+        check_online_lean()
+        yield
+    finally:
+        _ONLINE_CANCEL.reset(peer)
+        _ONLINE_LEAN_DEADLINE.reset(token)
+        _ONLINE_SLOT.release()
+
+
+def _probe_timeout() -> float:
+    check_online_lean()
+    deadline = _ONLINE_LEAN_DEADLINE.get()
+    if deadline is None:
+        return 10.0
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise LeanAdmissionError("timeout")
+    return min(10.0, left)
+
+
+def _budgeted_lean_check(source: str, *, timeout: float, **kwargs: Any) -> dict[str, Any]:
+    deadline = _ONLINE_LEAN_DEADLINE.get()
+    if deadline is None:
+        return local_contract.lean_check(source, timeout=timeout, **kwargs)
+    check_online_lean()
+    left = min(timeout, deadline - time.monotonic())
+    if left <= 0:
+        raise LeanAdmissionError("timeout")
+    result = local_contract.lean_check(source, timeout=left, online_deadline=deadline,
+                                       cancelled=_client_gone, **kwargs)
+    reason = result.get("reason")
+    if reason == "lean_cleanup_unconfirmed":
+        _CLEANUP_FAILED.set()
+    check_online_lean()
+    if reason in {"timeout", "lean_disconnected", "lean_supervisor_unavailable"}:
+        raise LeanAdmissionError(reason)
+    return result
+
+
 _LEAN_VERSION_CACHE: dict[str, str | None] = {}
 _LEAN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*")
 _DECLARATION = re.compile(
@@ -249,7 +332,7 @@ def _wrap_in_bwrap_sandbox(cmd: list[str]) -> list[str] | None:
     import subprocess
     try:
         prefix_raw = subprocess.check_output(
-            [cmd[0], "--print-prefix"], text=True, encoding="utf-8", timeout=10, stderr=subprocess.DEVNULL
+            [cmd[0], "--print-prefix"], text=True, encoding="utf-8", timeout=_probe_timeout(), stderr=subprocess.DEVNULL
         ).strip()
         prefix = Path(prefix_raw)
         if not prefix.is_absolute() or not (prefix / "bin" / "lean").is_file():
@@ -293,12 +376,16 @@ def _wrap_in_bwrap_sandbox(cmd: list[str]) -> list[str] | None:
             probe = subprocess.run(
                 base_args + ["--", "/opt/lean/bin/lean", "--version"],
                 capture_output=True,
-                timeout=10,
+                timeout=_probe_timeout(),
                 check=False,
             )
+            check_online_lean()
             _BWRAP_PROBE_CACHE[cache_key] = probe.returncode == 0
+        except LeanAdmissionError:
+            raise
         except Exception:
-            _BWRAP_PROBE_CACHE[cache_key] = False
+            check_online_lean()
+            return None
     if not _BWRAP_PROBE_CACHE[cache_key]:
         return None
     return base_args + ["--", "/opt/lean/bin/lean", *cmd[1:]]
@@ -481,13 +568,14 @@ def _detect_lean_version(cmd: list[str] | None) -> str | None:
     try:
         import subprocess
         out = subprocess.check_output(
-            [exe, "--version"], text=True, encoding="utf-8", timeout=10, stderr=subprocess.DEVNULL
+            [exe, "--version"], text=True, encoding="utf-8", timeout=_probe_timeout(), stderr=subprocess.DEVNULL
         )
         first = out.strip().splitlines()[0].strip() if out.strip() else ""
         if first.startswith("Lean ("):
             ver = first
     except Exception:
         ver = None
+    check_online_lean()
     _LEAN_VERSION_CACHE[exe] = ver
     return ver
 
@@ -516,6 +604,7 @@ def verify_lean_source(
 ) -> dict[str, Any]:
     """在独立的 Lean 环境中检查指定声明，可附带重放所需的范围及类型证据。"""
     start = time.monotonic()
+    check_online_lean()
     eff_default, eff_max = _effective_timeout_bounds()
     try:
         timeout = eff_default if timeout is None else float(timeout)
@@ -553,9 +642,10 @@ def verify_lean_source(
         }
     require_sandbox = os.environ.get("PM1227_LEAN_REQUIRE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
     sandboxed_cmd = _wrap_in_bwrap_sandbox(cmd)
+    check_online_lean()
     if sandboxed_cmd is not None:
         effective_cmd = sandboxed_cmd
-    elif require_sandbox:
+    elif require_sandbox or _ONLINE_CANCEL.get() is not None:
         return {
             "status": "unverified",
             "reason": "lean_sandbox_required",
@@ -566,7 +656,7 @@ def verify_lean_source(
         }
     else:
         effective_cmd = cmd
-    res = local_contract.lean_check(
+    res = _budgeted_lean_check(
         _verifier_source(checked_source), declaration=target, command=effective_cmd, timeout=timeout,
         helper=helper, original=_verifier_source(original),
     )
@@ -574,16 +664,21 @@ def verify_lean_source(
     res["sandboxed"] = sandboxed_cmd is not None
     res["declaration"] = target
     res["declarations"] = found
+    check_online_lean()
     res["lean_version"] = _detect_lean_version(cmd)
+    check_online_lean()
     if res.get("status") == "kernel_checked" and clean_expected is not None:
         probe_name = "__pm_target_check__"
         probe_src = (
             _verifier_source(checked_source).rstrip()
             + f"\ntheorem _root_.{probe_name} : ({clean_expected}) := _root_.{target}\n"
         )
-        tcheck = local_contract.lean_check(
+        tcheck = _budgeted_lean_check(
             probe_src, declaration=probe_name, command=effective_cmd, timeout=timeout,
         )
+        if tcheck.get("reason") == "timeout":
+            return {"status": "unverified", "reason": "timeout", "target_matched": False,
+                    "duration_ms": int((time.monotonic() - start) * 1000)}
         if tcheck.get("status") != "kernel_checked" or tcheck.get("exit_code") != 0:
             return {
                 "status": "rejected",
@@ -601,6 +696,7 @@ def verify_lean_source(
             }
         res["expected_type"] = clean_expected
         res["target_matched"] = True
+    check_online_lean()
     return _ensure_reason(res)
 
 
@@ -609,6 +705,7 @@ def verify_host_leaf(
     delivery: dict[str, Any],
     *,
     command: list[str] | None = None,
+    lean_guard: Callable[[], AbstractContextManager] | None = None,
 ) -> dict[str, Any] | None:
     """Recheck a Host-verified named root leaf using only frozen v4 inputs.
 
@@ -670,7 +767,9 @@ def verify_host_leaf(
         indented = "\n".join("  " + line if line else "" for line in body.split("\n"))
         source = f"{header}section\n{statement} :=\n{indented}"
         source += "end\n" if source.endswith("\n") else "\nend\n"
-        result = verify_lean_source(source, declaration=name[1], command=command)
+        with lean_guard() if lean_guard is not None else nullcontext():
+            result = verify_lean_source(source, declaration=name[1], command=command)
+            check_online_lean()
     except (KeyError, TypeError, ValueError, OSError, pm_bridge.BridgeError):
         return None
     axioms = result.get("axioms")

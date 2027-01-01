@@ -11,7 +11,7 @@ from typing import Any
 
 from _blackboard_common import (
     STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _REVIEW_PLACEHOLDERS,
-    _atomic_write_json, _atomic_write_text, _cross_platform_lock, _format_iso, _is_bounty_expired,
+    _atomic_write_json, _cross_platform_lock, _format_iso, _is_bounty_expired,
     _is_core, _parse_iso, _requires_double_review, _review_gate, _review_placeholder,
     _safe_id, provisioned_family, validate_review_evidence,
 )
@@ -1085,8 +1085,6 @@ class _DraftMixin:
                                 f"无条件 verified 卡片禁止依赖非 verified/unconditional 上游：{rel_name} -> {target_id} "
                                 f"(trust={t_trust}, conditionality={t_cond})；请先声明 assumptions 或改用 reviewed"
                             )
-            if pending_lean_write is not None:
-                _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
             final_doc = self._build_canonical_promoted_doc(
                 entry_id=eid,
                 category=cat,
@@ -1103,7 +1101,32 @@ class _DraftMixin:
             )
 
             out_rel = f"kb/v3/{cat}/{eid}.json"
-            _atomic_write_json(self.root / out_rel, final_doc)
+            if pending_lean_write is None:
+                _atomic_write_json(self.root / out_rel, final_doc)
+            else:
+                from _handoff_drafts import _atomic_write_bytes
+                from verifier import LeanAdmissionError, check_online_lean
+
+                source_path, source_text = pending_lean_write
+                source_bytes = source_text.encode("utf-8")
+                document = (json.dumps(final_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                check_online_lean()
+                try:
+                    existing = source_path.read_bytes()
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None and existing != source_bytes:
+                    raise FileExistsError(f"禁止覆盖已有 Lean 源码：{eid}")
+                if existing is None:
+                    _atomic_write_bytes(source_path, source_bytes, before_replace=check_online_lean)
+                try:
+                    check_online_lean()
+                    _atomic_write_bytes(self.root / out_rel, document, before_replace=check_online_lean)
+                except LeanAdmissionError:
+                    # The callback aborts before the document rename. Never delete an existing artifact.
+                    if existing is None and source_path.read_bytes() == source_bytes:
+                        source_path.unlink()
+                    raise
             draft_path.unlink()
 
             stale: list[str] = []
@@ -1203,6 +1226,8 @@ class _DraftMixin:
         # 阶段 2（锁外）：执行耗时 Lean 内核核验（及可选三路重放门禁），不阻塞并发 post_card / list_drafts / 其他复核。
         replay_res: dict[str, Any] | None = None
         if need_lean_outside_lock:
+            from verifier import check_online_lean
+
             assert isinstance(lean_source, str) and isinstance(lean_declaration, str)
             if require_irreplaceable and not (isinstance(removed_source, str) and removed_source.strip()):
                 raise ValueError("启用 require_irreplaceable 必须同时提供 removed_source")
@@ -1235,6 +1260,7 @@ class _DraftMixin:
                     )
             # 阶段 3（短锁）：复核草稿字节摘要未发生变化后原子提交晋级。
             with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+                check_online_lean()
                 if not draft_path.is_file():
                     raise RuntimeError(f"Lean 核验期间草稿已被处理或删除：{eid}")
                 cur_bytes = draft_path.read_bytes()
@@ -1243,6 +1269,7 @@ class _DraftMixin:
                 doc = json.loads(cur_bytes.decode("utf-8"))
                 pending, review_record, refute_targets = _prepare_and_gate(doc)
                 bounty_id = doc.get("bounty_id")
+                check_online_lean()
                 if pending:
                     doc["trust_state"] = "draft"
                     doc["verification_status"] = pending

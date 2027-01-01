@@ -130,6 +130,7 @@ class FeedbackPool005FixesTests(unittest.TestCase):
         self.assertEqual(v2["previous_review_count"], 1)
         self.assertEqual(v2["revises"], "f021-fresh")
 
+    @patch.dict("os.environ", {"PM1227_LEAN_ALLOWLIST": "rev-1"})
     def test_f022_lean_verify_sanitizes_command_paths(self) -> None:
         fake_single = {
             "status": "kernel_checked",
