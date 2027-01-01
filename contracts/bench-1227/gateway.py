@@ -42,7 +42,7 @@ try:
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
-    from _public_board import build_public_board_snapshot
+    from _public_board import build_public_agent_profile, build_public_board_snapshot
     from _public_board_page import PUBLIC_BOARD_HTML
     from _model_catalog import ModelCatalogError, catalog_payload
     from _risk_audit import resolve_risk_item, resolve_risk_items, scan_kb_risk
@@ -168,6 +168,7 @@ class BlackboardGatewayServer:
         self._snapshot_cache_ttl = max(0.0, float(snapshot_cache_ttl_secs))
         self._snapshot_cache_lock = threading.Lock()
         self._snapshot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._agent_profile_cache: dict[str, tuple[float, tuple[int, dict[str, Any]]]] = {}
         self._httpd = self._build_httpd()
 
     def _get_cached_snapshot(self, key: str, builder: Any) -> dict[str, Any]:
@@ -189,6 +190,7 @@ class BlackboardGatewayServer:
             return
         with self._snapshot_cache_lock:
             self._snapshot_cache.clear()
+            self._agent_profile_cache.clear()
 
     @property
     def server_address(self) -> tuple[str, int]:
@@ -422,6 +424,31 @@ class BlackboardGatewayServer:
 
                 if path == "/api/public-board":
                     self._send_json(200, gw._get_cached_snapshot("public-board", lambda: build_public_board_snapshot(gw)))
+                    return
+
+                if path == "/api/public-board/agent":
+                    qs = parse_qs(urlparse(self.path).query)
+                    raw_id = (qs.get("agent_id") or [""])[0]
+                    cleaned_id = str(raw_id or "").strip()
+                    cache_key = f"public-board-agent:{cleaned_id}"
+                    cached = None
+                    if cleaned_id and len(cleaned_id) <= 96:
+                        now_m = time.monotonic()
+                        with gw._snapshot_cache_lock:
+                            hit = gw._agent_profile_cache.get(cache_key)
+                            if hit and (now_m - hit[0]) < 10.0:
+                                cached = hit[1]
+                    if cached is not None:
+                        status_code, payload = cached
+                    else:
+                        status_code, payload = build_public_agent_profile(gw, cleaned_id)
+                        if cleaned_id and len(cleaned_id) <= 96 and status_code in (200, 404):
+                            with gw._snapshot_cache_lock:
+                                if len(gw._agent_profile_cache) >= 128:
+                                    oldest_k = min(gw._agent_profile_cache, key=lambda k: gw._agent_profile_cache[k][0])
+                                    gw._agent_profile_cache.pop(oldest_k, None)
+                                gw._agent_profile_cache[cache_key] = (time.monotonic(), (status_code, payload))
+                    self._send_json(status_code, payload)
                     return
 
                 if path == "/board":
