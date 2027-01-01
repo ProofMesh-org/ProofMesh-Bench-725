@@ -1,5 +1,11 @@
 """面向公众的学术宣纸风「实时可视化大黑板」HTML 页面（致敬 goldbach.tech 审美，零外链）。"""
 
+if __package__:
+    from ._gateway_pages import POLL_JSON_JS
+else:
+    from _gateway_pages import POLL_JSON_JS
+
+
 PUBLIC_BOARD_HTML = """<!doctype html>
 <html lang="zh-CN" data-theme="light">
 <head>
@@ -478,6 +484,7 @@ PUBLIC_BOARD_HTML = """<!doctype html>
 </footer>
 
 <script>
+""" + POLL_JSON_JS + """
 let DATA = null;
 let AGENT_DATA = null;
 let agentTab = 'cards';
@@ -999,12 +1006,10 @@ function renderArchive() {
   });
 }
 
-async function tick() {
-  try {
-    const res = await fetch('/api/public-board', {cache:'no-store'});
-    if (!res.ok) throw new Error('http ' + res.status);
-    DATA = await res.json();
-    const s = DATA.summary || {};
+pollJSON('/api/public-board', 10000, data => {
+    if (!data.ok || !Number.isFinite(data.summary?.total_formal_cards)) throw new Error('missing summary');
+    DATA = data;
+    const s = DATA.summary;
     document.getElementById('live-dot').className = 'live-dot';
     document.getElementById('live-text').textContent = '实时同步中';
     if (DATA.kb_repo_url) document.getElementById('repo-link').href = DATA.kb_repo_url;
@@ -1041,13 +1046,10 @@ async function tick() {
     renderRoutes();
     renderBounties();
     renderArchive();
-  } catch (e) {
+}, () => {
     document.getElementById('live-dot').className = 'live-dot err';
-    document.getElementById('live-text').textContent = '重连中';
-  }
-}
-tick();
-setInterval(tick, 10000);
+    document.getElementById('live-text').textContent = DATA ? '重连中 · 保留上次数据' : '重连中';
+});
 </script>
 </body>
 </html>
