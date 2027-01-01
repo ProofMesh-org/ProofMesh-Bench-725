@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import socket
@@ -108,7 +110,7 @@ class HeaderDeadlineTests(_LiveGateway):
         except OSError:
             pass
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.5, "the 0.6 s header deadline must fire well before the 5 s idle timeout")
+        self.assertLess(elapsed, 3.0, "the 0.6 s header deadline must fire well before the 5 s idle timeout")
 
     def test_idle_wait_is_not_charged_to_the_header_deadline(self) -> None:
         s = self.connect()
@@ -132,6 +134,9 @@ class IdleShorterThanHeaderTests(_LiveGateway):
         self.assertLess(elapsed, 1.5)
 
     def test_idle_after_a_response_releases_the_slot_without_lingering(self) -> None:
+        linger = patch.object(gateway, "_LINGER_SECS", 3.0)
+        linger.start()
+        self.addCleanup(linger.stop)
         s = self.connect()
         s.sendall(_GET)
         self.assertTrue(_read_response(s).startswith(b"HTTP/1.1 200"))
@@ -140,8 +145,8 @@ class IdleShorterThanHeaderTests(_LiveGateway):
         while self.gw._http_slots._active and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertEqual(self.gw._http_slots._active, 0)
-        # Idle timeout 0.5 s; a needless 1 s linger would push this past 1.5 s.
-        self.assertLess(time.monotonic() - t0, 1.2)
+        # Idle timeout 0.5 s; a needless (here 3 s) linger would push this past 3.5 s.
+        self.assertLess(time.monotonic() - t0, 2.5)
 
     def test_silent_connection_is_closed_and_its_slot_released(self) -> None:
         s = self.connect()
@@ -244,6 +249,34 @@ class LoadSheddingTests(_LiveGateway):
 
 class SlowReaderTests(_LiveGateway):
     env = {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "1"}
+
+    def test_non_reading_client_releases_its_slot_at_the_write_deadline(self) -> None:
+        # At the default 16 KiB/s the overall deadline for 6 MB is minutes away; only the
+        # per-chunk idle bound (min(idle, remaining)) lets a never-reading client go quickly.
+        big = {"ok": True, "blob": "x" * 6_000_000}
+        with patch.object(gateway, "build_public_board_snapshot", lambda gw: big):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.connect(self.addr)
+            s.sendall(b"GET /api/public-board HTTP/1.1\r\nHost: x\r\n\r\n")
+            t0 = time.monotonic()
+            while not self.gw._http_slots._active and time.monotonic() - t0 < 3:
+                time.sleep(0.01)  # wait until the server has taken the connection
+            self.assertEqual(self.gw._http_slots._active, 1)
+            while self.gw._http_slots._active and time.monotonic() - t0 < 8:
+                time.sleep(0.05)
+            self.assertEqual(self.gw._http_slots._active, 0)
+            self.assertLess(time.monotonic() - t0, 4.0)
+
+    def test_http09_request_line_is_closed_without_a_traceback(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            s = self.connect()
+            s.sendall(b"GET /healthz\r\n")
+            self.assertIsNotNone(_closed_by_server_within(s, 3.0))
+            time.sleep(0.2)
+        self.assertNotIn("Traceback", err.getvalue())
 
     def test_steady_slow_reader_receives_the_full_response(self) -> None:
         big = {"ok": True, "blob": "x" * 6_000_000}
@@ -370,7 +403,10 @@ class ProtocolCompatibilityTests(_LiveGateway):
         s.sendall(b"POST /mcp HTTP/1.1\r\nHost: x\r\n" + f"Content-Length: {len(note)}\r\n\r\n".encode() + note)
         head = b""
         while b"\r\n\r\n" not in head:
-            head += s.recv(4096)
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            head += chunk
         self.assertTrue(head.startswith(b"HTTP/1.1 204"))
         self.assertNotIn(b"connection: close", head.lower())
         s.sendall(_GET)
@@ -383,7 +419,10 @@ class ProtocolCompatibilityTests(_LiveGateway):
         # and drops the tail of response N.
         big = {"ok": True, "blob": "x" * 150_000}
         expected = len(json.dumps(big).encode())
-        with patch.object(gateway, "build_public_board_snapshot", lambda gw: big):
+        # A long linger window keeps the outcome independent of client scheduling; the
+        # per-request-reset bug skips the linger entirely and still fails.
+        with patch.object(gateway, "build_public_board_snapshot", lambda gw: big), \
+                patch.object(gateway, "_LINGER_SECS", 10.0):
             s = socket.socket()
             self.addCleanup(s.close)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)

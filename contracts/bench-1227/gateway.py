@@ -489,6 +489,11 @@ class BlackboardGatewayServer:
                     self._set_read_deadline(None)
 
             def _check_framing(self) -> bool:
+                if self.request_version == "HTTP/0.9" or not hasattr(self.headers, "get_all"):
+                    # Two-word request lines (HTTP/0.9): newer stdlib sets headers to a plain dict.
+                    # Such a client cannot parse an HTTP/1.x status line, so just close.
+                    self.close_connection = True
+                    return False
                 lengths = self.headers.get_all("Content-Length", [])
                 if self.headers.defects or self.headers.get("Transfer-Encoding") is not None:
                     error = "invalid_request_framing"
