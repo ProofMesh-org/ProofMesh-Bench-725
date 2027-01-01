@@ -8,8 +8,8 @@ from datetime import timedelta
 from typing import Any
 
 from _blackboard_common import (
-    VALID_PRIORITIES, VALID_ROLES, _atomic_write_json, _atomic_write_text, _cross_platform_lock,
-    _format_iso, _is_bounty_expired, _lease_minutes, _max_lease_minutes, _parse_iso,
+    VALID_PRIORITIES, VALID_ROLES, _atomic_write_json, _atomic_write_text, _check_claim_generation,
+    _cross_platform_lock, _format_iso, _is_bounty_expired, _lease_minutes, _max_lease_minutes, _parse_iso,
     _reap_expired_bounties, _requires_double_review, _resolve_model_tier, _safe_id, _task_type,
 )
 
@@ -305,10 +305,7 @@ class _BountyMixin:
                 raise RuntimeError(f"悬赏 {bid} 无有效租约")
             if target.get("claimed_by") != aid:
                 raise PermissionError(f"仅当前认领者可续租悬赏 {bid}")
-            if expected_generation is not None and int(target.get("claim_generation", 0)) != int(expected_generation):
-                raise RuntimeError(
-                    f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
-                )
+            _check_claim_generation(target, expected_generation)
             ttl = _lease_minutes(target, target.get("lease_ttl_minutes"))
             renewal_count = int(target.get("renewal_count") or 0) + 1
             if has_artifact:
@@ -459,6 +456,8 @@ class _BountyMixin:
         """主动退单或编辑部强制释放悬赏：未交付（或 force=True）时回到 `open`；若已提交绑定本悬赏的在审交付稿，退单时自动转入 `in_review` 等待复核。"""
         bid = _safe_id(bounty_id, "bounty_id")
         aid = _safe_id(actor_id, "actor_id")
+        if type(force) is not bool:
+            raise ValueError("force 必须为布尔值")
         bp = self._bounties_path()
         with _cross_platform_lock(self.root / "blackboard" / ".bounties.lock"):
             doc = self._read_json(bp, {"schema_version": 1, "bounties": []})
@@ -471,10 +470,8 @@ class _BountyMixin:
             owner = target.get("claimed_by")
             if not force and owner != aid:
                 raise PermissionError(f"仅认领者 {owner} 或编辑部（force=True）可释放悬赏 {bid}")
-            if not force and expected_generation is not None and int(target.get("claim_generation", 0)) != int(expected_generation):
-                raise RuntimeError(
-                    f"stale_claim_generation: expected={expected_generation}, current={target.get('claim_generation', 0)}"
-                )
+            if not force:
+                _check_claim_generation(target, expected_generation)
             now_str = self._now_iso()
             # F-010: 对正式代次租约（claim_generation > 0），若当前作者已提交绑定本悬赏且非 needs_revision 的在审交付稿，退单时转入 in_review 防他人误重领。
             pending_delivery_ids: list[str] = []

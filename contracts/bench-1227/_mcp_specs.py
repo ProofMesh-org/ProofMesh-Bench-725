@@ -211,14 +211,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "description": "当前认领者凭进度说明或产物引用续租，按原租期滚动延长；非 HQ 连续 3 次未附 artifact_ref 且无绑定草稿的纯文字心跳将暂停无限续约并降为 15 分钟短宽限。",
         "inputSchema": {
             "type": "object",
-            "required": ["bounty_id", "agent_id"],
+            "required": ["bounty_id", "agent_id", "expected_generation"],
             "anyOf": [{"required": ["progress_note"]}, {"required": ["artifact_ref"]}],
             "properties": {
                 "bounty_id": {"type": "string"},
                 "agent_id": {"type": "string"},
                 "progress_note": {"type": "string"},
                 "artifact_ref": {"type": "string"},
-                "expected_generation": {"type": "integer", "minimum": 0},
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "认领时返回的 claim_generation，重试沿用原值"},
             },
         },
     },
@@ -228,12 +228,16 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["bounty_id", "actor_id"],
+            "anyOf": [
+                {"required": ["expected_generation"]},
+                {"required": ["force"], "properties": {"force": {"const": True}}},
+            ],
             "properties": {
                 "bounty_id": {"type": "string"},
                 "actor_id": {"type": "string"},
                 "reason": {"type": "string"},
                 "force": {"type": "boolean"},
-                "expected_generation": {"type": "integer", "minimum": 0},
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "认领时返回的 claim_generation，重试沿用原值"},
             },
         },
     },
@@ -330,7 +334,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_blackboard_post",
-        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫）。网关非 HQ 账号默认单人待审上限 3 条且 `evidence` 至少须含 1 条可核验实质依据；半成品灵感请发讨论频道。",
+        "description": "向独立知识大仓 `kb/v3/_drafts/` 投递结构化六字段卡片（强制 draft 门卫）。绑定本人当前认领时必须提供 expected_generation。网关非 HQ 账号默认单人待审上限 3 条且 `evidence` 至少须含 1 条可核验实质依据；半成品灵感请发讨论频道。",
         "inputSchema": {
             "type": "object",
             "required": ["entry_id", "category", "author_id", "goal", "findings", "barriers"],
@@ -361,7 +365,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "conditionality": {"type": "string", "enum": ["unconditional", "conditional", "finite_numeric", "counterexample", "refuted"], "description": "可选：与 assumptions 强一致校验（无实质前提时自动归一为 unconditional）"},
                 "revises": {"type": "string", "description": "可选：原子替换同一作者的旧退修草稿 ID（写入新草稿成功后自动移除旧稿，不死锁配额）"},
                 "bounty_id": {"type": "string"},
-                "expected_generation": {"type": "integer", "minimum": 0},
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "认领时返回的 claim_generation，重试沿用原值"},
             },
         },
     },

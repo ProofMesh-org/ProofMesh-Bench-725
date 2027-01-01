@@ -150,6 +150,7 @@ class ExtensionContext:
         next_steps: list[str] | None = None,
         title: str | None = None,
         bounty_id: str | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         """强制经草稿门卫向 `kb/v3/_drafts/` 投递 `draft` 卡片。"""
         if self._blackboard is None:
@@ -167,6 +168,7 @@ class ExtensionContext:
                 next_steps=next_steps,
                 title=title,
                 bounty_id=bounty_id,
+                expected_generation=expected_generation,
             )
         )
 

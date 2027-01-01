@@ -8,7 +8,9 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = REPO_ROOT / "contracts" / "bench-1227"
@@ -170,6 +172,127 @@ class T07NonBlockingAndTelemetryTests(unittest.TestCase):
 
 
 class T08LeasesAndAuthDefaultsTests(unittest.TestCase):
+    def test_same_owner_generation_matrix(self) -> None:
+        for op in ("renew", "release", "post"):
+            for generation in (None, 1, 2):
+                with self.subTest(op=op, generation=generation), tempfile.TemporaryDirectory() as td:
+                    repo = _make_kb_repo(Path(td) / "kb")
+                    bb = BlackboardStore(repo)
+                    app = Research1227App(blackboard=bb, telemetry_path=repo / "calls.jsonl")
+                    bid = "bty-race-1"
+                    g1 = bb.claim_bounty(bid, "alice", "explorer")["bounty"]["claim_generation"]
+                    args = {
+                        "renew": dict(agent_id="alice", progress_note="progress"),
+                        "release": dict(actor_id="alice"),
+                        "post": dict(entry_id="late", author_id="alice", category="routes",
+                                     goal="Goal", findings="Result", barriers="Open"),
+                    }[op]
+                    if generation is not None:
+                        args["expected_generation"] = generation
+                    bb.release_bounty(bid, "alice", expected_generation=g1)
+                    g2 = bb.claim_bounty(bid, "alice", "explorer")["bounty"]["claim_generation"]
+                    self.assertEqual((g1, g2), (1, 2))
+                    path = repo / "blackboard/bounties.json"
+                    before = path.read_bytes()
+                    result = app.call_tool("pm1227_blackboard_" + op, dict(args, bounty_id=bid))
+                    draft = repo / "kb/v3/_drafts/late.json"
+                    self.assertEqual(result["isError"], generation != g2)
+                    if generation != g2:
+                        error = "missing_expected_generation" if generation is None else "stale_claim_generation"
+                        self.assertIn(error, result["content"][0]["text"])
+                        self.assertEqual(path.read_bytes(), before)
+                        self.assertFalse(draft.exists())
+                    elif op == "post":
+                        self.assertEqual(json.loads(draft.read_bytes())["claim_generation"], g2)
+                    else:
+                        current = json.loads(path.read_bytes())["bounties"][0]
+                        if op == "renew":
+                            self.assertEqual(current["last_heartbeat"]["progress_note"], "progress")
+                        else:
+                            self.assertEqual(current["status"], "open")
+
+    def test_late_submission_requires_a_live_claim_even_at_same_generation(self):
+        for case in ("release", "reap", "expired", "other_author", "in_review"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                bb = BlackboardStore(_make_kb_repo(Path(td)))
+                bid = "bty-race-1"
+                claim = bb.claim_bounty(bid, "alice", "explorer")["bounty"]
+                gen = claim["claim_generation"]
+                post = dict(entry_id="late", category="routes", author_id="alice",
+                            goal="Goal", findings="Result", barriers="Open", bounty_id=bid)
+                if case == "in_review":
+                    bb.post_card(**dict(post, entry_id="pending"), expected_generation=gen)
+                if case in ("release", "in_review"):
+                    bb.release_bounty(bid, "alice", expected_generation=gen)
+                if case == "other_author":
+                    post["author_id"] = "bob"
+
+                # At the exact expiry boundary the on-disk record may still be claimed.
+                now = (datetime.fromisoformat(claim["lease_expires_at"].replace("Z", "+00:00"))
+                       if case in ("expired", "reap") else bb._now_utc())
+                with patch.object(bb, "_now_utc", return_value=now):
+                    if case == "reap":
+                        self.assertIn(bid, bb.curate_digest(editor_id="editor")["reaped_expired_ids"])
+                    path = bb.root / "blackboard/bounties.json"
+                    before = path.read_bytes()
+                    bounty = json.loads(before)["bounties"][0]
+                    self.assertEqual(bounty["claim_generation"], gen)
+                    status = {"release": "open", "reap": "open", "in_review": "in_review"}
+                    self.assertEqual(bounty["status"], status.get(case, "claimed"))
+                    with self.assertRaisesRegex(RuntimeError, "stale_claim_generation"):
+                        bb.post_card(**post, expected_generation=gen)
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertFalse((bb.root / "kb/v3/_drafts/late.json").exists())
+
+                if case in ("release", "reap"):
+                    # Only a fresh submission without a lease token may bind the open bounty.
+                    res = bb.post_card(**post)
+                    self.assertEqual(json.loads((bb.root / res["path"]).read_bytes())["claim_status"], "open")
+                    review = bb.review_draft(
+                        "late", "bob", "accepted", "Reviewed open submission",
+                        model_id="local", verification_method="analytic_check",
+                        evidence_summary="Checked the open result", bounty_action="complete",
+                    )
+                    self.assertEqual(review["bounty_updated"]["status"], "completed")
+
+    def test_rejected_revision_cannot_replace_original_after_reap(self):
+        with tempfile.TemporaryDirectory() as td:
+            bb = BlackboardStore(_make_kb_repo(Path(td)))
+            bid = "bty-race-1"
+            claim = bb.claim_bounty(bid, "alice", "explorer")["bounty"]
+            fields = dict(category="routes", author_id="alice", goal="Goal", findings="Result",
+                          barriers="Open", expected_generation=claim["claim_generation"])
+            first = bb.post_card(entry_id="first", bounty_id=bid, **fields)
+            path = bb.root / first["path"]
+            before = path.read_bytes()
+            expiry = datetime.fromisoformat(claim["lease_expires_at"].replace("Z", "+00:00"))
+            with patch.object(bb, "_now_utc", return_value=expiry):
+                self.assertIn(bid, bb.curate_digest(editor_id="editor")["reaped_expired_ids"])
+            with self.assertRaisesRegex(RuntimeError, "stale_claim_generation"):
+                bb.post_card(entry_id="late", revises="first", **fields)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(path.with_name("late.json").exists())
+
+    def test_generation_is_strict_and_force_is_separate(self):
+        with tempfile.TemporaryDirectory() as td:
+            bb = BlackboardStore(_make_kb_repo(Path(td)))
+            bid = "bty-race-1"
+            bb.claim_bounty(bid, "alice", "explorer")
+            for invalid in (True, "1", 1.0, -1):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "expected_generation"):
+                    bb.release_bounty(bid, "alice", expected_generation=invalid)
+            with self.assertRaises(PermissionError):
+                bb.release_bounty(bid, "bob")
+            app = Research1227App(blackboard=bb, telemetry_path=bb.root / "calls.jsonl")
+            args = dict(bounty_id=bid, actor_id="editor", force=True)
+            self.assertTrue(app.call_tool("pm1227_blackboard_release", args)["isError"])
+            result = app.call_tool("pm1227_blackboard_release", args, meta={"identity": {"can_curate": True}})
+            self.assertFalse(result["isError"])
+            self.assertEqual(json.loads(result["content"][0]["text"])["bounty"]["status"], "open")
+            res = bb.post_card(entry_id="open-post", author_id="alice", category="routes",
+                               goal="Goal", findings="Result", barriers="Open", bounty_id=bid)
+            self.assertEqual(json.loads((bb.root / res["path"]).read_bytes())["claim_status"], "open")
+
     def test_same_owner_stale_generation_and_revision_drift_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _make_kb_repo(Path(td) / "kb")

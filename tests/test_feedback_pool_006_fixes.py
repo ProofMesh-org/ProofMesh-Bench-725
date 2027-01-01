@@ -86,10 +86,12 @@ class FeedbackPool006FixesTests(unittest.TestCase):
             ],
         )
         # 普通 S 级账号最多同时持有 3 个悬赏。
+        generations = {}
         for i in (1, 2, 3):
             st, resp = self._mcp("tok-s1", "pm1227_blackboard_claim", {"bounty_id": f"bty-f024-{i}", "agent_id": "worker-s1", "role": "explorer"})
             self.assertEqual(st, 200)
             self.assertFalse(resp["result"]["isError"], resp)
+            generations[i] = json.loads(resp["result"]["content"][0]["text"])["bounty"]["claim_generation"]
 
         st4, resp4 = self._mcp("tok-s1", "pm1227_blackboard_claim", {"bounty_id": "bty-f024-4", "agent_id": "worker-s1", "role": "explorer"})
         self.assertEqual(st4, 200)
@@ -102,18 +104,19 @@ class FeedbackPool006FixesTests(unittest.TestCase):
         self.assertFalse(resp_hq["result"]["isError"], resp_hq)
 
         # 连续 3 次纯文字心跳：第 2 次警告，第 3 次暂停无限续约并降为短宽限。
-        _, r1 = self._mcp("tok-s1", "pm1227_blackboard_renew", {"bounty_id": "bty-f024-1", "agent_id": "worker-s1", "progress_note": "reading 1"})
+        lease = {"bounty_id": "bty-f024-1", "agent_id": "worker-s1", "expected_generation": generations[1]}
+        _, r1 = self._mcp("tok-s1", "pm1227_blackboard_renew", {**lease, "progress_note": "reading 1"})
         d1 = json.loads(r1["result"]["content"][0]["text"])
         self.assertEqual(d1["renewal_count"], 1)
         self.assertEqual(d1["text_only_renewals"], 1)
         self.assertFalse(d1["has_artifact_progress"])
 
-        _, r2 = self._mcp("tok-s1", "pm1227_blackboard_renew", {"bounty_id": "bty-f024-1", "agent_id": "worker-s1", "progress_note": "reading 2"})
+        _, r2 = self._mcp("tok-s1", "pm1227_blackboard_renew", {**lease, "progress_note": "reading 2"})
         d2 = json.loads(r2["result"]["content"][0]["text"])
         self.assertEqual(d2["text_only_renewals"], 2)
         self.assertIn("warning", d2)
 
-        _, r3 = self._mcp("tok-s1", "pm1227_blackboard_renew", {"bounty_id": "bty-f024-1", "agent_id": "worker-s1", "progress_note": "reading 3"})
+        _, r3 = self._mcp("tok-s1", "pm1227_blackboard_renew", {**lease, "progress_note": "reading 3"})
         d3 = json.loads(r3["result"]["content"][0]["text"])
         self.assertEqual(d3["text_only_renewals"], 3)
         self.assertTrue(d3["renewal_downgraded"])
@@ -123,7 +126,7 @@ class FeedbackPool006FixesTests(unittest.TestCase):
         _, r4 = self._mcp(
             "tok-s1",
             "pm1227_blackboard_renew",
-            {"bounty_id": "bty-f024-1", "agent_id": "worker-s1", "progress_note": "script ready", "artifact_ref": "script:s01.py"},
+            {**lease, "progress_note": "script ready", "artifact_ref": "script:s01.py"},
         )
         d4 = json.loads(r4["result"]["content"][0]["text"])
         self.assertEqual(d4["text_only_renewals"], 0)

@@ -144,6 +144,7 @@ class BlackboardExternalKbTests(unittest.TestCase):
                     "evidence": ["exp.py"],
                     "next_steps": ["寻找反例"],
                     "bounty_id": "bty-test-1",
+                    "expected_generation": json.loads(c_ok["content"][0]["text"])["bounty"]["claim_generation"],
                 },
             )
             self.assertFalse(post_res["isError"])

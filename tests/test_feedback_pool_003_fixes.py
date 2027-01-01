@@ -231,15 +231,15 @@ class FeedbackPool003FixesTests(unittest.TestCase):
         # 构造 claim_generation == 0 的遗留 claimed 状态。
         bp = self.repo / "blackboard" / "bounties.json"
         doc = json.loads(bp.read_text(encoding="utf-8"))
-        doc["bounties"][0]["status"] = "claimed"
-        doc["bounties"][0]["claimed_by"] = "author-s"
+        legacy = next(b for b in doc["bounties"] if b["id"] == "bty-gen0")
+        legacy.update(status="claimed", claimed_by="author-s", claim_generation=0)
         bp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
 
         self.bb.post_card(
             entry_id="f010-gen0-card",
             category="lemmas",
             author_id="author-s",
-            bounty_id="bty-gen0",
+            bounty_id="bty-gen0", expected_generation=0,
             goal="Legacy card",
             findings="Sketch",
             barriers="None",
@@ -256,7 +256,7 @@ class FeedbackPool003FixesTests(unittest.TestCase):
         )
         self.assertIsNone(res["bounty_updated"])
         after = json.loads(bp.read_text(encoding="utf-8"))
-        self.assertEqual(after["bounties"][0]["status"], "claimed")
+        self.assertEqual(next(b for b in after["bounties"] if b["id"] == "bty-gen0")["status"], "claimed")
 
     def test_channel_list_query_and_author_filter_beyond_50_posts(self) -> None:
         target = self.bb.post_channel(

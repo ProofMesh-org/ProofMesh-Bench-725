@@ -201,7 +201,8 @@ class FeedbackPool002FixesTests(unittest.TestCase):
             editor_id="hq-owner",
             add_bounties=[{"id": "bty-f010", "title": "F010 test", "role": "explorer"}],
         )
-        self.bb.claim_bounty("bty-f010", "author-s", "explorer")
+        claim = self.bb.claim_bounty("bty-f010", "author-s", "explorer")
+        gen = claim["bounty"]["claim_generation"]
         self.bb.post_card(
             entry_id="f010-deliv",
             category="experiments",
@@ -210,9 +211,9 @@ class FeedbackPool002FixesTests(unittest.TestCase):
             findings="Done",
             barriers="Open",
             evidence=["exact:10"],
-            bounty_id="bty-f010",
+            bounty_id="bty-f010", expected_generation=gen,
         )
-        rel = self.bb.release_bounty("bty-f010", "author-s", reason="已交付待审")
+        rel = self.bb.release_bounty("bty-f010", "author-s", reason="已交付待审", expected_generation=gen)
         self.assertEqual(rel["bounty"]["status"], "in_review")
         self.assertEqual(rel["bounty"]["in_review_draft_ids"], ["f010-deliv"])
 
