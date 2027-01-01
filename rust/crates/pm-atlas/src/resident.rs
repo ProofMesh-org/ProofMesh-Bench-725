@@ -261,6 +261,10 @@ pub struct ResidentStats {
 struct ResidentSnapshot {
     docs: Vec<SearchDocument>,
     id_to_idx: HashMap<String, usize>,
+    // 同一图节点可对应多个槽和原拼写。保留原末项作查找代表，冲突项另存。
+    siblings: HashMap<String, Vec<usize>>,
+    // 只记录被传播触及的文档，撤回反驳时还原文档自身的复核标记。
+    before_propagation: HashMap<usize, (bool, Vec<String>)>,
     /// 词元 -> `(doc_idx, weight)` 倒排表，按 `doc_idx` 升序排列。
     inverted: HashMap<String, Vec<(u32, f32)>>,
     /// 邻接表：出边（当前文档引用/反驳/取代的目标）。
@@ -277,64 +281,67 @@ struct ResidentSnapshot {
 
 impl ResidentSnapshot {
     fn from_docs(docs: Vec<SearchDocument>, generation: u64, last_refresh_ms: u64) -> Self {
-        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(docs.len());
-        let mut inverted: HashMap<String, Vec<(u32, f32)>> = HashMap::new();
-        let mut graph_out: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        let mut graph_in: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        let mut lean_doc_count = 0usize;
-        let mut kb_doc_count = 0usize;
-        let mut ledger_doc_count = 0usize;
-        let mut edge_count = 0usize;
-
-        for (idx, doc) in docs.iter().enumerate() {
-            id_to_idx.insert(doc.doc_id.to_lowercase(), idx);
-            match doc.kind.as_str() {
-                "lean_decl" => lean_doc_count += 1,
-                "ledger_failure" => ledger_doc_count += 1,
-                _ => kb_doc_count += 1,
-            }
-            index_doc_tokens(idx as u32, doc, &mut inverted);
-            for (rel, target) in doc.all_edges() {
-                if target.trim().is_empty() {
-                    continue;
-                }
-                edge_count += 1;
-                let t_low = target.to_lowercase();
-                graph_out
-                    .entry(doc.doc_id.to_lowercase())
-                    .or_default()
-                    .push((rel.to_string(), t_low.clone()));
-                graph_in
-                    .entry(t_low)
-                    .or_default()
-                    .push((rel.to_string(), doc.doc_id.to_lowercase()));
-            }
-        }
-
-        // 按权重降序排列倒排表，确保高频词元也能快速取出高分 Top-K 候选并顺序访存。
-        for postings in inverted.values_mut() {
-            postings.sort_unstable_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-        }
-
         let mut snap = Self {
+            id_to_idx: HashMap::with_capacity(docs.len()),
             docs,
-            id_to_idx,
-            inverted,
-            graph_out,
-            graph_in,
-            lean_doc_count,
-            kb_doc_count,
-            ledger_doc_count,
-            edge_count,
+            siblings: HashMap::new(),
+            before_propagation: HashMap::new(),
+            inverted: HashMap::new(),
+            graph_out: HashMap::new(),
+            graph_in: HashMap::new(),
+            lean_doc_count: 0,
+            kb_doc_count: 0,
+            ledger_doc_count: 0,
+            edge_count: 0,
             generation,
             last_refresh_ms,
         };
-        snap.recompute_invalidation();
+        for idx in 0..snap.docs.len() {
+            snap.register_id(idx);
+            snap.add_edges(idx);
+            let doc = &snap.docs[idx];
+            match doc.kind.as_str() {
+                "lean_decl" => snap.lean_doc_count += 1,
+                "ledger_failure" => snap.ledger_doc_count += 1,
+                _ => snap.kb_doc_count += 1,
+            }
+            index_doc_tokens(idx as u32, doc, &mut snap.inverted);
+        }
+        for postings in snap.inverted.values_mut() {
+            postings.sort_unstable_by(posting_order);
+        }
+        snap.propagate_invalidation_from(0);
         snap
+    }
+
+    fn register_id(&mut self, idx: usize) {
+        let key = self.docs[idx].doc_id.to_lowercase();
+        if let Some(prev) = self.id_to_idx.insert(key, idx) {
+            self.siblings
+                .entry(self.docs[prev].doc_id.to_lowercase())
+                .or_default()
+                .push(prev);
+        }
+    }
+
+    fn add_edges(&mut self, idx: usize) {
+        let doc = &self.docs[idx];
+        for (rel, target) in doc.all_edges() {
+            if target.trim().is_empty() {
+                continue;
+            }
+            self.edge_count += 1;
+            let src = doc.doc_id.to_lowercase();
+            let dst = target.to_lowercase();
+            self.graph_out
+                .entry(src.clone())
+                .or_default()
+                .push((rel.into(), dst.clone()));
+            self.graph_in
+                .entry(dst)
+                .or_default()
+                .push((rel.into(), src));
+        }
     }
 
     /// 沿 `depends_on` / `derived_from` 反向边传递传播失活标记（`needs_recheck`）。
@@ -342,9 +349,9 @@ impl ResidentSnapshot {
     /// 失活起点：
     /// 1. 自身 `trust_state == "refuted"` 的文档；
     /// 2. 被任意已复核/已核验（`reviewed`/`verified`）文档的 `refutes` 边指向的目标 `doc_id`。
-    fn recompute_invalidation(&mut self) {
+    fn propagate_invalidation_from(&mut self, first_doc: usize) {
         let mut seeds: Vec<(String, String)> = Vec::new();
-        for doc in &self.docs {
+        for doc in &self.docs[first_doc..] {
             if doc.trust_state == "refuted" {
                 seeds.push((doc.doc_id.to_lowercase(), doc.doc_id.clone()));
             }
@@ -371,8 +378,17 @@ impl ResidentSnapshot {
             if !visited.insert((node_key.clone(), source_id.clone())) {
                 continue;
             }
-            if let Some(&idx) = self.id_to_idx.get(&node_key) {
+            // 依赖边没有槽位。只标记末项会让同节点的其他槽通过严格检索。
+            for &idx in self
+                .id_to_idx
+                .get(&node_key)
+                .into_iter()
+                .chain(self.siblings.get(&node_key).into_iter().flatten())
+            {
                 let d = &mut self.docs[idx];
+                self.before_propagation
+                    .entry(idx)
+                    .or_insert_with(|| (d.needs_recheck, d.invalidated_by.clone()));
                 d.needs_recheck = true;
                 if !d.invalidated_by.iter().any(|x| x == &source_id) {
                     d.invalidated_by.push(source_id.clone());
@@ -452,84 +468,83 @@ impl ResidentSnapshot {
     /// 增量插入或覆盖单条文档（实时生效，无需全库重建）。
     fn upsert_in_place(&mut self, doc: SearchDocument) {
         let key = doc.doc_id.to_lowercase();
-        let is_new = !self.id_to_idx.contains_key(&key);
-        let idx = if let Some(&old_idx) = self.id_to_idx.get(&key) {
-            // 更新统计计数：先减旧后加新。
-            let old = &self.docs[old_idx];
-            match old.kind.as_str() {
-                "lean_decl" => self.lean_doc_count = self.lean_doc_count.saturating_sub(1),
-                "ledger_failure" => self.ledger_doc_count = self.ledger_doc_count.saturating_sub(1),
-                _ => self.kb_doc_count = self.kb_doc_count.saturating_sub(1),
+        // 写入按原拼写和槽定位。图和查询的折叠 ID 不能用作写入主键。
+        let old_idx = self
+            .id_to_idx
+            .get(&key)
+            .into_iter()
+            .chain(self.siblings.get(&key).into_iter().flatten().rev())
+            .copied()
+            .find(|&i| self.docs[i].doc_id == doc.doc_id && self.docs[i].slot_id == doc.slot_id);
+
+        // 仅当全新节点没有旧入边也没有依赖时，旧失活源不可能到达它。
+        // 此时只补传新源，包括它对旧节点的反驳。
+        let first_seed = if !self.id_to_idx.contains_key(&key)
+            && !self.graph_in.contains_key(&key)
+            && doc.depends_on.is_empty()
+            && doc.derived_from.is_empty()
+        {
+            self.docs.len()
+        } else {
+            // 重算前撤销上一次传播，不清除输入自带的标记。
+            for (i, (flag, sources)) in self.before_propagation.drain() {
+                self.docs[i].needs_recheck = flag;
+                self.docs[i].invalidated_by = sources;
             }
-            // 移除旧图边（防止邻居脏数据）。
-            if let Some(old_edges) = self.graph_out.remove(&key) {
-                self.edge_count = self.edge_count.saturating_sub(old_edges.len());
-                for (rel, target) in old_edges {
-                    if let Some(in_list) = self.graph_in.get_mut(&target) {
-                        in_list.retain(|(r, src)| !(r == &rel && src == &key));
+            0
+        };
+        let mut weights = HashMap::new();
+        let idx = if let Some(i) = old_idx {
+            let old = &self.docs[i];
+            match old.kind.as_str() {
+                "lean_decl" => self.lean_doc_count -= 1,
+                "ledger_failure" => self.ledger_doc_count -= 1,
+                _ => self.kb_doc_count -= 1,
+            }
+            collect_doc_token_weights(old, &mut weights);
+            for tok in weights.keys() {
+                if let Some(list) = self.inverted.get_mut(tok) {
+                    list.retain(|&(pos, _)| pos != i as u32);
+                    if list.is_empty() {
+                        self.inverted.remove(tok);
                     }
                 }
             }
-            self.docs[old_idx] = doc;
-            old_idx
+            weights.clear();
+            let edges_changed = old.all_edges() != doc.all_edges();
+            self.docs[i] = doc;
+            if edges_changed {
+                // 同名出边按节点合并，入边顺序还影响 impact 与邻居截断。
+                // 仅重建边，不重新分词或读取文件。
+                self.graph_out.clear();
+                self.graph_in.clear();
+                self.edge_count = 0;
+                for idx in 0..self.docs.len() {
+                    self.add_edges(idx);
+                }
+            }
+            i
         } else {
-            let next_idx = self.docs.len();
-            self.id_to_idx.insert(key.clone(), next_idx);
+            let i = self.docs.len();
             self.docs.push(doc);
-            next_idx
+            self.register_id(i);
+            self.add_edges(i);
+            i
         };
-
-        let doc_ref = &self.docs[idx];
-        match doc_ref.kind.as_str() {
+        let doc = &self.docs[idx];
+        match doc.kind.as_str() {
             "lean_decl" => self.lean_doc_count += 1,
             "ledger_failure" => self.ledger_doc_count += 1,
             _ => self.kb_doc_count += 1,
         }
-        if is_new {
-            index_doc_tokens(idx as u32, doc_ref, &mut self.inverted);
-        } else {
-            // 覆盖旧 doc_id 时重建该文档相关的倒排权重：先追加新词元权重，再去重旧项。
-            let mut weights: HashMap<String, f32> = HashMap::new();
-            collect_doc_token_weights(doc_ref, &mut weights);
-            let idx_u32 = idx as u32;
-            for (tok, w) in weights {
-                let list = self.inverted.entry(tok).or_default();
-                if let Some(slot) = list.iter_mut().find(|(d, _)| *d == idx_u32) {
-                    slot.1 = w;
-                } else {
-                    list.push((idx_u32, w));
-                }
-            }
+        collect_doc_token_weights(doc, &mut weights);
+        for (tok, w) in weights {
+            let list = self.inverted.entry(tok).or_default();
+            let item = (idx as u32, w);
+            let at = list.partition_point(|p| posting_order(p, &item).is_lt());
+            list.insert(at, item);
         }
-        for (rel, target) in doc_ref.all_edges() {
-            if target.trim().is_empty() {
-                continue;
-            }
-            self.edge_count += 1;
-            let t_low = target.to_lowercase();
-            self.graph_out
-                .entry(key.clone())
-                .or_default()
-                .push((rel.to_string(), t_low.clone()));
-            self.graph_in
-                .entry(t_low)
-                .or_default()
-                .push((rel.to_string(), key.clone()));
-        }
-        let mut local_seeds: Vec<(String, String)> = Vec::new();
-        if doc_ref.trust_state == "refuted" {
-            local_seeds.push((key.clone(), doc_ref.doc_id.clone()));
-        }
-        if matches!(doc_ref.trust_state.as_str(), "reviewed" | "verified") {
-            for target in &doc_ref.refutes {
-                if !target.trim().is_empty() {
-                    local_seeds.push((target.to_lowercase(), doc_ref.doc_id.clone()));
-                }
-            }
-        }
-        if !local_seeds.is_empty() {
-            self.propagate_from_seeds(local_seeds);
-        }
+        self.propagate_invalidation_from(first_seed);
         self.generation += 1;
     }
 
@@ -1691,6 +1706,12 @@ fn collect_doc_token_weights(doc: &SearchDocument, weights: &mut HashMap<String,
     for (tok, tf) in body_tf {
         *weights.entry(tok).or_insert(0.0) += (tf as f32).sqrt();
     }
+}
+
+fn posting_order(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.partial_cmp(&a.1)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.0.cmp(&b.0))
 }
 
 fn index_doc_tokens(
