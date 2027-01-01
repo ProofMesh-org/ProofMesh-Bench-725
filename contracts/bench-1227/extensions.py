@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from atlas_client import query_atlas
+from _public_errors import display_path, redact_paths
 
 EXT_TOOL_PREFIX = "ext_"
 # Only the bundled implementations have gateway permissions for registered agents.
@@ -207,7 +208,8 @@ class ExtensionRegistry:
         self.loaded_dirs: list[str] = []
 
     def _record_error(self, source: str, error: str) -> None:
-        self.load_errors.append({"source": source, "error": str(error)[:500]})
+        # Raw text is kept (bounded) for operators; describe() redacts before truncating.
+        self.load_errors.append({"source": source, "error": str(error)[:2000]})
 
     def load_file(self, path: Path, ctx: ExtensionContext) -> bool:
         """加载单个扩展 Python 文件，失败仅记录 `load_errors` 不抛异常。"""
@@ -317,14 +319,23 @@ class ExtensionRegistry:
 
     def describe(self) -> dict[str, Any]:
         """返回扩展系统状态摘要（供 `pm1227_extensions_list` 输出）。"""
+        # Absolute paths stay internal (dedupe, conflict checks). Clients see repo-relative
+        # paths, or "<ext-dir-N>/..." for extension directories outside the repository.
+        labels = {d: f"<ext-dir-{i}>" for i, d in enumerate(self.loaded_dirs)}
         return {
             "ok": True,
             "enabled": self.enabled,
-            "loaded_dirs": list(self.loaded_dirs),
+            "loaded_dirs": [display_path(d, labels) for d in self.loaded_dirs],
             "extension_count": len(self.extensions),
             "tool_count": len(self.tools),
-            "extensions": [self.extensions[k] for k in sorted(self.extensions.keys())],
-            "load_errors": list(self.load_errors),
+            "extensions": [
+                {**self.extensions[k], "source": display_path(self.extensions[k]["source"], labels)}
+                for k in sorted(self.extensions.keys())
+            ],
+            "load_errors": [
+                {"source": display_path(e["source"], labels), "error": redact_paths(e["error"])[:500]}
+                for e in self.load_errors
+            ],
             "enable_hint": "设置 PM1227_ENABLE_EXTENSIONS=1 或 PM1227_EXTENSION_DIRS=<目录> 启用拓展模块（工具名须以 ext_ 开头）。",
         }
 

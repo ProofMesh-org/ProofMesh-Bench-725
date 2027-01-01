@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from _public_errors import errno_name, log_server_error, new_trace_id
 from variant_matrix import contains_held_out
 
 DRAFT_WARNING = "[UNVERIFIED DRAFT — NOT CURATED OR VERIFIED]"
@@ -270,7 +271,9 @@ class ResidentAtlasClient:
                 except Exception as exc:
                     last_err = exc
                     self._terminate_locked()
-            raise RuntimeError(f"pm-atlas resident RPC 失败：{last_err}")
+            # Fixed public text: the cause (stderr tail, OS errors) can carry server paths and is
+            # kept as __cause__ for server-side telemetry.
+            raise RuntimeError("pm-atlas resident RPC 失败（常驻检索服务不可用）") from last_err
 
     def ping(self) -> dict[str, Any]:
         return self._rpc({"op": "ping"})
@@ -445,8 +448,9 @@ class ResidentAtlasClient:
                 stream.write(raw)
                 stream.flush()
         except OSError as exc:
-            warning = {"code": "audit_write_error", "error_type": type(exc).__name__,
-                       "message": str(exc)[:500], "path": str(self.audit_path)}
+            # Returned inside query results, so no path or OS text; the detail goes to stderr.
+            log_server_error(new_trace_id(), "atlas_audit_write", exc)
+            warning = {"code": "audit_write_error", "error_type": type(exc).__name__, "errno": errno_name(exc)}
             self.audit_write_error = warning
             return warning
         self.audit_write_error = None

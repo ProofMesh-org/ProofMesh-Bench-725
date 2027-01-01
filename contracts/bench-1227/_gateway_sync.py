@@ -16,6 +16,19 @@ from _gateway_protocol import _now_iso
 _URL_CREDS_RE = re.compile(r"(https?://)[^@\s/]+@", re.IGNORECASE)
 
 
+def public_sync_status(status: dict[str, Any]) -> dict[str, Any]:
+    """A status() dict for unauthenticated views: last_error reduced to its error code.
+
+    The detail (git stderr, tracebacks) can carry server paths; it stays in status().
+    """
+    st = dict(status)
+    err = st.get("last_error")
+    if err:
+        code = str(err).split(":", 1)[0].strip()
+        st["last_error"] = code if re.fullmatch(r"[a-z][a-z0-9_]{1,63}", code) else "sync_failed"
+    return st
+
+
 def _sanitize_error(msg: str | None) -> str | None:
     if not msg:
         return None

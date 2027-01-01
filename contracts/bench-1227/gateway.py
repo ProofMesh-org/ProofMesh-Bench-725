@@ -47,6 +47,7 @@ try:
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
+    from _public_errors import public_message
     from _hq_lemma_gap import ReceiptError, manage_lemma_gap
     from _public_board import _AGENT_LOOKUP_ID_RE, build_public_agent_profile, build_public_board_snapshot
     from _public_board_page import PUBLIC_BOARD_HTML
@@ -60,7 +61,7 @@ try:
         _RESERVED_AGENT_PREFIXES, _SCOPED_TOOLS, _SYNC_TRIGGER_TOOLS, _WRITE_TOOLS,
         _check_and_bind_identity, _now_iso, _safe_int_header,
     )
-    from _gateway_sync import GitSyncWorker
+    from _gateway_sync import GitSyncWorker, public_sync_status
 finally:
     sys.path.remove(_here)
     del _here
@@ -430,6 +431,10 @@ class BlackboardGatewayServer:
                 except (OSError, ValueError):
                     return True
 
+            def _public_message(self, exc: BaseException) -> str:
+                # Keep business messages; hide OS error details and server paths.
+                return public_message(exc)
+
             def _client_ip(self) -> str:
                 peer = ipaddress.ip_address(self.client_address[0])
                 if gw._trusted_proxy and (peer.is_loopback or peer in gw._trusted_proxy_ips):
@@ -486,7 +491,7 @@ class BlackboardGatewayServer:
                             "telemetry_write_errors": tel["telemetry_write_errors"],
                             "telemetry_rotation_blocked": tel.get("telemetry_rotation_blocked", False),
                             "telemetry_oversized_rows": tel.get("telemetry_oversized_rows", 0),
-                            "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
+                            "git_sync": public_sync_status(gw.git_sync.status()) if gw.git_sync is not None else {"enabled": False},
                         }
                     self._send_json(200, gw._get_cached_snapshot("healthz", _build_healthz))
                     return
@@ -615,7 +620,7 @@ class BlackboardGatewayServer:
                             "channels": ch,
                             "announcements": ann_summary,
                             "telemetry": tel,
-                            "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
+                            "git_sync": public_sync_status(gw.git_sync.status()) if gw.git_sync is not None else {"enabled": False},
                         }
                     self._send_json(200, gw._get_cached_snapshot("blackboard", _build_bb))
                     return
@@ -750,13 +755,13 @@ class BlackboardGatewayServer:
                             self._send_json(400, {"ok": False, "error": "invalid_action"})
                             return
                     except FileExistsError as exc:
-                        self._send_json(409, {"ok": False, "error": "announcement_exists", "message": str(exc)})
+                        self._send_json(409, {"ok": False, "error": "announcement_exists", "message": self._public_message(exc)})
                         return
                     except KeyError as exc:
-                        self._send_json(404, {"ok": False, "error": "announcement_not_found", "message": str(exc)})
+                        self._send_json(404, {"ok": False, "error": "announcement_not_found", "message": self._public_message(exc)})
                         return
                     except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": "invalid_announcement", "message": str(exc)})
+                        self._send_json(400, {"ok": False, "error": "invalid_announcement", "message": self._public_message(exc)})
                         return
                     gw.app.telemetry.record(
                         tool=f"admin/announcements:{action}",
@@ -798,7 +803,7 @@ class BlackboardGatewayServer:
                         self._send_json(503, {"ok": False, "error": "lemma_gap_journal_unavailable"})
                         return
                     except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": "invalid_lemma_gap_request", "message": str(exc)})
+                        self._send_json(400, {"ok": False, "error": "invalid_lemma_gap_request", "message": self._public_message(exc)})
                         return
                     except RuntimeError:
                         self._send_json(409, {"ok": False, "error": "stale_lemma_gap", "next_action": "inspect"})
@@ -842,7 +847,7 @@ class BlackboardGatewayServer:
                                 actor_id=identity["agent_id"],
                             )
                     except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": "invalid_risk_resolution", "message": str(exc)})
+                        self._send_json(400, {"ok": False, "error": "invalid_risk_resolution", "message": self._public_message(exc)})
                         return
                     rep = scan_kb_risk(gw.app.blackboard.root, sample_size=10)
                     res["resolution_summary"] = rep["resolution_summary"]

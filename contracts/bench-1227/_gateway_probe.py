@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from _blackboard_common import _is_single_review_mode
+from _gateway_sync import public_sync_status
 from _risk_audit import scan_kb_risk
 
 
@@ -79,7 +80,7 @@ def build_probe_snapshot(gw: Any) -> dict[str, Any]:
     bb = app.blackboard
     ov = bb.overview(max_items=30) if bb is not None else {}
     tel = app.telemetry.summary(health_only=True)
-    sync_status = gw.git_sync.status() if gw.git_sync is not None else {"enabled": False}
+    sync_status = public_sync_status(gw.git_sync.status()) if gw.git_sync is not None else {"enabled": False}
     certified_fams = gw.auth.certified_reviewer_families() if hasattr(gw.auth, "certified_reviewer_families") else []
     double_review_cnt = _count_double_review_bounties(bb)
     review_mode = "single" if (_is_single_review_mode() or double_review_cnt == 0) else "double"
