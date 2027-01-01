@@ -178,7 +178,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "declaration": {"type": "string"},
                 "removed_source": {"type": "string"},
                 "replacement_source": {"type": "string"},
-                "timeout_secs": {"type": "number"},
+                "timeout_secs": {
+                    "type": "number", "exclusiveMinimum": 0,
+                    "description": "单次总执行预算（秒）。默认最多 60，显式申请最多 600，受服务上限约束。多路共享，忙时不排队，请勿自动重试。",
+                },
             },
         },
     },

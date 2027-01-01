@@ -16,7 +16,8 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from typing import Any
 
 _HERE = str(Path(__file__).resolve().parent)
@@ -30,9 +31,9 @@ from client import PMBridgeClient, file_lock, sync_directory
 from local_contract import AXIOMS
 
 if __package__:
-    from .verifier import verify_host_leaf, verify_lean_source
+    from .verifier import check_online_lean, verify_host_leaf, verify_lean_source
 else:
-    from verifier import verify_host_leaf, verify_lean_source
+    from verifier import check_online_lean, verify_host_leaf, verify_lean_source
 
 from _handoff_payload import (
     CONDITIONALITY_VALUES, DELIVERY_KINDS, DRAFTS_DIRNAME, ENTRY_ID_RE, HANDOFF_SCHEMA,
@@ -139,7 +140,11 @@ class ResearchHandoff(_HandoffPayload):
 
 def _write(path: Path, doc: dict[str, Any]) -> None:
     data = json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    _atomic_write_bytes(path, data.encode("utf-8"))
+    if doc.get("trust_state") == "verified":
+        check_online_lean()
+        _atomic_write_bytes(path, data.encode("utf-8"), before_replace=check_online_lean)
+    else:
+        _atomic_write_bytes(path, data.encode("utf-8"))
 
 
 def _save_draft_locked(root: Path, doc: dict[str, Any], receipt: dict[str, Any] | None) -> Path:
@@ -313,9 +318,11 @@ def review_pm_handoff(
     statement_false: bool,
     sync_knowledge: bool,
     lean_command: list[str] | None,
+    lean_guard: Callable[[], AbstractContextManager] | None = None,
+    writer_lock: AbstractContextManager | None = None,
 ) -> dict[str, Any]:
     """Check, review and durably promote one entry. A failed sync can be replayed."""
-    with _entry_lock(root, entry_id):
+    def read_inputs():
         delivery = pm.get_delivery(project_id, delivery_id)
         if delivery["project_id"] != project_id or delivery["delivery_id"] != delivery_id:
             raise ValueError("PM 交付请求与响应不一致")
@@ -328,10 +335,41 @@ def review_pm_handoff(
         else:
             draft = _check_draft_locked(path, entry_id, delivery, author_id, version)
 
-        # A replay must reproduce the published state, never silently upgrade it.
-        kernel = None
-        if decision == "accepted" and (saved is None or saved["trust_state"] == "verified"):
-            kernel = verify_host_leaf(pm, delivery, command=lean_command)
+        return delivery, draft, saved, path
+
+    with ExitStack() as active:
+        def check_leaf(delivery: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, Any] | None:
+            # A replay must reproduce the published state, never silently upgrade it.
+            if decision != "accepted" or (saved is not None and saved["trust_state"] != "verified"):
+                return None
+
+            def guard() -> AbstractContextManager:
+                # Start the budget only when verify_host_leaf actually needs Lean.
+                # Keep the same deadline in scope until the commit has finished.
+                if lean_guard is not None:
+                    active.enter_context(lean_guard())
+                return nullcontext()
+
+            return verify_host_leaf(pm, delivery, command=lean_command, lean_guard=guard)
+
+        before = None
+        if writer_lock is not None and decision == "accepted":
+            with _entry_lock(root, entry_id):
+                before = read_inputs()
+            kernel = check_leaf(before[0], before[2])
+
+        # Match submit's lock order. Neither entry lock nor writer lock spans online Lean.
+        if writer_lock is not None:
+            active.enter_context(writer_lock)
+        active.enter_context(_entry_lock(root, entry_id))
+        check_online_lean()
+        current = read_inputs()
+        delivery, draft, saved, path = current
+        if before is None:
+            kernel = check_leaf(delivery, saved)
+        elif current != before:
+            raise ValueError("交付、版本或草稿在核验期间发生变化，拒绝复用核验结果")
+        check_online_lean()
         doc = _review_document(draft, decision, reviewer_id, author_id, note, statement_false, kernel)
         if saved is not None:
             previous = saved["review"]
@@ -357,6 +395,7 @@ def review_pm_handoff(
 
         # Host replay reauthenticates the reviewer and requires the same version,
         # decision and note. It never creates a second review event.
+        check_online_lean()
         receipt = pm.review_delivery(
             project_id=project_id,
             delivery_id=delivery_id,
@@ -379,6 +418,7 @@ def review_pm_handoff(
                 raise ValueError("PM 重放回执与晋级记录不匹配")
         else:
             doc["review"]["pm_review_receipt"] = receipt
+            check_online_lean()
             path = _commit_review_locked(root, entry_id, doc, draft)
 
     result = dict(receipt, promoted_path=str(path))

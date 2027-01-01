@@ -20,6 +20,8 @@ import json
 import os
 import re
 import secrets
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -406,6 +408,26 @@ class BlackboardGatewayServer:
                     self.wfile.write(raw)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
+
+            def _lean_cancelled(self) -> bool:
+                # Observe only this upstream transport. A proxy may hide a downstream disconnect.
+                if gw._closed:
+                    return True
+                try:
+                    if hasattr(select, "poll"):
+                        poll = select.poll()
+                        closed = select.POLLHUP | select.POLLERR | select.POLLNVAL | getattr(select, "POLLRDHUP", 0)
+                        poll.register(self.connection, select.POLLIN | closed)
+                        ready = poll.poll(0)
+                        if not ready:
+                            return False
+                        if ready[0][1] & closed:
+                            return True
+                    elif not select.select([self.connection], [], [], 0)[0]:
+                        return False
+                    return not self.connection.recv(1, socket.MSG_PEEK)
+                except (OSError, ValueError):
+                    return True
 
             def _client_ip(self) -> str:
                 peer = ipaddress.ip_address(self.client_address[0])
@@ -996,7 +1018,15 @@ class BlackboardGatewayServer:
                         )
                         return
 
-                if tool_name in _WRITE_TOOLS:
+                if tool_name in {"pm1227_lean_verify", "pm1227_blackboard_review", "pm1227_pm_review"}:
+                    meta["lean_cancelled"] = self._lean_cancelled
+                    retries = self.headers.get_all("X-Retry-Count", [])
+                    meta["lean_retry_invalid"] = len(retries) > 1 or bool(retries and _safe_int_header(retries[0]) is None)
+                if tool_name == "pm1227_pm_review":
+                    # Handoff compiles outside the global writer lock, then rechecks under it.
+                    meta["pm_write_lock"] = gw.writer_lock
+                    resp = gw.app.handle_jsonrpc(msg, meta=meta)
+                elif tool_name in _WRITE_TOOLS:
                     with gw.writer_lock:
                         resp = gw.app.handle_jsonrpc(msg, meta=meta)
                 else:

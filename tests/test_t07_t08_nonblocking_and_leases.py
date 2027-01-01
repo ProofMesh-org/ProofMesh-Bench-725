@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = REPO_ROOT / "contracts" / "bench-1227"
@@ -26,6 +27,7 @@ from mcp_server import Research1227App  # noqa: E402
 
 
 class T07NonBlockingAndTelemetryTests(unittest.TestCase):
+    @patch.dict("os.environ", {"PM1227_LEAN_ALLOWLIST": "bob"})
     def test_slow_lean_review_does_not_block_concurrent_post(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _make_kb_repo(Path(td) / "kb")
@@ -52,7 +54,7 @@ class T07NonBlockingAndTelemetryTests(unittest.TestCase):
                     "lean_version": "4.36.0",
                 }
 
-            orig_hook = BlackboardStore._run_lean_verify
+            orig_hook = vars(BlackboardStore)["_run_lean_verify"]
             BlackboardStore._run_lean_verify = staticmethod(_slow_verify)
             app = Research1227App(blackboard=bb, telemetry_path=Path(td) / "tel.jsonl")
             auth = GatewayAuth({
