@@ -15,6 +15,7 @@ from _blackboard_common import (
     _is_core, _parse_iso, _requires_double_review, _review_gate, _review_placeholder,
     _safe_id, provisioned_family, validate_review_evidence,
 )
+from _hq_lemma_gap import alert_status
 from _model_catalog import resolve_catalog_model
 
 _CONDITIONALITY_VALUES = ("unconditional", "conditional", "finite_numeric", "counterexample", "refuted")
@@ -548,8 +549,7 @@ class _DraftMixin:
                         "under_review_by": doc.get("under_review_by") if lease_active else None,
                         "review_lease_expires_at": doc.get("review_lease_expires_at") if lease_active else None,
                         "core_route": _is_core(doc),
-                        "needs_hq_review": bool(doc.get("needs_hq_review")),
-                        "hq_reason": doc.get("hq_reason"),
+                        **alert_status(self, doc),
                         "path": rel,
                         "local_draft_only": True,
                         "read_via": "pm1227_blackboard_get_draft",
@@ -571,6 +571,7 @@ class _DraftMixin:
         doc = _strip_review_lock(json.loads(card_path.read_text(encoding="utf-8")))
         return {
             "ok": True,
+            "hq_alert_status": alert_status(self, doc),
             "entry_id": eid,
             "category": cat,
             "path": rel,
@@ -788,6 +789,7 @@ class _DraftMixin:
                     "ok": True,
                     "entry_id": eid,
                     "status": "promoted",
+                    "hq_alert_status": alert_status(self, card_doc),
                     "local_draft_only": False,
                     "category": cat,
                     "path": rel,
@@ -832,6 +834,7 @@ class _DraftMixin:
             "ok": True,
             "entry_id": eid,
             "status": "draft",
+            "hq_alert_status": alert_status(self, doc),
             "local_draft_only": True,
             "path": f"kb/v3/_drafts/{eid}.json",
             "draft": doc,
@@ -1180,8 +1183,7 @@ class _DraftMixin:
                         "appended_post_promotion": True,
                         "trust_state": str(f_doc.get("trust_state") or "reviewed"),
                         "verification_status": str(f_doc.get("verification_status") or "reviewed"),
-                        "needs_hq_review": bool(f_doc.get("needs_hq_review")),
-                        "hq_reason": f_doc.get("hq_reason"),
+                        **alert_status(self, f_doc),
                         "model_family": display_family,
                         "model_family_verified": family is not None,
                         "path": f_rel,
@@ -1342,4 +1344,5 @@ class _DraftMixin:
             "lean_receipt": lean_receipt,
             "marked_stale_entries": marked_stale,
             "bounty_updated": bounty_updated,
+            "hq_alert_status": alert_status(self, doc),
         }

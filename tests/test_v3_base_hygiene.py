@@ -51,6 +51,7 @@ ALLOWED_LOCAL_MODULES = frozenset(
         "_blackboard_routes",
         "_handoff_drafts",
         "_handoff_payload",
+        "_hq_lemma_gap",
         "_mcp_specs",
         "_mcp_telemetry",
         "_mcp_tools",
