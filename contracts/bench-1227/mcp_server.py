@@ -223,7 +223,38 @@ class Research1227App:
                         meta=meta,
                     )
                     return _mcp_tool_result(res, is_error=True)
-                timeout_secs = float(args["timeout_secs"]) if args.get("timeout_secs") is not None else None
+                allow_raw = os.environ.get("PM1227_LEAN_ALLOWLIST", "").strip()
+                if allow_raw and allow_raw != "*":
+                    allowed_ids = {x.strip() for x in allow_raw.split(",") if x.strip()}
+                    caller_id = str((identity or {}).get("agent_id") or (meta or {}).get("agent_id") or "").strip()
+                    caller_can_curate = bool((identity or {}).get("can_curate", False))
+                    if not caller_can_curate and caller_id not in allowed_ids:
+                        res = {
+                            "ok": False,
+                            "status": "rejected",
+                            "reason": "lean_verify_restricted",
+                            "message": "当前试运行期间在线 Lean 核验仅对指挥部与白名单节点开放（并发上限=1）；请在本地 Lean 环境验证后提交结果或联系 HQ 排期。",
+                        }
+                        self.telemetry.record(
+                            tool=name,
+                            ok=False,
+                            duration_ms=(time.perf_counter() - t0) * 1000.0,
+                            error_category="lean_verify_restricted",
+                            meta=meta,
+                        )
+                        return _mcp_tool_result(res, is_error=True)
+                raw_max_timeout = os.environ.get("PM1227_LEAN_MAX_TIMEOUT_SECS", "").strip()
+                max_timeout_secs: float | None = None
+                if raw_max_timeout:
+                    try:
+                        val = float(raw_max_timeout)
+                        if val > 0:
+                            max_timeout_secs = val
+                    except ValueError:
+                        max_timeout_secs = None
+                timeout_secs = float(args["timeout_secs"]) if args.get("timeout_secs") is not None else max_timeout_secs
+                if timeout_secs is not None and max_timeout_secs is not None:
+                    timeout_secs = min(timeout_secs, max_timeout_secs)
                 with self._lean_semaphore:
                     if args.get("removed_source") is not None:
                         res = three_way_replay(

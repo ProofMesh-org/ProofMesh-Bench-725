@@ -166,30 +166,81 @@ class BlackboardGatewayServer:
             except ValueError:
                 snapshot_cache_ttl_secs = 0.0
         self._snapshot_cache_ttl = max(0.0, float(snapshot_cache_ttl_secs))
+        raw_min_refresh = os.environ.get("PM1227_SNAPSHOT_MIN_REFRESH_SECS", "").strip()
+        try:
+            min_refresh = float(raw_min_refresh) if raw_min_refresh else 0.0
+        except ValueError:
+            min_refresh = 0.0
+        self._snapshot_min_refresh = max(0.0, min_refresh)
         self._snapshot_cache_lock = threading.Lock()
         self._snapshot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._snapshot_dirty: dict[str, bool] = {}
+        self._snapshot_build_locks: dict[str, threading.Lock] = {}
         self._agent_profile_cache: dict[str, tuple[float, tuple[int, dict[str, Any]]]] = {}
+        self._agent_profile_build_locks: dict[str, threading.Lock] = {}
+        self._raise_nofile_soft_limit()
         self._httpd = self._build_httpd()
+
+    @staticmethod
+    def _raise_nofile_soft_limit(target: int = 65536) -> None:
+        """在 Unix 环境下尽力提高进程文件描述符软上限，防止高并发下撞爆默认 1024。"""
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            desired = min(target, hard) if hard > 0 else target
+            if soft < desired:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+        except Exception:
+            pass
+
+    def _get_build_lock(self, table: dict[str, threading.Lock], key: str) -> threading.Lock:
+        with self._snapshot_cache_lock:
+            lk = table.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                table[key] = lk
+            return lk
 
     def _get_cached_snapshot(self, key: str, builder: Any) -> dict[str, Any]:
         ttl = self._snapshot_cache_ttl
         if ttl <= 0.0:
             return builder()
+        min_refresh = self._snapshot_min_refresh
         now = time.monotonic()
         with self._snapshot_cache_lock:
             hit = self._snapshot_cache.get(key)
-            if hit is not None and (now - hit[0]) < ttl:
-                return hit[1]
-        data = builder()
-        with self._snapshot_cache_lock:
-            self._snapshot_cache[key] = (time.monotonic(), data)
-        return data
+            dirty = self._snapshot_dirty.get(key, False)
+            if hit is not None:
+                age = now - hit[0]
+                if age < ttl and (not dirty or (min_refresh > 0.0 and age < min_refresh)):
+                    return hit[1]
+        # singleflight：缓存过期或脏标记允许刷新时，同一 key 仅放行 1 个线程重算。
+        build_lock = self._get_build_lock(self._snapshot_build_locks, key)
+        with build_lock:
+            now2 = time.monotonic()
+            with self._snapshot_cache_lock:
+                hit2 = self._snapshot_cache.get(key)
+                dirty2 = self._snapshot_dirty.get(key, False)
+                if hit2 is not None:
+                    age2 = now2 - hit2[0]
+                    if age2 < ttl and (not dirty2 or (min_refresh > 0.0 and age2 < min_refresh)):
+                        return hit2[1]
+            data = builder()
+            with self._snapshot_cache_lock:
+                self._snapshot_cache[key] = (time.monotonic(), data)
+                self._snapshot_dirty[key] = False
+            return data
 
     def _invalidate_snapshot_cache(self) -> None:
         if self._snapshot_cache_ttl <= 0.0:
             return
         with self._snapshot_cache_lock:
-            self._snapshot_cache.clear()
+            if self._snapshot_min_refresh > 0.0:
+                for k in list(self._snapshot_cache.keys()):
+                    self._snapshot_dirty[k] = True
+            else:
+                self._snapshot_cache.clear()
+                self._snapshot_dirty.clear()
             self._agent_profile_cache.clear()
 
     @property
@@ -216,7 +267,10 @@ class BlackboardGatewayServer:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
 
             def _send_html(self, code: int, html: str) -> None:
                 self._send_text(code, html, content_type="text/html; charset=utf-8")
@@ -228,7 +282,10 @@ class BlackboardGatewayServer:
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
 
             def _client_ip(self) -> str:
                 peer = ipaddress.ip_address(self.client_address[0])
@@ -436,18 +493,31 @@ class BlackboardGatewayServer:
                         now_m = time.monotonic()
                         with gw._snapshot_cache_lock:
                             hit = gw._agent_profile_cache.get(cache_key)
-                            if hit and (now_m - hit[0]) < 10.0:
+                            if hit and (now_m - hit[0]) < 15.0:
                                 cached = hit[1]
                     if cached is not None:
                         status_code, payload = cached
+                    elif cleaned_id and len(cleaned_id) <= 96:
+                        b_lock = gw._get_build_lock(gw._agent_profile_build_locks, cache_key)
+                        with b_lock:
+                            now_m2 = time.monotonic()
+                            with gw._snapshot_cache_lock:
+                                hit2 = gw._agent_profile_cache.get(cache_key)
+                                if hit2 and (now_m2 - hit2[0]) < 15.0:
+                                    status_code, payload = hit2[1]
+                                else:
+                                    hit2 = None
+                            if hit2 is None:
+                                status_code, payload = build_public_agent_profile(gw, cleaned_id)
+                                if status_code in (200, 404):
+                                    with gw._snapshot_cache_lock:
+                                        if len(gw._agent_profile_cache) >= 128:
+                                            oldest_k = min(gw._agent_profile_cache, key=lambda k: gw._agent_profile_cache[k][0])
+                                            gw._agent_profile_cache.pop(oldest_k, None)
+                                            gw._agent_profile_build_locks.pop(oldest_k, None)
+                                        gw._agent_profile_cache[cache_key] = (time.monotonic(), (status_code, payload))
                     else:
                         status_code, payload = build_public_agent_profile(gw, cleaned_id)
-                        if cleaned_id and len(cleaned_id) <= 96 and status_code in (200, 404):
-                            with gw._snapshot_cache_lock:
-                                if len(gw._agent_profile_cache) >= 128:
-                                    oldest_k = min(gw._agent_profile_cache, key=lambda k: gw._agent_profile_cache[k][0])
-                                    gw._agent_profile_cache.pop(oldest_k, None)
-                                gw._agent_profile_cache[cache_key] = (time.monotonic(), (status_code, payload))
                     self._send_json(status_code, payload)
                     return
 
