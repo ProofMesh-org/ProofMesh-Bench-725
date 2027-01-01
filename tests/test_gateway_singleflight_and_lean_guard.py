@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = REPO_ROOT / "contracts" / "bench-1227"
@@ -49,6 +49,7 @@ class GatewaySingleflightAndLeanGuardTests(unittest.TestCase):
             app = self._make_app(Path(td))
             with patch.dict(os.environ, {"PM1227_SNAPSHOT_MIN_REFRESH_SECS": "5"}):
                 gw = BlackboardGatewayServer(app, port=0, auth=GatewayAuth({}), snapshot_cache_ttl_secs=10.0)
+                self.addCleanup(gw.shutdown)
             calls = 0
             lock = threading.Lock()
 
@@ -76,6 +77,53 @@ class GatewaySingleflightAndLeanGuardTests(unittest.TestCase):
             cached = gw._get_cached_snapshot("probe", slow_builder)
             self.assertEqual(calls, 1)
             self.assertEqual(cached["build"], 1)
+
+    def test_shutdown_without_start_closes_listener_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gw = BlackboardGatewayServer(self._make_app(Path(td)), port=0, auth=GatewayAuth({}))
+            with patch.object(gw._httpd, "shutdown") as stop_loop:
+                gw.shutdown()
+                gw.shutdown()
+                stop_loop.assert_not_called()
+            self.assertEqual(gw._httpd.fileno(), -1)
+            with self.assertRaises(RuntimeError):
+                gw.start_background()
+
+    def test_shutdown_immediately_after_start(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gw = BlackboardGatewayServer(self._make_app(Path(td)), port=0, auth=GatewayAuth({}))
+            self.addCleanup(gw.shutdown)
+            thread = gw.start_background()
+            closer = threading.Thread(target=gw.shutdown, daemon=True)
+            closer.start()
+            closer.join(timeout=5)
+            thread.join(timeout=5)
+            self.assertFalse(closer.is_alive())
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(gw._httpd.fileno(), -1)
+
+    def test_sync_start_failure_still_closes_listener(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sync = Mock()
+            sync.start.side_effect = OSError("sync failed")
+            gw = BlackboardGatewayServer(self._make_app(Path(td)), port=0, auth=GatewayAuth({}), git_sync=sync)
+            with patch.object(gw._httpd, "shutdown") as stop_loop:
+                with self.assertRaisesRegex(OSError, "sync failed"):
+                    gw.start_background()
+                stop_loop.assert_not_called()
+            gw.shutdown()
+            sync.stop.assert_called_once_with()
+            self.assertEqual(gw._httpd.fileno(), -1)
+
+    def test_serve_failure_does_not_wait_for_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gw = BlackboardGatewayServer(self._make_app(Path(td)), port=0, auth=GatewayAuth({}))
+            with patch.object(gw._httpd, "serve_forever", side_effect=OSError("serve failed")), \
+                    patch.object(gw._httpd, "shutdown") as stop_loop:
+                with self.assertRaisesRegex(OSError, "serve failed"):
+                    gw.serve_forever()
+                stop_loop.assert_not_called()
+            self.assertEqual(gw._httpd.fileno(), -1)
 
     def test_lean_verify_allowlist_and_timeout_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
