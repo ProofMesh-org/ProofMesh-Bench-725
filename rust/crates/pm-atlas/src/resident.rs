@@ -20,10 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MIN_PARTIAL_EVIDENCE: f32 = 15.0;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_CONNECTIONS: usize = 16;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_HEADERS: usize = 100;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_ACCEPT_POLL: Duration = Duration::from_millis(10);
 const MAX_KB_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SKIP_DIRS: [&str; 4] = [".git", ".lake", "target", "node_modules"];
 
@@ -1811,68 +1817,192 @@ pub fn serve_http(engine: Arc<ResidentEngine>, addr_str: &str) -> Result<(), Str
     let actual_addr = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!("pm-atlas resident HTTP listening on http://{actual_addr}");
 
+    serve_http_listener(engine, listener).map_err(|e| format!("resident HTTP failed: {e}"))
+}
+
+fn serve_http_listener(engine: Arc<ResidentEngine>, listener: TcpListener) -> io::Result<()> {
+    // Poll shutdown even if no client connects after /shutdown.
+    listener.set_nonblocking(true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    for stream in listener.incoming() {
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(MAX_HTTP_CONNECTIONS);
+    let result = loop {
         if shutdown.load(Ordering::SeqCst) {
-            break;
+            break Ok(());
         }
-        let Ok(stream) = stream else {
+        workers.retain(|worker| !worker.is_finished());
+        if workers.len() == MAX_HTTP_CONNECTIONS {
+            // Leave excess connections in the bounded OS accept queue.
+            thread::sleep(HTTP_ACCEPT_POLL);
             continue;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(HTTP_ACCEPT_POLL);
+                continue;
+            }
+            Err(e) => break Err(e),
         };
         let eng = Arc::clone(&engine);
         let sd = Arc::clone(&shutdown);
-        thread::spawn(move || {
+        match thread::Builder::new().spawn(move || {
             let _ = handle_http_connection(stream, &eng, &sd);
-        });
+        }) {
+            Ok(worker) => workers.push(worker),
+            Err(e) => break Err(e),
+        }
+    };
+    drop(listener);
+    for worker in workers {
+        let _ = worker.join();
     }
-    Ok(())
+    result
+}
+
+// One deadline per I/O phase. Partial progress never restarts the clock.
+// Work inside the search engine is not charged against either I/O budget.
+struct HttpIo {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl HttpIo {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    }
+}
+
+impl Read for HttpIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for HttpIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+type HttpError = (u16, &'static str);
+
+fn request_io_error(e: io::Error) -> HttpError {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => (408, "request_timeout"),
+        _ => (400, "invalid_request"),
+    }
+}
+
+fn http_line(
+    reader: &mut impl BufRead,
+    limit: usize,
+    overflow: HttpError,
+) -> Result<String, HttpError> {
+    let mut line = String::new();
+    let n = reader
+        .take((limit + 1) as u64)
+        .read_line(&mut line)
+        .map_err(request_io_error)?;
+    if n > limit {
+        return Err(overflow);
+    }
+    if !line.ends_with('\n') {
+        return Err((400, "incomplete_line"));
+    }
+    Ok(line)
+}
+
+fn read_http_request(mut reader: impl BufRead) -> Result<(String, String, Vec<u8>), HttpError> {
+    let request = http_line(&mut reader, MAX_HTTP_LINE_BYTES, (414, "uri_too_long"))?;
+    let mut parts = request.split_ascii_whitespace();
+    let (Some(method), Some(path), Some("HTTP/1.0" | "HTTP/1.1"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err((400, "invalid_request_line"));
+    };
+    let mut length = None;
+    let mut remaining = MAX_HTTP_HEADER_BYTES;
+    let overflow = (431, "headers_too_large");
+    for n in 0..=MAX_HTTP_HEADERS {
+        let line = http_line(&mut reader, remaining.min(MAX_HTTP_LINE_BYTES), overflow)?;
+        remaining -= line.len();
+        if matches!(line.as_str(), "\r\n" | "\n") {
+            break;
+        }
+        if n == MAX_HTTP_HEADERS {
+            return Err(overflow);
+        }
+        let (key, value) = line.split_once(':').ok_or((400, "invalid_header"))?;
+        if key.is_empty()
+            || key
+                .bytes()
+                .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+        {
+            return Err((400, "invalid_header"));
+        }
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((400, "unsupported_transfer_encoding"));
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            let invalid = (400, "invalid_content_length");
+            if length.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            length = Some(value.parse::<usize>().map_err(|_| invalid)?);
+        }
+    }
+    let length = length.unwrap_or(0);
+    if length > MAX_HTTP_BODY_BYTES {
+        return Err((413, "body_too_large"));
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).map_err(request_io_error)?;
+    Ok((method.to_owned(), path.to_owned(), body))
 }
 
 fn handle_http_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     engine: &ResidentEngine,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let mut content_length = 0usize;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
-            break;
+    // Accepted sockets may inherit nonblocking mode on some platforms.
+    stream.set_nonblocking(false)?;
+    let mut stream = HttpIo {
+        stream,
+        deadline: Instant::now() + HTTP_IO_TIMEOUT,
+    };
+    let (method, path, body_bytes) = match read_http_request(BufReader::new(&mut stream)) {
+        Ok(request) => request,
+        Err((status, error)) => {
+            return write_http_json(
+                &mut stream,
+                status,
+                &serde_json::json!({"ok": false, "error": error}),
+            );
         }
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-    }
+    };
 
-    if content_length > MAX_HTTP_BODY_BYTES {
-        return write_http_json(
-            &mut stream,
-            413,
-            &serde_json::json!({"ok": false, "error": "body_too_large"}),
-        );
-    }
-
-    let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes)?;
-    }
-
-    let (status, payload) = match (method, path) {
+    let (status, payload) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => (
             200,
             serde_json::json!({"ok": true, "service": "pm-atlas-resident/v3"}),
@@ -1928,13 +2058,17 @@ fn handle_http_connection(
     write_http_json(&mut stream, status, &payload)
 }
 
-fn write_http_json(stream: &mut TcpStream, status: u16, val: &serde_json::Value) -> io::Result<()> {
+fn write_http_json(stream: &mut HttpIo, status: u16, val: &serde_json::Value) -> io::Result<()> {
     let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    stream.deadline = Instant::now() + HTTP_IO_TIMEOUT;
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
     let head = format!(
@@ -2431,6 +2565,94 @@ pub fn _summarize_kinds(docs: &[SearchDocument]) -> BTreeMap<String, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_request_exact_limits_and_framing() {
+        let request = b"POST /query HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        let (method, path, body) = read_http_request(&request[..]).unwrap();
+        assert_eq!(
+            (method.as_str(), path.as_str(), body.as_slice()),
+            ("POST", "/query", &b"{}"[..])
+        );
+        let check = |headers: &str| {
+            let text = format!("POST /query HTTP/1.1\r\n{headers}\r\n");
+            read_http_request(text.as_bytes()).unwrap_err().0
+        };
+        assert_eq!(check("Content-Length: 1\r\n"), 400);
+        assert_eq!(check("Content-Length: +2\r\n"), 400);
+        assert_eq!(check("Content-Length: 0\r\nContent-Length: 0\r\n"), 400);
+        assert_eq!(check("Transfer-Encoding: chunked\r\n"), 400);
+        assert_eq!(
+            check(&format!("Content-Length: {}\r\n", MAX_HTTP_BODY_BYTES + 1)),
+            413
+        );
+        assert_eq!(
+            read_http_request(&b"GET /health HTTP/1.0\n"[..])
+                .unwrap_err()
+                .0,
+            400
+        );
+        let mut lines = std::io::Cursor::new(vec![b'a'; MAX_HTTP_LINE_BYTES * 2]);
+        assert_eq!(read_http_request(&mut lines).unwrap_err().0, 414);
+        assert_eq!(lines.position(), (MAX_HTTP_LINE_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn http_header_count_and_total_include_the_terminator() {
+        let parse = |headers: &str| {
+            let text = format!("GET /health HTTP/1.1\r\n{headers}\r\n");
+            read_http_request(text.as_bytes())
+        };
+        let full = "X: x\r\n".repeat(MAX_HTTP_HEADERS);
+        assert!(parse(&full).is_ok());
+        assert_eq!(parse(&(full + "Y: y\r\n")).unwrap_err().0, 431);
+        let field = |len: usize| format!("X:{}\r\n", "x".repeat(len - 4));
+        assert!(parse(&field(MAX_HTTP_LINE_BYTES)).is_ok());
+        assert_eq!(parse(&field(MAX_HTTP_LINE_BYTES + 1)).unwrap_err().0, 431);
+        let bulk =
+            field(MAX_HTTP_LINE_BYTES).repeat(MAX_HTTP_HEADER_BYTES / MAX_HTTP_LINE_BYTES - 1);
+        assert!(parse(&(bulk.clone() + &field(MAX_HTTP_LINE_BYTES - 2))).is_ok());
+        assert_eq!(
+            parse(&(bulk + &field(MAX_HTTP_LINE_BYTES - 1)))
+                .unwrap_err()
+                .0,
+            431
+        );
+    }
+
+    #[test]
+    fn http_shutdown_drains_without_another_accept() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, stopped) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let engine = Arc::new(ResidentEngine::from_documents(Vec::new()));
+            let _ = done.send(serve_http_listener(engine, listener));
+        });
+        let call = |method: &str, path: &str| {
+            let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                client,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            let mut text = String::new();
+            client.read_to_string(&mut text).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200 OK"));
+            serde_json::from_str::<serde_json::Value>(text.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(call("GET", "/health")["ok"], true);
+        assert_eq!(call("POST", "/shutdown")["shutdown"], true);
+        stopped
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
