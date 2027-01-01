@@ -79,7 +79,30 @@ class PublicBoardTests(unittest.TestCase):
                                 "last_heartbeat": {
                                     "progress_note": "进度正常，由 real-user-alice 推进，Bearer SuperSecretToken1234567890 与 passkey=abc999 已处理",
                                 },
-                            }
+                            },
+                            {
+                                "id": "bty-pub-rev-draft",
+                                "title": "草稿在审悬赏",
+                                "role": "explorer",
+                                "priority": "P0",
+                                "min_model_tier": "S",
+                                "status": "in_review",
+                                "claimed_by": "real-user-alice",
+                                "in_review_draft_ids": ["draft-secret"],
+                                "updated_at": "2026-12-31T08:05:00Z",
+                            },
+                            {
+                                "id": "bty-pub-rev-hq",
+                                "title": "阶段交付待终审悬赏",
+                                "role": "explorer",
+                                "priority": "P0",
+                                "min_model_tier": "S",
+                                "status": "in_review",
+                                "claimed_by": "real-user-alice",
+                                "awaiting_hq_acceptance": True,
+                                "in_review_reason": "barrier_or_partial",
+                                "updated_at": "2026-12-31T08:10:00Z",
+                            },
                         ],
                     },
                     ensure_ascii=False,
@@ -161,6 +184,8 @@ class PublicBoardTests(unittest.TestCase):
                 self.assertIn("#0b3431", html)
                 self.assertIn("/api/public-board", html)
                 self.assertIn("UTC+8", html)
+                self.assertIn("待终审", html)
+                self.assertIn('data-bt="in_review"', html)
                 self.assertNotIn("))} UTC</span>", html)
                 # 零外链静态资源
                 self.assertNotIn("cdn.jsdelivr", html)
@@ -175,6 +200,14 @@ class PublicBoardTests(unittest.TestCase):
                 self.assertEqual(data["summary"]["total_formal_cards"], 1)
                 self.assertEqual(data["summary"]["verified_count"], 1)
                 self.assertEqual(data["summary"]["draft_queue_count"], 1)
+                self.assertEqual(data["summary"]["claimed_bounties_count"], 1)
+                self.assertEqual(data["summary"]["in_review_bounties_count"], 2)
+                self.assertEqual(len(data["bounties"]["claimed"]), 1)
+                self.assertEqual(len(data["bounties"]["in_review"]), 2)
+                self.assertEqual(data["bounties"]["in_review"][0]["review_stage"], "draft_review")
+                self.assertEqual(data["bounties"]["in_review"][0]["status_label"], "草稿审理中")
+                self.assertEqual(data["bounties"]["in_review"][1]["review_stage"], "awaiting_hq")
+                self.assertEqual(data["bounties"]["in_review"][1]["status_label"], "阶段交付·待终审")
                 self.assertEqual(len(data["pillars"]), 1)
                 self.assertEqual(len(data["discussions"]), 1)
 

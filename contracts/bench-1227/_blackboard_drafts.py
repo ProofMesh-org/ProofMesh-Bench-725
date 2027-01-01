@@ -1262,14 +1262,36 @@ class _DraftMixin:
                     delivered_entry_id=eid,
                 )
         elif bounty_id and not bounty_action and pending not in ("needs_second_review", "disputed") and result_state in ("reviewed", "verified"):
-            bounty_updated = self._mark_bounty_in_review_after_promotion(
-                str(bounty_id),
-                eid,
-                str(doc.get("author_id") or ""),
-                rid,
-                doc.get("claim_generation"),
-                expected_revision=doc.get("bounty_revision"),
+            from _blackboard_bounties import (
+                _is_partial_or_non_closing_delivery,
+                _should_auto_complete_after_peer_promotion,
             )
+            note_text = str(review_record.get("note") or "")
+            if _should_auto_complete_after_peer_promotion(doc, result_state, note_text):
+                bounty_updated = self._update_bounty_after_review(
+                    str(bounty_id),
+                    "complete",
+                    rid,
+                    doc.get("claim_generation"),
+                    doc.get("claim_status"),
+                    expected_revision=doc.get("bounty_revision"),
+                    delivered_entry_id=eid,
+                )
+            else:
+                reason = (
+                    "barrier_or_partial"
+                    if _is_partial_or_non_closing_delivery(doc, note_text)
+                    else "awaiting_hq_acceptance"
+                )
+                bounty_updated = self._mark_bounty_in_review_after_promotion(
+                    str(bounty_id),
+                    eid,
+                    str(doc.get("author_id") or ""),
+                    rid,
+                    doc.get("claim_generation"),
+                    expected_revision=doc.get("bounty_revision"),
+                    in_review_reason=reason,
+                )
 
         extra_read_hint = (
             {"read_via": "pm1227_blackboard_get_draft"}

@@ -185,7 +185,7 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
             "kb_repo_url": "",
             "summary": {},
             "routes": [],
-            "bounties": {"claimed": [], "open": [], "completed": []},
+            "bounties": {"claimed": [], "in_review": [], "open": [], "completed": []},
             "recent_cards": [],
             "pillars": [],
             "tombstones": [],
@@ -245,7 +245,12 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         )
 
     b_doc = bb._read_json(bb._bounties_path(), {"schema_version": 1, "bounties": []})
+    draft_ids: set[str] = set()
+    drafts_dir = bb._drafts_dir()
+    if drafts_dir.is_dir():
+        draft_ids = {p.stem for p in drafts_dir.glob("*.json")}
     claimed: list[dict[str, Any]] = []
+    in_review: list[dict[str, Any]] = []
     open_list: list[dict[str, Any]] = []
     completed: list[dict[str, Any]] = []
     for b in b_doc.get("bounties") or []:
@@ -269,13 +274,45 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
             "remain_minutes": _remain_minutes(b.get("lease_expires_at"), now_dt) if (status == "claimed" and not expired) else None,
         }
         if status == "completed":
+            item["status_label"] = "已攻克"
+            item["_sort_ts"] = str(b.get("completed_at") or b.get("updated_at") or "")
             completed.append(item)
-        elif (status == "claimed" and not expired) or status == "in_review":
-            if status == "in_review" and not item["progress_note"]:
-                item["progress_note"] = "交付稿已提交，等待独立审稿验收"
+        elif status == "claimed" and not expired:
+            item["status_label"] = "推进中"
             claimed.append(item)
+        elif status == "in_review":
+            linked_drafts = [str(d) for d in (b.get("in_review_draft_ids") or []) if str(d)]
+            has_live_draft = any(d in draft_ids for d in linked_drafts) if linked_drafts else False
+            if has_live_draft or (linked_drafts and not b.get("awaiting_hq_acceptance")):
+                item["review_stage"] = "draft_review"
+                item["status_label"] = "草稿审理中"
+                if not item["progress_note"]:
+                    item["progress_note"] = "交付稿已提交，等待同行独立复核"
+            elif str(b.get("in_review_reason") or "") == "barrier_or_partial":
+                item["review_stage"] = "awaiting_hq"
+                item["status_label"] = "阶段交付·待终审"
+                if not item["progress_note"]:
+                    item["progress_note"] = "阶段性成果或障碍卡已入库，等待总部终审决定后续"
+            else:
+                item["review_stage"] = "awaiting_hq"
+                item["status_label"] = "已入库·待终审"
+                if not item["progress_note"]:
+                    item["progress_note"] = "正式知识卡已入库，等待总部终审结案"
+            item["_sort_key"] = (0 if item["review_stage"] == "draft_review" else 1, str(b.get("updated_at") or ""))
+            in_review.append(item)
         elif status in ("open",) or expired:
+            item["status_label"] = "开放待领"
             open_list.append(item)
+
+    in_review_draft = sorted([x for x in in_review if x["review_stage"] == "draft_review"], key=lambda x: x["_sort_key"][1], reverse=True)
+    in_review_hq = sorted([x for x in in_review if x["review_stage"] != "draft_review"], key=lambda x: x["_sort_key"][1], reverse=True)
+    in_review = in_review_draft + in_review_hq
+    for x in in_review:
+        x.pop("_sort_key", None)
+
+    completed.sort(key=lambda x: x["_sort_ts"], reverse=True)
+    for x in completed:
+        x.pop("_sort_ts", None)
 
     recent_cards, pillars, tombstones = _scan_public_formal_cards(bb, actor_map)
 
@@ -328,6 +365,7 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
             "active_routes_count": sum(1 for r in routes if r["status"] != "frozen"),
             "frozen_routes_count": sum(1 for r in routes if r["status"] == "frozen"),
             "claimed_bounties_count": len(claimed),
+            "in_review_bounties_count": len(in_review),
             "open_bounties_count": len(open_list),
             "completed_bounties_count": len(completed),
             "active_researchers_15m": active_actors,
@@ -338,8 +376,9 @@ def build_public_board_snapshot(gw: Any) -> dict[str, Any]:
         "route_explorers": route_explorers,
         "bounties": {
             "claimed": claimed,
+            "in_review": in_review[:40],
             "open": open_list,
-            "completed": completed[:15],
+            "completed": completed[:40],
         },
         "recent_cards": recent_cards,
         "pillars": pillars,

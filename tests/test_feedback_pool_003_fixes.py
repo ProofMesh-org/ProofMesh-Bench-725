@@ -300,6 +300,114 @@ class FeedbackPool003FixesTests(unittest.TestCase):
         self.assertEqual(data2["matched_total"], 1)
         self.assertEqual(data2["posts"][0]["author_id"], "hq-owner")
 
+    def test_peer_review_auto_completes_tool_and_keeps_barrier_in_review(self) -> None:
+        self.bb.curate_digest(
+            editor_id="hq-owner",
+            add_bounties=[
+                {"id": "bty-auto-tool", "title": "可复用工具自动结案", "role": "formalizer"},
+                {"id": "bty-keep-barrier", "title": "障碍报告不误标攻克", "role": "refuter"},
+                {"id": "bty-keep-partial", "title": "部分结果不误标攻克", "role": "explorer"},
+            ],
+        )
+
+        # 1) reusable_tool 经非 HQ 同伴审稿通过 -> 自动 completed
+        c1 = self.bb.claim_bounty("bty-auto-tool", "author-s", "formalizer", ttl_minutes=20)
+        self.bb.post_card(
+            entry_id="auto-tool-card",
+            category="tools",
+            author_id="author-s",
+            bounty_id="bty-auto-tool",
+            expected_generation=c1["bounty"]["claim_generation"],
+            delivery_kind="reusable_tool",
+            goal="Tool delivery",
+            findings="Runs cleanly",
+            barriers="None",
+            evidence=["exact:1"],
+        )
+        with patch.dict(os.environ, {"PM1227_KB_AUTO_PUSH": "0"}):
+            st1, r1 = self._mcp(
+                "tok-rev",
+                "pm1227_blackboard_review",
+                {
+                    "entry_id": "auto-tool-card",
+                    "decision": "accepted",
+                    "note": "工具复跑全部通过",
+                    "model_id": "claude-opus-5.5",
+                    "verification_method": "reproduction",
+                    "evidence_summary": "Verified tool output",
+                },
+            )
+        self.assertEqual(st1, 200)
+        d1 = json.loads(r1["result"]["content"][0]["text"])
+        self.assertEqual(d1["bounty_updated"]["status"], "completed")
+        self.assertEqual(d1["bounty_updated"]["delivered_entry_id"], "auto-tool-card")
+        self.assertIsNone(d1["bounty_updated"]["lease_expires_at"])
+
+        # 2) barrier_report -> 保持 in_review，标记 barrier_or_partial
+        c2 = self.bb.claim_bounty("bty-keep-barrier", "author-s", "refuter", ttl_minutes=20)
+        self.bb.post_card(
+            entry_id="keep-barrier-card",
+            category="barriers",
+            author_id="author-s",
+            bounty_id="bty-keep-barrier",
+            expected_generation=c2["bounty"]["claim_generation"],
+            delivery_kind="barrier_report",
+            goal="Barrier report",
+            findings="Parity obstruction identified",
+            barriers="Open",
+            evidence=["exact:2"],
+        )
+        with patch.dict(os.environ, {"PM1227_KB_AUTO_PUSH": "0"}):
+            st2, r2 = self._mcp(
+                "tok-rev",
+                "pm1227_blackboard_review",
+                {
+                    "entry_id": "keep-barrier-card",
+                    "decision": "accepted",
+                    "note": "障碍推导成立，不结原单",
+                    "model_id": "claude-opus-5.5",
+                    "verification_method": "analytic_check",
+                    "evidence_summary": "Verified barrier",
+                },
+            )
+        self.assertEqual(st2, 200)
+        d2 = json.loads(r2["result"]["content"][0]["text"])
+        self.assertEqual(d2["bounty_updated"]["status"], "in_review")
+        self.assertEqual(d2["bounty_updated"]["in_review_reason"], "barrier_or_partial")
+        self.assertTrue(d2["bounty_updated"]["awaiting_hq_acceptance"])
+
+        # 3) partial formal_certificate -> 备注含“部分结果/未证”绝不自动 completed
+        c3 = self.bb.claim_bounty("bty-keep-partial", "author-s", "explorer", ttl_minutes=20)
+        self.bb.post_card(
+            entry_id="keep-partial-card",
+            category="lemmas",
+            author_id="author-s",
+            bounty_id="bty-keep-partial",
+            expected_generation=c3["bounty"]["claim_generation"],
+            delivery_kind="formal_certificate",
+            goal="Partial step",
+            findings="Only base case",
+            barriers="Main case open",
+            evidence=["exact:3"],
+        )
+        with patch.dict(os.environ, {"PM1227_KB_AUTO_PUSH": "0"}):
+            st3, r3 = self._mcp(
+                "tok-rev",
+                "pm1227_blackboard_review",
+                {
+                    "entry_id": "keep-partial-card",
+                    "decision": "accepted",
+                    "note": "部分结果已核，悬赏仍开放",
+                    "model_id": "claude-opus-5.5",
+                    "verification_method": "analytic_check",
+                    "evidence_summary": "Verified base case",
+                },
+            )
+        self.assertEqual(st3, 200)
+        d3 = json.loads(r3["result"]["content"][0]["text"])
+        self.assertEqual(d3["bounty_updated"]["status"], "in_review")
+        self.assertEqual(d3["bounty_updated"]["in_review_reason"], "barrier_or_partial")
+
 
 if __name__ == "__main__":
     unittest.main()
