@@ -153,7 +153,7 @@ class _DeadlineReader(io.RawIOBase):
             return self._raw.readinto(b)
         left = deadline - time.monotonic()
         if left <= 0:
-            raise TimeoutError("request deadline exceeded")
+            raise socket.timeout("request deadline exceeded")
         self._sock.settimeout(min(self._idle, left))
         try:
             return self._raw.readinto(b)
@@ -420,7 +420,13 @@ class BlackboardGatewayServer:
             timeout = gw._http_idle_timeout
             _body_pending = False
             _deadline_io: _DeadlineReader | None = None
+            # Connection-scoped: set once any response has been written on this connection, so
+            # finish() lingers even if a later request ends without a response (e.g. header timeout).
             _responded = False
+
+            def send_response(self, code: int, message: str | None = None) -> None:
+                self._responded = True
+                super().send_response(code, message)
 
             def setup(self) -> None:
                 super().setup()
@@ -464,13 +470,16 @@ class BlackboardGatewayServer:
                     return
                 # Waiting for the next request is bounded by the idle timeout only. Once its
                 # first byte arrives, the request line and headers get one overall deadline.
-                self._responded = False
                 self._set_read_deadline(None)
                 try:
                     if not self.rfile.peek(1):
+                        # Peer closed: nothing unread, so no linger needed.
+                        self._responded = False
                         self.close_connection = True
                         return
                 except OSError:
+                    # Idle timeout with no new input: a plain close cannot trigger RST.
+                    self._responded = False
                     self.close_connection = True
                     return
                 self._set_read_deadline(gw._http_header_timeout)
@@ -519,7 +528,6 @@ class BlackboardGatewayServer:
                 return raw
 
             def _response_start(self, code: int) -> None:
-                self._responded = True
                 self.send_response(code)
                 if self._body_pending or self.close_connection or gw._http_slots.busy():
                     self.send_header("Connection", "close")
@@ -545,11 +553,11 @@ class BlackboardGatewayServer:
                     for start in range(0, len(view), _RESPONSE_CHUNK_BYTES):
                         left = deadline - time.monotonic()
                         if left <= 0:
-                            raise TimeoutError("response deadline exceeded")
+                            raise socket.timeout("response deadline exceeded")
                         if sock is not None:
                             sock.settimeout(min(idle, left))
                         self.wfile.write(view[start:start + _RESPONSE_CHUNK_BYTES])
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
                     self.close_connection = True
                 finally:
                     if sock is not None:
@@ -625,6 +633,11 @@ class BlackboardGatewayServer:
                     return None
                 try:
                     value = json.loads(self._read_body().decode("utf-8"))
+                except socket.timeout:
+                    # A transport timeout is retryable; do not report it as a payload syntax error.
+                    self.close_connection = True
+                    self._send_json(408, {"ok": False, "error": "request_timeout"})
+                    return None
                 except Exception:
                     self.close_connection = True
                     self._send_json(400, {"ok": False, "error": "invalid_json"})
@@ -1116,6 +1129,13 @@ class BlackboardGatewayServer:
 
                 try:
                     msg = json.loads(self._read_body().decode("utf-8"))
+                except socket.timeout:
+                    self.close_connection = True
+                    self._send_json(
+                        408,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "request_timeout"}},
+                    )
+                    return
                 except Exception as exc:
                     self.close_connection = True
                     self._send_json(

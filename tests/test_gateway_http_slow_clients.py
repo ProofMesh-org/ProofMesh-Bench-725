@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,9 +33,12 @@ def _make_app(root: Path) -> Research1227App:
     return Research1227App(blackboard=BlackboardStore(kb), telemetry_path=root / "tel.jsonl")
 
 
+_LEFTOVER: "weakref.WeakKeyDictionary[socket.socket, bytes]" = weakref.WeakKeyDictionary()
+
+
 def _read_response(s: socket.socket) -> bytes:
-    """Read one Content-Length framed response."""
-    buf = b""
+    """Read exactly one Content-Length framed response; keep any pipelined surplus for the next call."""
+    buf = _LEFTOVER.pop(s, b"")
     while b"\r\n\r\n" not in buf:
         chunk = s.recv(65536)
         if not chunk:
@@ -49,7 +53,9 @@ def _read_response(s: socket.socket) -> bytes:
         if not chunk:
             break
         body += chunk
-    return head + b"\r\n\r\n" + body
+    if len(body) > length:
+        _LEFTOVER[s] = body[length:]
+    return head + b"\r\n\r\n" + body[:length]
 
 
 def _closed_by_server_within(s: socket.socket, budget: float) -> float | None:
@@ -85,8 +91,9 @@ class _LiveGateway(unittest.TestCase):
         return s
 
 
-class ReadDeadlineTests(_LiveGateway):
-    env = {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "2", "PM1227_HTTP_HEADER_TIMEOUT_SECS": "0.6"}
+class HeaderDeadlineTests(_LiveGateway):
+    # Idle and header limits far apart, so a header deadline that fell back to idle would fail.
+    env = {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "5", "PM1227_HTTP_HEADER_TIMEOUT_SECS": "0.6"}
 
     def test_header_trickle_is_cut_at_the_header_deadline(self) -> None:
         s = self.connect()
@@ -95,45 +102,114 @@ class ReadDeadlineTests(_LiveGateway):
             # Each byte arrives well within the idle timeout; only the overall deadline stops it.
             for byte in b"GET /healthz HTTP/1.1\r\nX-Slow: " + b"a" * 40:
                 s.sendall(bytes([byte]))
-                time.sleep(0.15)
+                time.sleep(0.1)
                 if time.monotonic() - t0 > 4:
                     break
         except OSError:
             pass
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 3.0, "server should close a trickling header at the 0.6 s deadline, not the 2 s idle timeout")
+        self.assertLess(elapsed, 1.5, "the 0.6 s header deadline must fire well before the 5 s idle timeout")
 
     def test_idle_wait_is_not_charged_to_the_header_deadline(self) -> None:
         s = self.connect()
-        time.sleep(1.2)  # longer than the 0.6 s header deadline, shorter than the 2 s idle timeout
+        time.sleep(1.2)  # longer than the 0.6 s header deadline, shorter than the 5 s idle timeout
         s.sendall(_GET)
         self.assertTrue(_read_response(s).startswith(b"HTTP/1.1 200"))
         # Keep-alive: a second request on the same socket is served too.
         s.sendall(_GET)
         self.assertTrue(_read_response(s).startswith(b"HTTP/1.1 200"))
 
-    def test_trickled_body_is_cut_at_the_body_deadline(self) -> None:
+
+class IdleShorterThanHeaderTests(_LiveGateway):
+    env = {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "0.5", "PM1227_HTTP_HEADER_TIMEOUT_SECS": "5"}
+
+    def test_stalled_request_line_is_cut_at_the_idle_timeout(self) -> None:
+        # Each recv is still bounded by the idle timeout inside the longer header deadline.
         s = self.connect()
-        s.sendall(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 200\r\n\r\n")
+        s.sendall(b"G")
+        elapsed = _closed_by_server_within(s, 4.0)
+        self.assertIsNotNone(elapsed)
+        self.assertLess(elapsed, 1.5)
+
+    def test_idle_after_a_response_releases_the_slot_without_lingering(self) -> None:
+        s = self.connect()
+        s.sendall(_GET)
+        self.assertTrue(_read_response(s).startswith(b"HTTP/1.1 200"))
         t0 = time.monotonic()
-        data = b""
-        s.settimeout(0.05)
-        try:
-            for _ in range(40):  # 0.15 s per byte never trips the 2 s idle timeout
-                s.sendall(b"{")
-                time.sleep(0.15)
-                try:
-                    chunk = s.recv(65536)
-                except socket.timeout:
-                    continue
-                if not chunk:
-                    break
-                data += chunk
-        except OSError:
-            pass
-        self.assertLess(time.monotonic() - t0, 4.0)
+        deadline = t0 + 4
+        while self.gw._http_slots._active and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.gw._http_slots._active, 0)
+        # Idle timeout 0.5 s; a needless 1 s linger would push this past 1.5 s.
+        self.assertLess(time.monotonic() - t0, 1.2)
+
+    def test_silent_connection_is_closed_and_its_slot_released(self) -> None:
+        s = self.connect()
+        elapsed = _closed_by_server_within(s, 4.0)
+        self.assertIsNotNone(elapsed)
+        self.assertLess(elapsed, 1.5)
+        deadline = time.monotonic() + 2
+        while self.gw._http_slots._active and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.gw._http_slots._active, 0)
+
+
+def _trickle_body(s: socket.socket, head: bytes, per_byte: float = 0.15, budget: float = 6.0) -> tuple[bytes, float]:
+    """Send ``head`` then one body byte every ``per_byte`` s; return what came back and when."""
+    s.sendall(head)
+    t0 = time.monotonic()
+    data = b""
+    s.settimeout(0.05)
+    try:
+        while time.monotonic() - t0 < budget:
+            s.sendall(b"{")
+            time.sleep(per_byte)
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        pass
+    return data, time.monotonic() - t0
+
+
+class BodyDeadlineTests(_LiveGateway):
+    env = {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "1.5"}
+
+    def test_trickled_mcp_body_gets_408_request_timeout(self) -> None:
+        # 0.15 s per byte never trips the 1.5 s idle timeout; the body deadline does.
+        data, elapsed = _trickle_body(self.connect(), b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 200\r\n\r\n")
+        self.assertLess(elapsed, 3.5)
         self.assertEqual(data.count(b"HTTP/1.1 "), 1, data)
+        self.assertTrue(data.startswith(b"HTTP/1.1 408"), data[:80])
         self.assertIn(b"connection: close", data.lower())
+        self.assertIn(b'"request_timeout"', data)
+        self.assertNotIn(b"-32700", data)
+
+
+class RegisterBodyDeadlineTests(unittest.TestCase):
+    def test_trickled_json_body_gets_408_not_invalid_json(self) -> None:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        tokens = root / "tokens.json"
+        tokens.write_text(json.dumps({"tok-hq": {"agent_id": "hq-admin", "can_curate": True}}), encoding="utf-8")
+        with patch.dict(os.environ, {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "1.5", "PM1227_JOIN_PASSKEY": ""}):
+            gw = BlackboardGatewayServer(
+                _make_app(root), port=0, auth=GatewayAuth(token_file=tokens), registration_passkey="cohort-pass",
+            )
+        gw.start_background()
+        self.addCleanup(gw.shutdown)
+        s = socket.create_connection(gw.server_address, timeout=10)
+        self.addCleanup(s.close)
+        data, elapsed = _trickle_body(s, b"POST /register HTTP/1.1\r\nHost: x\r\nContent-Length: 200\r\n\r\n")
+        self.assertLess(elapsed, 3.5)
+        self.assertTrue(data.startswith(b"HTTP/1.1 408"), data[:80])
+        self.assertIn(b'"request_timeout"', data)
+        self.assertNotIn(b"invalid_json", data)
 
 
 class LoadSheddingTests(_LiveGateway):
@@ -192,11 +268,13 @@ class SlowReaderTests(_LiveGateway):
         self.assertEqual(len(body), expected)
 
 
-    def test_response_has_an_overall_minimum_rate_deadline(self) -> None:
+    def test_slow_reader_is_cut_by_the_overall_response_deadline(self) -> None:
+        # End to end: with the rate term made negligible the overall deadline equals the 1 s idle
+        # value, and a reader that never idles for 1 s is still cut off.
         big = {"ok": True, "blob": "x" * 6_000_000}
         with (
             patch.object(gateway, "build_public_board_snapshot", lambda gw: big),
-            patch.object(gateway, "_MIN_RESPONSE_BYTES_PER_SEC", 10_000_000),  # deadline = max(idle 1 s, 0.6 s)
+            patch.object(gateway, "_MIN_RESPONSE_BYTES_PER_SEC", 10_000_000),
         ):
             s = socket.socket()
             self.addCleanup(s.close)
@@ -218,6 +296,38 @@ class SlowReaderTests(_LiveGateway):
         self.assertLess(got, 6_000_000)
         self.assertLess(time.monotonic() - t0, 5.0)
 
+    def test_overall_response_deadline_is_max_of_idle_and_size_over_min_rate(self) -> None:
+        # Deterministic: a fake clock advances 1/16 s (exact in binary) per 64 KiB chunk written.
+        class _Clock:
+            now = 100.0
+
+            def monotonic(self) -> float:
+                return self.now
+
+        class _Writer:
+            def __init__(self, clock: _Clock) -> None:
+                self.clock, self.chunks = clock, 0
+
+            def write(self, data: object) -> None:
+                self.chunks += 1
+                self.clock.now += 0.0625
+
+        handler_cls = self.gw._httpd.RequestHandlerClass
+        raw = b"x" * (100 * gateway._RESPONSE_CHUNK_BYTES)  # 6.55 MB = 100 chunks
+        for rate, want in (
+            (10**9, 16),  # rate term ~0: deadline = idle 1 s -> 16 chunks
+            (len(raw) // 4, 64),  # deadline = size / rate = 4 s -> 64 chunks
+            (1, 100),  # deadline effectively unbounded -> all chunks
+        ):
+            with self.subTest(rate=rate):
+                clock = _Clock()
+                h = handler_cls.__new__(handler_cls)
+                h.wfile, h.close_connection = _Writer(clock), False
+                with patch.object(gateway, "time", clock), patch.object(gateway, "_MIN_RESPONSE_BYTES_PER_SEC", rate):
+                    h._write_body(raw)
+                self.assertEqual(h.wfile.chunks, want)
+                self.assertEqual(h.close_connection, want < 100)
+
 
 class ProtocolCompatibilityTests(_LiveGateway):
     env = {"PM1227_HTTP_IDLE_TIMEOUT_SECS": "5", "PM1227_HTTP_HEADER_TIMEOUT_SECS": "0.5"}
@@ -225,8 +335,11 @@ class ProtocolCompatibilityTests(_LiveGateway):
     def test_pipelined_requests_each_get_a_response(self) -> None:
         s = self.connect()
         s.sendall(_GET * 3)
+        time.sleep(0.5)  # let all three responses coalesce in the socket buffer before reading
         for _ in range(3):
-            self.assertTrue(_read_response(s).startswith(b"HTTP/1.1 200"))
+            resp = _read_response(s)
+            self.assertTrue(resp.startswith(b"HTTP/1.1 200"))
+            self.assertEqual(resp.count(b"HTTP/1.1 "), 1)
 
     def test_expect_100_continue_body_wait_is_not_a_header_timeout(self) -> None:
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode()
@@ -263,6 +376,38 @@ class ProtocolCompatibilityTests(_LiveGateway):
         s.sendall(_GET)
         self.assertTrue(_read_response(s).startswith(b"HTTP/1.1 200"))
 
+
+    def test_header_timeout_on_next_request_does_not_truncate_previous_response(self) -> None:
+        # Response N is written; request N+1 then trickles past the header deadline. The server
+        # closes with N+1's bytes unread, so it must linger or the kernel resets the connection
+        # and drops the tail of response N.
+        big = {"ok": True, "blob": "x" * 150_000}
+        expected = len(json.dumps(big).encode())
+        with patch.object(gateway, "build_public_board_snapshot", lambda gw: big):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+            s.settimeout(10)
+            s.connect(self.addr)
+            s.sendall(b"GET /api/public-board HTTP/1.1\r\nHost: x\r\n\r\n")
+            try:
+                # ~0.85 s of trickle without reading: past the 0.5 s header deadline, within the 1 s
+                # linger window. Not reading keeps part of response N queued on the server side.
+                for byte in b"GET /healthz HTTP":
+                    s.sendall(bytes([byte]))
+                    time.sleep(0.05)
+            except OSError:
+                pass
+            buf = b""
+            try:
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            except ConnectionResetError:
+                pass
+        self.assertEqual(len(buf.partition(b"\r\n\r\n")[2]), expected)
 
     def test_lean_disconnect_probe_sees_live_and_closed_peers(self) -> None:
         # #177's cancellation probe peeks the raw socket; the buffered deadline reader must not hide it.
