@@ -45,6 +45,7 @@ try:
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
+    from _hq_lemma_gap import ReceiptError, manage_lemma_gap
     from _public_board import _AGENT_LOOKUP_ID_RE, build_public_agent_profile, build_public_board_snapshot
     from _public_board_page import PUBLIC_BOARD_HTML
     from _model_catalog import ModelCatalogError, catalog_payload
@@ -274,11 +275,11 @@ class BlackboardGatewayServer:
                     self._snapshot_dirty[key] = False
             return data
 
-    def _invalidate_snapshot_cache(self) -> None:
+    def _invalidate_snapshot_cache(self, *, immediate: bool = False) -> None:
         # Agent profiles have their own TTL even if the general cache is off.
         with self._snapshot_cache_lock:
             self._snapshot_generation += 1
-            if self._snapshot_min_refresh > 0.0:
+            if self._snapshot_min_refresh > 0.0 and not immediate:
                 for k in list(self._snapshot_cache.keys()):
                     self._snapshot_dirty[k] = True
             else:
@@ -743,6 +744,49 @@ class BlackboardGatewayServer:
                     )
                     gw._invalidate_snapshot_cache()
                     self._send_json(code, res)
+                    return
+
+                if path == "/admin/lemma-gap":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if identity.get("scope") != "full" or identity.get("can_curate") is not True:
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        with gw.writer_lock:
+                            res = manage_lemma_gap(gw.app.blackboard, identity, body)
+                            if body["action"] in ("acknowledge", "reopen"):
+                                # A subsequent HQ read must not reuse a throttled pre-write snapshot.
+                                gw._invalidate_snapshot_cache(immediate=True)
+                    except FileNotFoundError:
+                        self._send_json(404, {"ok": False, "error": "entry_not_found"})
+                        return
+                    except PermissionError:
+                        self._send_json(403, {"ok": False, "error": "lemma_gap_permission_denied"})
+                        return
+                    except (OSError, ReceiptError):
+                        self._send_json(503, {"ok": False, "error": "lemma_gap_journal_unavailable"})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": "invalid_lemma_gap_request", "message": str(exc)})
+                        return
+                    except RuntimeError:
+                        self._send_json(409, {"ok": False, "error": "stale_lemma_gap", "next_action": "inspect"})
+                        return
+                    gw.app.telemetry.record(
+                        tool="admin/lemma-gap:" + body["action"], ok=True,
+                        duration_ms=(time.perf_counter() - request_started) * 1000,
+                        meta={"agent_id": identity["agent_id"]},
+                    )
+                    self._send_json(200, res)
                     return
 
                 if path == "/admin/risk-resolve":

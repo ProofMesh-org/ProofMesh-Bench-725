@@ -37,6 +37,7 @@ from _blackboard_announcements import _AnnouncementMixin
 from _blackboard_bounties import _BountyMixin
 from _blackboard_drafts import _DraftMixin
 from _blackboard_routes import _RouteMixin
+from _hq_lemma_gap import alert_status
 from _blackboard_common import (
     CHANNEL_FIELDS, CHANNEL_FIELD_LIMIT, CHANNEL_LIST_LIMIT, DEFAULT_BOUNTY_TTL_MINUTES,
     DEFAULT_KB_GITHUB_URL, DEFAULT_KB_REF, KNOWN_FAMILIES, SHORT_BOUNTY_TTL_MINUTES,
@@ -211,7 +212,7 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
                         "title": str(doc.get("title") or doc.get("goal") or doc.get("statement") or p.stem)[:96],
                         "trust_state": ts,
                         "needs_recheck": bool(doc.get("needs_recheck", False)),
-                        "hq_reason": doc.get("hq_reason"),
+                        **alert_status(self, doc),
                         "path": rel,
                         "github_url": self.github_blob(rel),
                     }
@@ -288,7 +289,13 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         # 从卡片派生队列，避免晋级时双写或重复告警。
         alerts = [
             {"entry_id": card["entry_id"], "reason": card["hq_reason"], "github_url": card["github_url"]}
-            for cards in (drafts, *by_cat.values()) for card in cards if card.get("hq_reason")
+            for cards in (drafts, *by_cat.values()) for card in cards
+            if card.get("hq_reason") and card["hq_reason"] != "lemma_gap"
+        ] + [
+            {"entry_id": card["entry_id"], "reason": "lemma_gap", "event_id": event_id,
+             "github_url": card["github_url"]}
+            for cards in (drafts, *by_cat.values()) for card in cards
+            for event_id in card.get("pending_lemma_gap_ids", [])
         ]
         total_cards = sum(len(v) for v in by_cat.values())
         routes_ov = self.routes_overview()
@@ -320,6 +327,10 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "draft_backlog": draft_backlog,
             "hq_alerts": alerts[:limit],
             "hq_alert_count": len(alerts),
+            "acknowledged_lemma_gap_count": sum(
+                card.get("acknowledged_lemma_gap_count", 0)
+                for cards in (drafts, *by_cat.values()) for card in cards
+            ),
             "route_hq_alerts": routes_ov["hq_alerts"][:limit],
             "route_hq_alert_count": routes_ov["hq_alert_count"],
             "routes_board": routes_ov["routes"][:limit],

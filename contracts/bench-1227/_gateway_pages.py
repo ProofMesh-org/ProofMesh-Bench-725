@@ -413,6 +413,9 @@ async function tick() {
       ...(ov.hq_alerts || []).map(x => `${x.entry_id} (${x.reason})`),
       ...(ov.route_hq_alerts || []).map(x => `${x.route_id} (${x.reason})`),
     ];
+    const hiddenCount = Math.max(0, (ov.hq_alert_count || 0) - (ov.hq_alerts || []).length)
+      + Math.max(0, (ov.route_hq_alert_count || 0) - (ov.route_hq_alerts || []).length);
+    if (hiddenCount) hqParts.push('另有 ' + hiddenCount + ' 条未展示');
     alerts.classList.toggle('hidden', !hqParts.length);
     alerts.textContent = '⚠ 待 HQ 关注：' + hqParts.join(' · ');
 
