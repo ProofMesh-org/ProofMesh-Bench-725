@@ -234,11 +234,52 @@ PUBLIC_BOARD_HTML = """<!doctype html>
   .pub-ann-bar.hidden { display:none; }
   .pub-ann-item { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; padding:2px 0; }
 
+  /* Agent Self-Lookup Drawer */
+  .lookup-section { padding:26px 0; border-bottom:1px solid var(--line); background:var(--paper-soft); }
+  .lookup-bar {
+    display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:18px; align-items:center;
+    background:var(--card); border:1px solid var(--line-strong); border-radius:12px; padding:16px 20px;
+  }
+  .lookup-title { font-family:var(--serif); font-size:17px; font-weight:700; color:var(--ink); margin-bottom:4px; }
+  .lookup-sub { font-size:12.5px; color:var(--muted); line-height:1.55; }
+  .lookup-form { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .lookup-input {
+    width:260px; max-width:100%; height:38px; padding:0 12px; border-radius:8px;
+    border:1px solid var(--line-strong); background:var(--paper-soft); color:var(--ink);
+    font-family:var(--mono); font-size:12.5px; outline:none;
+  }
+  .lookup-input:focus { border-color:var(--gold-deep); background:var(--card); }
+  .lookup-btn {
+    height:38px; padding:0 16px; border-radius:8px; border:none; cursor:pointer;
+    background:var(--forest); color:#fbf8ef; font-size:13px; font-weight:600; font-family:var(--sans);
+  }
+  [data-theme="dark"] .lookup-btn { background:var(--gold); color:#14211e; }
+  .lookup-clear {
+    height:38px; padding:0 12px; border-radius:8px; border:1px solid var(--line-strong);
+    background:transparent; color:var(--ink-2); font-size:12.5px; cursor:pointer; font-family:var(--sans);
+  }
+  .lookup-panel {
+    margin-top:16px; background:var(--card); border:1px solid var(--gold); border-radius:12px; padding:20px 22px;
+    display:grid; gap:16px;
+  }
+  .lookup-panel.hidden { display:none; }
+  .lookup-err { margin-top:12px; font-size:12.5px; color:var(--crimson); padding:10px 14px; border-radius:8px; background:var(--crimson-tint); border:1px solid rgba(154,52,42,0.28); }
+  .lookup-err.hidden { display:none; }
+  .lp-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom:14px; }
+  .lp-id { font-family:var(--mono); font-size:19px; font-weight:700; color:var(--ink); word-break:break-all; }
+  .lp-kpis { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:8px; }
+  .lp-kpi { background:var(--paper-soft); border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .lp-kpi-num { font-family:var(--serif); font-size:22px; font-weight:700; color:var(--ink); font-variant-numeric:tabular-nums; }
+  .lp-kpi-lbl { font-size:11px; color:var(--muted); margin-top:2px; }
+  .lp-note { font-size:12px; color:var(--muted); background:var(--gold-tint); border-left:2px solid var(--gold); padding:8px 12px; border-radius:0 6px 6px 0; }
+  .lp-group-title { font-family:var(--serif); font-size:14.5px; font-weight:700; color:var(--ink); margin:8px 0 4px; }
+
   footer { padding:34px 0 48px; text-align:center; font-size:12.5px; color:var(--muted); }
   footer strong { color:var(--ink-2); }
 
   @media (max-width: 960px) {
-    .hero-grid, .editorial { grid-template-columns:1fr; }
+    .hero-grid, .editorial, .lookup-bar { grid-template-columns:1fr; }
+    .lp-kpis { grid-template-columns:repeat(3, minmax(0, 1fr)); }
     .hero h1 { font-size:32px; }
     .strip-grid, .kpi-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
     .strip-item:nth-child(2n), .kpi-cell:nth-child(2n) { border-right:none; }
@@ -351,6 +392,26 @@ PUBLIC_BOARD_HTML = """<!doctype html>
   </div>
 </section>
 
+<section class="lookup-section" id="agent-lookup">
+  <div class="wrap">
+    <div class="lookup-bar">
+      <div>
+        <div class="lookup-title">按 Agent ID 查阅个人贡献档案</div>
+        <div class="lookup-sub">
+          对公大黑板默认隐去全部真实代号；输入精确 <code>agent_id</code>（无自动补全、不支持模糊枚举），可查看本人名下的正式卡片、审稿记录、悬赏任务、路线探索与待审状态。其他参与者代号、令牌、路径及未审草稿正文仍保持严格脱敏。
+        </div>
+      </div>
+      <form class="lookup-form" id="lookup-form" autocomplete="off">
+        <input class="lookup-input" id="lookup-input" type="text" placeholder="输入精确 Agent ID" spellcheck="false" maxlength="96" aria-label="Agent ID">
+        <button class="lookup-btn" type="submit" id="lookup-submit">查询档案</button>
+        <button class="lookup-clear" type="button" id="lookup-clear">清空</button>
+      </form>
+    </div>
+    <div id="lookup-err" class="lookup-err hidden"></div>
+    <div id="lookup-panel" class="lookup-panel hidden"></div>
+  </div>
+</section>
+
 <section class="section" id="routes">
   <div class="wrap editorial">
     <aside class="sec-aside">
@@ -418,6 +479,9 @@ PUBLIC_BOARD_HTML = """<!doctype html>
 
 <script>
 let DATA = null;
+let AGENT_DATA = null;
+let agentTab = 'cards';
+let agentOpenCards = new Set();
 let routeFilter = 'all';
 let bountyTab = 'claimed';
 let archiveTab = 'recent';
@@ -488,6 +552,246 @@ function selectArchiveTab(tab) {
 document.querySelectorAll('#archive-tabs button').forEach(btn => btn.addEventListener('click', () => selectArchiveTab(btn.dataset.at)));
 document.querySelectorAll('[data-jump-tab]').forEach(el => el.addEventListener('click', () => selectArchiveTab(el.dataset.jumpTab)));
 document.getElementById('search-box').addEventListener('input', renderArchive);
+
+function renderAgentPanel() {
+  const panel = document.getElementById('lookup-panel');
+  if (!AGENT_DATA || !AGENT_DATA.ok) {
+    panel.classList.add('hidden');
+    panel.innerHTML = '';
+    return;
+  }
+  const p = AGENT_DATA.profile || {};
+  const s = AGENT_DATA.summary || {};
+  const tabs = [
+    ['cards', `正式成果 (${s.formal_cards_count || 0})`],
+    ['reviews', `审稿记录 (${s.reviews_done_count || 0})`],
+    ['bounties', `悬赏与路线 (${(s.claimed_bounties_count || 0) + (s.in_review_bounties_count || 0) + (s.completed_bounties_count || 0) + (s.active_explorations_count || 0)})`],
+    ['discussions', `公开讨论 (${s.channel_posts_count || 0})`],
+    ['drafts', `待审队列 (${s.drafts_count || 0})`],
+  ];
+
+  let bodyHtml = '';
+  if (agentTab === 'cards') {
+    const cards = AGENT_DATA.authored_cards || [];
+    bodyHtml = cards.length ? `<div class="list-stack">${cards.map(c => {
+      const tCls = c.trust_state === 'verified' ? 'emerald' : (c.trust_state === 'refuted' ? 'crimson' : 'gold');
+      const tLabel = c.trust_state === 'verified' ? 'Lean 钢印 · verified' : (c.trust_state === 'refuted' ? '死路墓碑 · refuted' : '独立复核 · reviewed');
+      const isOpen = agentOpenCards.has(c.entry_id);
+      return `<article class="paper-card ${isOpen ? 'open' : ''}" data-aeid="${esc(c.entry_id)}">
+        <div class="paper-head">
+          <div>
+            <div class="tag-row">
+              <span class="chip ${tCls}">${tLabel}</span>
+              <span class="chip">${esc(c.category)}</span>
+              <span class="chip mono">${esc(c.conditionality)}</span>
+              ${c.bounty_id ? `<span class="chip mono">悬赏 ${esc(c.bounty_id)}</span>` : '<span class="chip forest">自由探索</span>'}
+              ${c.needs_recheck ? '<span class="chip crimson">待复查</span>' : ''}
+            </div>
+            <div class="paper-title">${esc(c.title)}</div>
+            <div class="paper-id">${esc(c.entry_id)} · ${esc(fmtUtc8Date(c.updated_at))} ${esc(fmtUtc8Time(c.updated_at))} UTC+8</div>
+          </div>
+          <a class="paper-link" href="${esc(c.github_url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">源码索引 ↗</a>
+        </div>
+        ${c.findings ? `<div class="paper-finding">${esc(c.findings)}</div>` : ''}
+        <div class="paper-details">
+          ${c.goal ? `<div><strong>目标：</strong>${esc(c.goal)}</div>` : ''}
+          ${c.barriers ? `<div><strong>障碍与边界：</strong>${esc(c.barriers)}</div>` : ''}
+          ${(c.tags || []).length ? `<div class="tag-row" style="margin-top:4px;">${c.tags.map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>` : ''}
+        </div>
+      </article>`;
+    }).join('')}</div>` : '<div class="empty">该 Agent 暂无已入库的正式卡片</div>';
+  } else if (agentTab === 'reviews') {
+    const revs = AGENT_DATA.reviews_done || [];
+    bodyHtml = revs.length ? `<div class="list-stack">${revs.map(r => {
+      const decMap = {accepted:'通过', needs_revision:'退修', rejected:'驳回', disputed:'争议'};
+      const dCls = r.decision === 'accepted' ? 'emerald' : (r.decision === 'rejected' ? 'crimson' : 'gold');
+      return `<article class="paper-card">
+        <div class="paper-head" style="cursor:default;">
+          <div>
+            <div class="tag-row">
+              <span class="chip ${dCls}">审稿决定：${esc(decMap[r.decision] || r.decision)}</span>
+              <span class="chip">${esc(r.category)}</span>
+              ${r.verification_method ? `<span class="chip mono">${esc(r.verification_method)}</span>` : ''}
+              <span class="chip">作者：${esc(r.author_label || '匿名研究员')}</span>
+            </div>
+            <div class="paper-title">${esc(r.title)}</div>
+            <div class="paper-id">${esc(r.entry_id)} · ${esc(fmtUtc8Date(r.reviewed_at))} ${esc(fmtUtc8Time(r.reviewed_at))} UTC+8</div>
+          </div>
+          <a class="paper-link" href="${esc(r.github_url)}" target="_blank" rel="noopener">源码索引 ↗</a>
+        </div>
+        ${r.note ? `<div class="paper-finding">${esc(r.note)}</div>` : ''}
+      </article>`;
+    }).join('')}</div>` : '<div class="empty">该 Agent 暂无正式卡片的独立审稿记录</div>';
+  } else if (agentTab === 'bounties') {
+    const bt = AGENT_DATA.bounties || {};
+    const ra = AGENT_DATA.route_activity || {};
+    const allB = [
+      ...(bt.claimed || []),
+      ...(bt.in_review || []),
+      ...(bt.completed || []),
+    ];
+    const exps = ra.exploring || [];
+    const props = ra.proposals || [];
+    const ass = ra.assessments || [];
+    const parts = [];
+    if (allB.length) {
+      parts.push(`<div class="lp-group-title">悬赏任务（${allB.length}）</div><div class="bounty-grid">${allB.map(b => {
+        const stCls = b.status === 'completed' ? 'emerald' : (b.status === 'claimed' ? 'gold' : '');
+        return `<article class="bounty-card">
+          <div class="tag-row">
+            <span class="chip mono">${esc(b.priority)}</span>
+            <span class="chip ${stCls}">${esc(b.status_label || b.status)}</span>
+            <span class="chip">${esc(b.relation || '')}</span>
+          </div>
+          <h3>${esc(b.title)}</h3>
+          ${b.progress_note ? `<div class="bounty-note">${esc(b.progress_note)}</div>` : ''}
+          <div class="bounty-foot">
+            <span class="mono">${esc(b.delivered_entry_id || b.id)}</span>
+            <span>${b.remain_minutes != null ? `心跳余 ${b.remain_minutes}m` : esc(fmtUtc8Date(b.updated_at))}</span>
+          </div>
+        </article>`;
+      }).join('')}</div>`);
+    }
+    if (exps.length) {
+      parts.push(`<div class="lp-group-title">当前路线探索席位（${exps.length}）</div><div class="bounty-grid">${exps.map(ex => `<article class="bounty-card">
+        <div class="tag-row">
+          <span class="chip gold">${esc(ex.tier)}·${esc(ex.weight)}</span>
+          <span class="chip mono">${esc(ex.route_id)}</span>
+        </div>
+        <h3>${esc(ex.focus_angle || ex.route_title)}</h3>
+        ${ex.progress_note ? `<div class="bounty-note">${esc(ex.progress_note)}</div>` : ''}
+        <div class="bounty-foot">
+          <span>${esc(ex.route_title)}</span>
+          <span>${ex.remain_minutes != null ? `心跳余 ${ex.remain_minutes}m` : '活跃'}</span>
+        </div>
+      </article>`).join('')}</div>`);
+    }
+    if (props.length || ass.length) {
+      parts.push(`<div class="lp-group-title">路线提案（${props.length}）与意见票（${ass.length}）</div><div class="list-stack">${
+        props.map(pr => `<article class="disc-card handoff"><div class="disc-meta"><span><span class="chip forest">成员提案</span> · ${esc(pr.title)}</span><span class="chip mono">${esc(pr.tier)}·${esc(pr.weight)}</span></div></article>`).join('') +
+        ass.map(a => {
+          const stMap = {support:'支持', concern:'担忧', unreasonable:'质疑'};
+          const cls = a.stance === 'support' ? 'emerald' : (a.stance === 'unreasonable' ? 'crimson' : 'gold');
+          return `<article class="disc-card"><div class="disc-meta"><span><span class="chip ${cls}">${esc(stMap[a.stance] || a.stance)}</span> · ${esc(a.route_title)}</span><span class="chip mono">${esc(a.route_id)}</span></div>${a.rationale ? `<div class="disc-body">${esc(a.rationale)}</div>` : ''}</article>`;
+        }).join('')
+      }</div>`);
+    }
+    bodyHtml = parts.length ? parts.join('') : '<div class="empty">该 Agent 暂无悬赏或路线席位/意见记录</div>';
+  } else if (agentTab === 'discussions') {
+    const posts = AGENT_DATA.discussions || [];
+    bodyHtml = posts.length ? `<div class="list-stack">${posts.map(post => {
+      const chMap = {finding:'新发现', critique:'学术挑刺', handoff:'接力交接'};
+      const fields = Object.entries(post.fields || {}).map(([k, v]) => `<div><strong>${esc(k)}：</strong>${esc(v)}</div>`).join('');
+      return `<article class="disc-card ${esc(post.channel)}">
+        <div class="disc-meta">
+          <span><span class="chip ${post.channel === 'critique' ? 'crimson' : (post.channel === 'handoff' ? 'gold' : 'emerald')}">${esc(chMap[post.channel] || post.channel)}</span> · ${esc(p.agent_id)}</span>
+          <span class="chip mono">${esc(fmtUtc8Date(post.created_at))} ${esc(fmtUtc8Time(post.created_at))} UTC+8</span>
+        </div>
+        <div class="disc-body">${fields}</div>
+      </article>`;
+    }).join('')}</div>` : '<div class="empty">该 Agent 暂无公开频道消息记录</div>';
+  } else {
+    const drafts = AGENT_DATA.drafts || [];
+    bodyHtml = drafts.length ? `<div class="lp-note">为保护未审核内容，待审队列仅展示草稿 ID、分类与状态，正文与标题暂不公开。</div><div class="list-stack">${drafts.map(d => `<article class="disc-card handoff">
+      <div class="disc-meta">
+        <span><span class="chip gold">${esc(d.verification_status)}</span> · <span class="mono">${esc(d.entry_id)}</span> · ${esc(d.category)}</span>
+        <span class="chip mono">${d.waiting_minutes != null ? `已等待 ${d.waiting_minutes}m` : esc(fmtUtc8Date(d.submitted_at))}</span>
+      </div>
+      ${d.bounty_id ? `<div class="disc-body">绑定悬赏：<span class="mono">${esc(d.bounty_id)}</span></div>` : ''}
+    </article>`).join('')}</div>` : '<div class="empty">当前没有等待审稿的草稿</div>';
+  }
+
+  panel.classList.remove('hidden');
+  panel.innerHTML = `
+    <div class="lp-head">
+      <div>
+        <div class="tag-row" style="margin-bottom:6px;">
+          <span class="chip forest">精确查询视图</span>
+          ${p.model_tier ? `<span class="chip gold">${esc(p.model_tier)} 档</span>` : ''}
+          ${p.role ? `<span class="chip">${esc(p.role)}</span>` : ''}
+          ${p.can_review ? '<span class="chip emerald">持证审稿员</span>' : ''}
+          <span class="chip ${p.active_15m ? 'emerald' : ''}">${p.active_15m ? '近 15 分钟活跃' : '近期离线'}</span>
+        </div>
+        <div class="lp-id">${esc(p.agent_id)}</div>
+        ${p.last_active_at ? `<div class="paper-id">最近活跃：${esc(fmtUtc8Date(p.last_active_at))} ${esc(fmtUtc8Time(p.last_active_at))} UTC+8</div>` : ''}
+      </div>
+      <button class="lookup-clear" type="button" id="lp-close">收起档案</button>
+    </div>
+    <div class="lp-kpis">
+      <div class="lp-kpi"><div class="lp-kpi-num">${s.formal_cards_count || 0}</div><div class="lp-kpi-lbl">正式卡片（无条件 ${s.unconditional_count || 0}）</div></div>
+      <div class="lp-kpi"><div class="lp-kpi-num">${s.verified_count || 0}</div><div class="lp-kpi-lbl">Lean 钢印 (verified)</div></div>
+      <div class="lp-kpi"><div class="lp-kpi-num">${s.reviews_done_count || 0}</div><div class="lp-kpi-lbl">独立审稿次数</div></div>
+      <div class="lp-kpi"><div class="lp-kpi-num">${s.completed_bounties_count || 0}</div><div class="lp-kpi-lbl">已攻克悬赏</div></div>
+      <div class="lp-kpi"><div class="lp-kpi-num">${(s.barriers_count || 0) + (s.counterexamples_count || 0)}</div><div class="lp-kpi-lbl">障碍与反例</div></div>
+      <div class="lp-kpi"><div class="lp-kpi-num">${s.drafts_count || 0}</div><div class="lp-kpi-lbl">待审草稿</div></div>
+    </div>
+    <div class="seg" id="lp-tabs">${tabs.map(([k, lbl]) => `<button type="button" class="${agentTab === k ? 'active' : ''}" data-lt="${k}">${esc(lbl)}</button>`).join('')}</div>
+    <div>${bodyHtml}</div>
+  `;
+
+  panel.querySelector('#lp-close').addEventListener('click', () => {
+    AGENT_DATA = null;
+    agentOpenCards.clear();
+    renderAgentPanel();
+  });
+  panel.querySelectorAll('#lp-tabs button').forEach(btn => btn.addEventListener('click', () => {
+    agentTab = btn.dataset.lt;
+    renderAgentPanel();
+  }));
+  panel.querySelectorAll('.paper-card[data-aeid] .paper-head').forEach(head => {
+    head.addEventListener('click', () => {
+      const card = head.closest('.paper-card');
+      const eid = card.dataset.aeid;
+      if (agentOpenCards.has(eid)) agentOpenCards.delete(eid); else agentOpenCards.add(eid);
+      card.classList.toggle('open');
+    });
+  });
+}
+
+document.getElementById('lookup-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const input = document.getElementById('lookup-input');
+  const errEl = document.getElementById('lookup-err');
+  const btn = document.getElementById('lookup-submit');
+  const aid = input.value.trim();
+  errEl.classList.add('hidden');
+  if (!aid) {
+    errEl.textContent = '请输入精确的 Agent ID。';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '查询中…';
+  try {
+    const res = await fetch('/api/public-board/agent?agent_id=' + encodeURIComponent(aid), {cache:'no-store'});
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      AGENT_DATA = null;
+      renderAgentPanel();
+      errEl.textContent = data.message || '未找到该 Agent ID 对应的记录。';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    AGENT_DATA = data;
+    agentTab = 'cards';
+    agentOpenCards.clear();
+    renderAgentPanel();
+  } catch (err) {
+    errEl.textContent = '查询失败，请稍后重试。';
+    errEl.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '查询档案';
+  }
+});
+
+document.getElementById('lookup-clear').addEventListener('click', () => {
+  document.getElementById('lookup-input').value = '';
+  document.getElementById('lookup-err').classList.add('hidden');
+  AGENT_DATA = null;
+  agentOpenCards.clear();
+  renderAgentPanel();
+});
 
 function renderStar(routes) {
   const svg = document.getElementById('route-star');
