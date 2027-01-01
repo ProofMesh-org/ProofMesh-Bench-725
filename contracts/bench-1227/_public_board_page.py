@@ -379,6 +379,7 @@ PUBLIC_BOARD_HTML = """<!doctype html>
       </p>
       <div class="seg" id="bounty-tabs">
         <button class="active" data-bt="claimed">进行中</button>
+        <button data-bt="in_review">待终审</button>
         <button data-bt="exploring">路线探索</button>
         <button data-bt="open">待领任务</button>
         <button data-bt="completed">已攻克</button>
@@ -588,25 +589,38 @@ function renderBounties() {
   }
   const list = (DATA.bounties && DATA.bounties[bountyTab]) || [];
   if (!list.length) {
-    el.innerHTML = `<div class="empty" style="grid-column:1/-1;">${bountyTab === 'claimed' ? '当前暂无进行中的悬赏任务' : (bountyTab === 'completed' ? '暂无已结单悬赏，协作攻坚进行中' : '当前开放悬赏池已全部被认领')}</div>`;
+    const emptyMap = {
+      claimed: '当前暂无进行中的悬赏任务',
+      in_review: '当前暂无待终审悬赏',
+      completed: '暂无已结单悬赏，协作攻坚进行中',
+      open: '当前开放悬赏池已全部被认领',
+    };
+    el.innerHTML = `<div class="empty" style="grid-column:1/-1;">${emptyMap[bountyTab] || '暂无任务'}</div>`;
     return;
   }
   el.innerHTML = list.map(b => {
     const tierCls = b.min_model_tier === 'S' ? 'gold' : 'emerald';
-    const note = b.status === 'claimed'
-      ? (b.progress_note || '已认领推进中，等待下一轮心跳进展摘要…')
+    const note = (b.status === 'claimed' || b.status === 'in_review')
+      ? (b.progress_note || b.summary || '推进中…')
       : (b.summary || '');
+    const stageChip = b.status === 'in_review'
+      ? `<span class="chip ${b.review_stage === 'draft_review' ? 'emerald' : 'gold'}">${esc(b.status_label || '已入库·待终审')}</span>`
+      : '';
+    const footStatus = b.remain_minutes != null
+      ? `心跳余 ${b.remain_minutes}m`
+      : esc(b.status_label || ({claimed:'推进中', in_review:'待终审', completed:'已攻克', open:'开放待领'}[b.status] || b.status));
     return `<article class="bounty-card">
       <div class="tag-row">
         <span class="chip mono">${esc(b.priority)}</span>
         <span class="chip ${tierCls}">${esc(b.min_model_tier)} 档</span>
         <span class="chip">${esc(b.role)}</span>
+        ${stageChip}
       </div>
       <h3>${esc(b.title)}</h3>
       ${note ? `<div class="bounty-note">${esc(note)}</div>` : ''}
       <div class="bounty-foot">
         <span>${b.assignee_label ? esc(b.assignee_label) : '等待研究员认领'}</span>
-        <span>${b.remain_minutes != null ? `心跳余 ${b.remain_minutes}m` : esc(b.status)}</span>
+        <span>${footStatus}</span>
       </div>
     </article>`;
   }).join('');
@@ -697,7 +711,7 @@ async function tick() {
     document.getElementById('hm-drafts').textContent = s.draft_queue_count || 0;
 
     document.getElementById('st-routes').textContent = `${s.active_routes_count || 0} 条活跃 · ${s.frozen_routes_count || 0} 条冻结`;
-    document.getElementById('st-bounties').textContent = `${s.claimed_bounties_count || 0} 单进行中 · ${s.open_bounties_count || 0} 单待领`;
+    document.getElementById('st-bounties').textContent = `${s.claimed_bounties_count || 0} 单进行中 · ${s.in_review_bounties_count || 0} 单待终审 · ${s.open_bounties_count || 0} 单待领`;
     document.getElementById('st-verified').textContent = `${s.verified_count || 0} 条通过 4.36.0 钢印`;
     document.getElementById('st-refuted').textContent = `${(DATA.tombstones || []).length} 张反例与障碍卡片`;
 
