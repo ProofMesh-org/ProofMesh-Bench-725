@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hmac
+import io
 import ipaddress
 import math
 import json
@@ -118,18 +119,98 @@ class _HeaderReader:
         return line
 
 
-def _http_limits() -> tuple[float, int]:
+_RESPONSE_CHUNK_BYTES = 64 * 1024
+# A response may take at most max(idle, size / this rate) to send (~4 min for 4 MB).
+_MIN_RESPONSE_BYTES_PER_SEC = 16 * 1024
+# After a server-initiated close, wait this long for the peer's FIN so unread pipelined
+# bytes do not make the kernel reset the connection and drop the response tail.
+_LINGER_SECS = 1.0
+_LINGER_MAX_BYTES = 1024 * 1024
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Raw socket reader with an optional absolute deadline on top of the per-recv idle timeout.
+
+    The idle timeout alone restarts on every recv, so a peer that trickles one byte at a
+    time can hold a connection slot indefinitely. While ``deadline`` is set, each recv
+    waits at most until the deadline. Wraps ``sock.makefile("rb", 0)`` (public API, keeps
+    the socket's io reference count) instead of subclassing ``socket.SocketIO``.
+    """
+
+    def __init__(self, sock: socket.socket, idle: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = sock.makefile("rb", 0)
+        self._idle = idle
+        self.deadline: float | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int | None:
+        deadline = self.deadline
+        if deadline is None:
+            return self._raw.readinto(b)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("request deadline exceeded")
+        self._sock.settimeout(min(self._idle, left))
+        try:
+            return self._raw.readinto(b)
+        finally:
+            self._sock.settimeout(self._idle)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _ConnectionSlots:
+    """Concurrent connection budget. Past 3/4 usage, responses ask idle keep-alive peers to go."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._active = 0
+        self._lock = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._active >= self.limit:
+                return False
+            self._active += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._active <= 0:
+                raise ValueError("connection slot released too many times")
+            self._active -= 1
+
+    def busy(self) -> bool:
+        return self._active * 4 >= self.limit * 3
+
+
+def _bounded_secs(name: str, default: float) -> float:
     try:
-        idle = float(os.environ.get("PM1227_HTTP_IDLE_TIMEOUT_SECS", "30"))
+        value = float(os.environ.get(name, str(default)))
     except ValueError:
-        idle = 30.0
+        value = default
+    if not math.isfinite(value) or value <= 0:
+        value = default
+    return min(120.0, max(0.1, value))
+
+
+def _http_limits() -> tuple[float, int, float]:
     try:
         connections = int(os.environ.get("PM1227_HTTP_MAX_CONNECTIONS", "128"))
     except ValueError:
         connections = 128
-    if not math.isfinite(idle) or idle <= 0:
-        idle = 30.0
-    return min(120.0, max(0.1, idle)), min(512, max(1, connections))
+    idle = _bounded_secs("PM1227_HTTP_IDLE_TIMEOUT_SECS", 30.0)
+    # Request line + headers must arrive within this many seconds of the first byte.
+    header = _bounded_secs("PM1227_HTTP_HEADER_TIMEOUT_SECS", 10.0)
+    return idle, min(512, max(1, connections)), header
 
 
 class BlackboardGatewayServer:
@@ -221,7 +302,8 @@ class BlackboardGatewayServer:
         self._agent_profile_cache: dict[str, tuple[float, tuple[int, dict[str, Any]]]] = {}
         self._agent_profile_build_locks: dict[str, tuple[threading.Lock, int]] = {}
         self._snapshot_generation = 0
-        self._http_idle_timeout, self._http_max_connections = _http_limits()
+        self._http_idle_timeout, self._http_max_connections, self._http_header_timeout = _http_limits()
+        self._http_slots = _ConnectionSlots(self._http_max_connections)
         self._raise_nofile_soft_limit()
         self._httpd = self._build_httpd()
 
@@ -337,8 +419,81 @@ class BlackboardGatewayServer:
             protocol_version = "HTTP/1.1"
             timeout = gw._http_idle_timeout
             _body_pending = False
+            _deadline_io: _DeadlineReader | None = None
+            # Connection-scoped: set once any response has been written on this connection, so
+            # finish() lingers even if a later request ends without a response (e.g. header timeout).
+            _responded = False
+
+            def send_response(self, code: int, message: str | None = None) -> None:
+                self._responded = True
+                super().send_response(code, message)
+
+            def setup(self) -> None:
+                super().setup()
+                if isinstance(self.connection, socket.socket):
+                    # Reads go through a deadline-aware reader; writes are unchanged.
+                    self._deadline_io = _DeadlineReader(self.connection, gw._http_idle_timeout)
+                    old, self.rfile = self.rfile, io.BufferedReader(self._deadline_io)
+                    old.close()
+
+            def finish(self) -> None:
+                super().finish()
+                sock = getattr(self, "connection", None)
+                if not (self._responded and isinstance(sock, socket.socket)):
+                    return
+                # Lingering close: send FIN after the response, then drain briefly until the
+                # peer closes. Closing with unread input makes the kernel send RST and drop
+                # response bytes still in flight.
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                    deadline = time.monotonic() + _LINGER_SECS
+                    drained = 0
+                    while drained < _LINGER_MAX_BYTES:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        sock.settimeout(left)
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        drained += len(chunk)
+                except OSError:
+                    pass
+
+            def _set_read_deadline(self, seconds: float | None) -> None:
+                if self._deadline_io is not None:
+                    self._deadline_io.deadline = None if seconds is None else time.monotonic() + seconds
+
+            def handle_one_request(self) -> None:
+                if self._deadline_io is None:
+                    super().handle_one_request()
+                    return
+                # Waiting for the next request is bounded by the idle timeout only. Once its
+                # first byte arrives, the request line and headers get one overall deadline.
+                self._set_read_deadline(None)
+                try:
+                    if not self.rfile.peek(1):
+                        # Peer closed: nothing unread, so no linger needed.
+                        self._responded = False
+                        self.close_connection = True
+                        return
+                except OSError:
+                    # Idle timeout with no new input: a plain close cannot trigger RST.
+                    self._responded = False
+                    self.close_connection = True
+                    return
+                self._set_read_deadline(gw._http_header_timeout)
+                try:
+                    super().handle_one_request()
+                finally:
+                    self._set_read_deadline(None)
 
             def _check_framing(self) -> bool:
+                if self.request_version == "HTTP/0.9" or not hasattr(self.headers, "get_all"):
+                    # Two-word request lines (HTTP/0.9): newer stdlib sets headers to a plain dict.
+                    # Such a client cannot parse an HTTP/1.x status line, so just close.
+                    self.close_connection = True
+                    return False
                 lengths = self.headers.get_all("Content-Length", [])
                 if self.headers.defects or self.headers.get("Transfer-Encoding") is not None:
                     error = "invalid_request_framing"
@@ -363,9 +518,15 @@ class BlackboardGatewayServer:
                     return super().parse_request() and self._check_framing()
                 finally:
                     self.rfile = stream
+                    self._set_read_deadline(None)
 
             def _read_body(self) -> bytes:
-                raw = self.rfile.read(self._body_length)
+                # A body (<= MAX_MCP_BODY_BYTES) must arrive within one idle period overall.
+                self._set_read_deadline(gw._http_idle_timeout)
+                try:
+                    raw = self.rfile.read(self._body_length)
+                finally:
+                    self._set_read_deadline(None)
                 if len(raw) != self._body_length:
                     raise ValueError("incomplete request body")
                 self._body_pending = False
@@ -373,9 +534,42 @@ class BlackboardGatewayServer:
 
             def _response_start(self, code: int) -> None:
                 self.send_response(code)
-                if self._body_pending or self.close_connection:
+                if self._body_pending or self.close_connection or gw._http_slots.busy():
                     self.send_header("Connection", "close")
                     self.close_connection = True
+                    return
+                if self.request_version == "HTTP/1.0":
+                    self.send_header("Connection", "keep-alive")
+                if gw._http_idle_timeout >= 2:
+                    self.send_header("Keep-Alive", f"timeout={int(gw._http_idle_timeout) - 1}")
+
+            def _write_body(self, raw: bytes) -> None:
+                # sendall's timeout bounds the whole call, so write in chunks: the idle timeout
+                # then applies per chunk and a slow but steady reader still gets the full body.
+                # The whole body also gets an overall deadline (minimum average rate), so a
+                # reader draining a few bytes per idle period cannot hold the slot for hours.
+                view = memoryview(raw)
+                idle = gw._http_idle_timeout
+                deadline = time.monotonic() + max(idle, len(view) / _MIN_RESPONSE_BYTES_PER_SEC)
+                # Handlers driven over in-memory streams (tests) have no socket connection.
+                conn = getattr(self, "connection", None)
+                sock = conn if isinstance(conn, socket.socket) else None
+                try:
+                    for start in range(0, len(view), _RESPONSE_CHUNK_BYTES):
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise socket.timeout("response deadline exceeded")
+                        if sock is not None:
+                            sock.settimeout(min(idle, left))
+                        self.wfile.write(view[start:start + _RESPONSE_CHUNK_BYTES])
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
+                    self.close_connection = True
+                finally:
+                    if sock is not None:
+                        try:
+                            sock.settimeout(idle)
+                        except OSError:
+                            pass
 
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
@@ -390,10 +584,7 @@ class BlackboardGatewayServer:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.end_headers()
-                try:
-                    self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    self.close_connection = True
+                self._write_body(raw)
 
             def _send_html(self, code: int, html: str) -> None:
                 self._send_text(code, html, content_type="text/html; charset=utf-8")
@@ -405,10 +596,7 @@ class BlackboardGatewayServer:
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                try:
-                    self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    self.close_connection = True
+                self._write_body(raw)
 
             def _lean_cancelled(self) -> bool:
                 # Observe only this upstream transport. A proxy may hide a downstream disconnect.
@@ -450,6 +638,11 @@ class BlackboardGatewayServer:
                     return None
                 try:
                     value = json.loads(self._read_body().decode("utf-8"))
+                except socket.timeout:
+                    # A transport timeout is retryable; do not report it as a payload syntax error.
+                    self.close_connection = True
+                    self._send_json(408, {"ok": False, "error": "request_timeout"})
+                    return None
                 except Exception:
                     self.close_connection = True
                     self._send_json(400, {"ok": False, "error": "invalid_json"})
@@ -941,6 +1134,13 @@ class BlackboardGatewayServer:
 
                 try:
                     msg = json.loads(self._read_body().decode("utf-8"))
+                except socket.timeout:
+                    self.close_connection = True
+                    self._send_json(
+                        408,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "request_timeout"}},
+                    )
+                    return
                 except Exception as exc:
                     self.close_connection = True
                     self._send_json(
@@ -1083,7 +1283,7 @@ class BlackboardGatewayServer:
                             gw.git_sync.mark_dirty()
 
                 if resp is None:
-                    self.send_response(204)
+                    self._response_start(204)
                     self.send_header("Cache-Control", "no-store")
                     for hk, hv in req_hdr.items():
                         self.send_header(hk, hv)
@@ -1099,7 +1299,7 @@ class BlackboardGatewayServer:
                     resp = _inject_announcements_into_response(resp, pending_anns["active"])
                 self._send_json(200, resp, extra_headers=req_hdr)
 
-        slots = threading.BoundedSemaphore(self._http_max_connections)
+        slots = self._http_slots
 
         class _Server(ThreadingHTTPServer):
             # Accommodate a simultaneous beta cohort plus health checks before accept().
@@ -1107,7 +1307,7 @@ class BlackboardGatewayServer:
 
             def process_request(self, request: Any, client_address: Any) -> None:
                 # Refuse before starting a thread. Never block the accept loop on a busy peer.
-                if not slots.acquire(blocking=False):
+                if not slots.try_acquire():
                     try:
                         request.setblocking(False)
                         request.send(
