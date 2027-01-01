@@ -159,6 +159,9 @@ class BlackboardGatewayServer:
         self.writer_lock = threading.RLock()
         self.git_sync = git_sync
         self.started_at = time.monotonic()
+        self._lifecycle_lock = threading.RLock()
+        self._serving_thread: threading.Thread | None = None
+        self._closed = False
         if snapshot_cache_ttl_secs is None:
             raw_ttl = os.environ.get("PM1227_SNAPSHOT_CACHE_TTL_SECS", "").strip()
             try:
@@ -985,24 +988,47 @@ class BlackboardGatewayServer:
             self._registration_global.append(now)
             return True
 
+    def _start(self, *, background: bool) -> threading.Thread:
+        with self._lifecycle_lock:
+            if self._closed or self._serving_thread is not None:
+                raise RuntimeError("gateway already started or closed")
+            try:
+                if self.git_sync is not None:
+                    self.git_sync.start()
+                thread = threading.current_thread()
+                if background:
+                    thread = threading.Thread(target=self._serve, name="pm1227-gateway", daemon=True)
+                    thread.start()
+                self._serving_thread = thread
+                return thread
+            except BaseException:
+                self.shutdown()
+                raise
+
     def start_background(self) -> threading.Thread:
-        if self.git_sync is not None:
-            self.git_sync.start()
-        t = threading.Thread(target=self._httpd.serve_forever, name="pm1227-gateway", daemon=True)
-        t.start()
-        return t
+        return self._start(background=True)
 
     def serve_forever(self) -> None:
-        if self.git_sync is not None:
-            self.git_sync.start()
+        self._start(background=False)
+        self._serve()
+
+    def _serve(self) -> None:
         try:
             self._httpd.serve_forever()
         finally:
             self.shutdown()
 
     def shutdown(self) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            thread = self._serving_thread
+        # BaseServer.shutdown waits for serve_forever to exit. Never call it
+        # before startup or from the server loop's own cleanup path.
         try:
-            self._httpd.shutdown()
+            if thread is not None and thread is not threading.current_thread():
+                self._httpd.shutdown()
         except Exception:
             pass
         try:

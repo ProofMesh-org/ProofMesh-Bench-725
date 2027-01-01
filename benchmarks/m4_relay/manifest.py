@@ -30,16 +30,26 @@ def inventory(root: Path) -> dict[str, str]:
 def write(path: Path, obj: object) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = canonical_bytes(obj) + b"\n"
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+    tmp: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         tmp.chmod(0o400)
-        os.link(tmp, path)  # no-clobber publication, even across concurrent invocations
+        if os.name == "nt":
+            # Windows rename is no-clobber. A hard link would leave a
+            # read-only temporary alias that cannot be unlinked on Windows.
+            tmp.rename(path)
+            tmp = None
+        else:
+            os.link(tmp, path)  # atomic no-clobber publication
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            if os.name == "nt":
+                tmp.chmod(0o600)
+            tmp.unlink(missing_ok=True)
 
 
 @contextmanager
