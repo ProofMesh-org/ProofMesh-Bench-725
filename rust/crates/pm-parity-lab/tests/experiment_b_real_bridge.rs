@@ -1,4 +1,4 @@
-//! Full integration test for the experiment-B probe bridge (#725 Slice 7).
+//! Full integration test for the experiment-B probe bridge (LAMPAS Slice 7).
 //!
 //! The test exercises the real `probes -> probe_bridge -> loop_runner` path:
 //! a frozen search split selects a candidate, its `config_sha256` is frozen,

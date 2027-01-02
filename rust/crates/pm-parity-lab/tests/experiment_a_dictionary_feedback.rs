@@ -1,5 +1,5 @@
 //! Experiment A: a minimal finite-dictionary, feedback-driven controlled
-//! regression for #725 round 2.  The test reuses the same dictionary evaluator
+//! regression for LAMPAS round 2.  The test reuses the same dictionary evaluator
 //! and operator grammar used by `pm-parity-lab run-loop`; it is not a separate
 //! demonstration engine.
 
@@ -11,7 +11,7 @@ use pm_parity_lab::operator_grammar::expand_dictionary_from_separator;
 use pm_parity_lab::symbolic_dict::{DictTerm, TermKind};
 
 const BUDGET: usize = 2;
-const SEED: u64 = 725;
+const SEED: u64 = LAMPAS;
 
 fn requirements_tail_first() -> Vec<DictionaryRequirement> {
     vec![

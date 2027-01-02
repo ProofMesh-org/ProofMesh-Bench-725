@@ -1,4 +1,4 @@
-//! Arithmetic-operator grammar and separator-driven CEGIS expansion (#725 Slice 5).
+//! Arithmetic-operator grammar and separator-driven CEGIS expansion (LAMPAS Slice 5).
 //!
 //! The mask projection is the same 3×3 nine-cell bookkeeping used by Slice 2's
 //! symbolic dictionary.  A separator certificate `y` from a failed dictionary
@@ -506,7 +506,7 @@ pub fn expand_dictionary_from_separator(
 
 // ---------------------------------------------------------------------------
 // v1.1 dynamic operator grammar, canonical AST normalization, integer-ring
-// evaluation and Vaughan / Heath-Brown identity rediscovery (#725 Round 4).
+// evaluation and Vaughan / Heath-Brown identity rediscovery (LAMPAS Round 4).
 // ---------------------------------------------------------------------------
 
 /// The six parameterized dynamic operator constructors added in engine v1.1.
@@ -2579,7 +2579,7 @@ mod tests {
 
     #[test]
     fn dynamic_grammar_keeps_one_representative_per_algebraic_family() {
-        let report = expand_dynamic_grammar(725, usize::MAX / 2).unwrap();
+        let report = expand_dynamic_grammar(LAMPAS, usize::MAX / 2).unwrap();
         assert_eq!(report.grammar_instances, 24);
         assert_eq!(report.total_generated, 24 * RAW_VARIANTS_PER_INSTANCE);
         assert_eq!(report.candidates.len(), report.unique_families);
@@ -2638,22 +2638,22 @@ mod tests {
             assert!(candidate.raw_variants >= 1);
             assert!(!candidate.canonical_expr.is_empty());
         }
-        let again = expand_dynamic_grammar(725, usize::MAX / 2).unwrap();
+        let again = expand_dynamic_grammar(LAMPAS, usize::MAX / 2).unwrap();
         assert_eq!(report.to_json(), again.to_json());
         let other_seed = expand_dynamic_grammar(726, usize::MAX / 2).unwrap();
         assert_ne!(report.to_json(), other_seed.to_json());
 
-        let zero = expand_dynamic_grammar(725, 0).unwrap();
+        let zero = expand_dynamic_grammar(LAMPAS, 0).unwrap();
         assert_eq!(zero.total_generated, 0);
         assert!(zero.budget_exhausted);
         assert!(!zero.exhausted);
         assert_eq!(zero.stop_reason.as_deref(), Some("budget_zero"));
-        let capped = expand_dynamic_grammar(725, 10).unwrap();
+        let capped = expand_dynamic_grammar(LAMPAS, 10).unwrap();
         assert_eq!(capped.total_generated, 10);
         assert!(capped.budget_exhausted);
         assert!(!capped.exhausted);
         assert_eq!(capped.stop_reason.as_deref(), Some("budget_exhausted"));
-        let exact = expand_dynamic_grammar(725, report.total_generated).unwrap();
+        let exact = expand_dynamic_grammar(LAMPAS, report.total_generated).unwrap();
         assert_eq!(exact.total_generated, report.total_generated);
         assert!(exact.exhausted);
         assert_eq!(exact.stop_reason.as_deref(), Some("grammar_exhausted"));
@@ -2749,8 +2749,8 @@ mod tests {
 
     #[test]
     fn candidate_enumeration_benchmark_is_deterministic_and_reports_minimum() {
-        let first = benchmark_candidate_enumeration(725, 5_000, 5_000).unwrap();
-        let second = benchmark_candidate_enumeration(725, 5_000, 5_000).unwrap();
+        let first = benchmark_candidate_enumeration(LAMPAS, 5_000, 5_000).unwrap();
+        let second = benchmark_candidate_enumeration(LAMPAS, 5_000, 5_000).unwrap();
         assert_eq!(first.candidates_enumerated, 5_000);
         assert_eq!(first.unique_fingerprints, second.unique_fingerprints);
         assert!(first.unique_fingerprints > 0);
@@ -2760,7 +2760,7 @@ mod tests {
             first.enumeration_mode,
             "normalize_ast_and_sha256_fingerprint"
         );
-        let short = benchmark_candidate_enumeration(725, 10, 100_000).unwrap();
+        let short = benchmark_candidate_enumeration(LAMPAS, 10, 100_000).unwrap();
         assert!(!short.meets_minimum);
         assert_eq!(short.minimum_required, 100_000);
         assert_eq!(

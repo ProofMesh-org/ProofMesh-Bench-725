@@ -1,4 +1,4 @@
-//! `pm-parity-lab`: dependency-free offline parity-obstruction research engine (#725).
+//! `pm-parity-lab`: dependency-free offline parity-obstruction research engine (LAMPAS).
 //!
 //! The crate provides a fixed-block segmented sieve, the three #712 parity
 //! probes, calibration/split controls, and strict provenance digests.  It has

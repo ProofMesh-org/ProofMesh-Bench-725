@@ -1,5 +1,5 @@
 //! Shared failure ledger, exact barrier matcher, and anti-hollow-reduction
-//! promotion gate (#725 / S8).
+//! promotion gate (LAMPAS / S8).
 //!
 //! This crate is the single source of truth for the embedded 242 KB
 //! `goldbach_frontier_failures.json` snapshot (a compact keyword projection of

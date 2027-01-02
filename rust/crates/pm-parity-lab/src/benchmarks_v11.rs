@@ -1,4 +1,4 @@
-//! Engine v1.1 four-benchmark harness (#725 Round 4 R4-5).
+//! Engine v1.1 four-benchmark harness (LAMPAS Round 4 R4-5).
 //!
 //! Runs the four known-answer benchmarks, emits a deterministic canonical
 //! JSON core, an extended raw JSON with real timing fields, and a SHA-256

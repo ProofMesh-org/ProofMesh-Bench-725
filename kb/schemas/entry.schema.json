@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://proofmesh.org/parity-725/kb/entry.schema.json",
-  "title": "ProofMesh 725 Parity KB Entry (v4.2)",
+  "title": "LAMPAS Parity KB Entry (v4.2)",
   "type": "object",
   "additionalProperties": false,
   "required": [

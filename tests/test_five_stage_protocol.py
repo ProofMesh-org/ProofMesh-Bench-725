@@ -445,7 +445,7 @@ class FiveStageProtocolTests(unittest.TestCase):
             ("H7 联合解题", "≥ 1 例"),
         ])
         attribution = body.partition("### 三路重放与工具归因三要素")[2].partition("\n## ")[0]
-        self.assertIn("归因为 725 增益须同时满足", attribution)
+        self.assertIn("归因为 LAMPAS 增益须同时满足", attribution)
         self.assertIn("**①** 下游数学推导实际依赖可定位的新增成果", attribution)
         self.assertIn("**②** 三路通过且不能低成本替代", attribution)
         self.assertIn("**③** 帮助 C 解决同预算 A、B 都未完成的同一冻结题", attribution)

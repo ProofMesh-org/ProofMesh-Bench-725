@@ -1,7 +1,7 @@
 # 契约边界、Track 映射与留出集规范（v4.2）
 
-> **基线**：`ProofMesh-org/ProofMesh-Bench-725` **`dev@02079d9`**（PR `#8` 已合入 `dev`；`main` 仍为 `86e38ff`）。  
-> **总规划**：[`ProofMesh-Bench-725#9`](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/9)
+> **基线**：`ProofMesh-org/ProofMesh-Bench-LAMPAS` **`dev@02079d9`**（PR `#8` 已合入 `dev`；`main` 仍为 `86e38ff`）。\
+> **总规划**：[`ProofMesh-Bench-LAMPAS#9`](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/9)
 
 ---
 
@@ -9,10 +9,10 @@
 
 | 层级 | 覆盖范围 | 允许改动策略 |
 | :--- | :--- | :--- |
-| **L0** | `ProofMesh-Verifier`、打金验证生产链 CI、`ProofMesh-Bench-Lean4` | 仅性能优化、Bug 修复与监控；725 严禁飞线改动 |
+| **L0** | `ProofMesh-Verifier`、打金验证生产链 CI、`ProofMesh-Bench-Lean4` | 仅性能优化、Bug 修复与监控；LAMPAS 严禁飞线改动 |
 | **L1** | `ProofMesh` 主仓内核、数据库迁移、`/api/v4/projects`、`tests/cross_repo/workbenches-v1.json` | 提需评审；升版 `bench.json` 必须跨仓联动 PR |
 | **L2** | `ProofMesh-Adapter-Goldbach` 等领域适配器 | 按需修改 |
-| **L3** | `ProofMesh-Bench-725`（`rust/`、`contracts/runner-v1/`、`kb/`、`research/`） | 高频独立迭代，不震动 L0/L1 |
+| **L3** | `ProofMesh-Bench-LAMPAS`（`rust/`、`contracts/runner-v1/`、`kb/`、`research/`） | 高频独立迭代，不震动 L0/L1 |
 
 ---
 

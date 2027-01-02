@@ -1,5 +1,5 @@
 //! `pm-math-core`: modular, deterministic analytic number theory kernel for
-//! ProofMesh-Bench-725 (v4.2).
+//! ProofMesh-Bench-LAMPAS (v4.2).
 //!
 //! Zero new third-party dependencies: only workspace-pinned `serde`,
 //! `serde_json`, and `sha2`. No network, database, or ProofMesh Host coupling.

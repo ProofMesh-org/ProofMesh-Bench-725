@@ -1,4 +1,4 @@
-//! Offline CLI for `pm-parity-lab` (#725).
+//! Offline CLI for `pm-parity-lab` (LAMPAS).
 //!
 //! Replaces the retired Python probe script with a dependency-free Rust binary:
 //! single candidate runs, batch runs with an `index.json`, pinned toolkit
@@ -29,7 +29,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-pm-parity-lab — dependency-free offline parity research engine (#725)
+pm-parity-lab — dependency-free offline parity research engine (LAMPAS)
 
 USAGE:
   pm-parity-lab <candidate.json> [FLAGS]
@@ -818,7 +818,7 @@ fn run_v11_benchmarks_cli(args: &[String]) -> LabResult<()> {
 fn run_experiment_c_cli(args: &[String]) -> LabResult<()> {
     let mut out_dir: Option<PathBuf> = None;
     let mut prefix = "experiment_c".to_string();
-    let mut seed: u64 = 725;
+    let mut seed: u64 = LAMPAS;
     let mut timeout_secs: u64 = 600;
     let mut top_k: usize = EXPERIMENT_C_TOP_K;
     let mut large_n: Option<u32> = Some(EXPERIMENT_C_LARGE_N);

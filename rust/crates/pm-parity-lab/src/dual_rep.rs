@@ -1,5 +1,5 @@
 //! Six-representation equivalence search and known-answer Lichtman benchmark
-//! (#725 Slice 5).
+//! (LAMPAS Slice 5).
 
 use crate::json::Json;
 use crate::provenance::contains_local_path;
@@ -809,7 +809,7 @@ pub fn representation_graph_json() -> Json {
 }
 
 // ---------------------------------------------------------------------------
-// Engine v1.2 (#725 Round 5): CEGIS high-priority six-representation pairing.
+// Engine v1.2 (LAMPAS Round 5): CEGIS high-priority six-representation pairing.
 // ---------------------------------------------------------------------------
 
 /// Number of unordered pairs of the six representations: C(6, 2) = 15.
@@ -1907,7 +1907,7 @@ mod tests {
 
     #[test]
     fn cegis_high_priority_audit_enumerates_all_fifteen_pairings_and_r2_blocks() {
-        let report = crate::cegis_v12::run_cegis_v12(725).unwrap();
+        let report = crate::cegis_v12::run_cegis_v12(LAMPAS).unwrap();
         let limit = 4.min(report.high_priority_candidates.len());
         let audits = evaluate_cegis_high_priority(&report, limit).unwrap();
         assert_eq!(audits.len(), limit);
@@ -2073,7 +2073,7 @@ mod tests {
 
     #[test]
     fn non_barrier_breaking_candidates_are_rejected_by_the_high_priority_audit() {
-        let report = crate::cegis_v12::run_cegis_v12(725).unwrap();
+        let report = crate::cegis_v12::run_cegis_v12(LAMPAS).unwrap();
         let mut candidate = report.high_priority_candidates[0].clone();
         candidate.dot_with_separator = crate::harman_opt::Rational::ZERO;
         assert!(HighPriorityCandidate::from_cegis(&candidate, 1).is_err());

@@ -1,4 +1,4 @@
-//! Rust port of the #725 pilot `lab.py`: 3×3 convolution dictionary,
+//! Rust port of the LAMPAS pilot `lab.py`: 3×3 convolution dictionary,
 //! meet-in-the-middle signed rectangle covers, canonical `family_id`
 //! de-duplication, an exact integer separator certificate, and Lean stub
 //! generation.
@@ -329,7 +329,7 @@ fn rhs_for_cover(cover: &Cover) -> String {
 }
 
 /// Generates the same `Covers.lean` abstract commutative-ring certificate as
-/// the #725 pilot (for import into downstream Lean verification).
+/// the LAMPAS pilot (for import into downstream Lean verification).
 pub fn generate_lean_stub(covers: &[Cover]) -> String {
     let mut lines: Vec<String> = vec!["import Std".to_string(), "namespace Parity725".to_string()];
     for (index, cover) in covers.iter().enumerate() {
@@ -352,7 +352,7 @@ pub fn generate_lean_stub(covers: &[Cover]) -> String {
     }
     lines.push("end Parity725".to_string());
     lines.push(String::new());
-    // The #725 pilot file was produced on Windows and is hashed byte-for-byte
+    // The LAMPAS pilot file was produced on Windows and is hashed byte-for-byte
     // with CRLF line endings (`8cae31bc...`); preserve those bytes here.
     lines.join("\r\n")
 }

@@ -403,7 +403,7 @@ def check_append_only(repo_root: Path, git_base: str) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate ProofMesh 725 KB shards (offline, zero-execution)")
+    parser = argparse.ArgumentParser(description="Validate LAMPAS KB shards (offline, zero-execution)")
     parser.add_argument("--kb-root", type=Path, default=REPO_ROOT / "kb")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     parser.add_argument("--git-base", default=None, help="Verify append-only kb/entries/ against this git ref")
