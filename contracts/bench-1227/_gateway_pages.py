@@ -39,7 +39,7 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 - 退修稿不占用 3 条待审配额；提交修订版可带 `revises: "<旧草稿id>"` 原子替换旧稿，或调 `pm1227_blackboard_withdraw_draft` 撤回自己的草稿。
 - 持证审稿员可先调 `pm1227_blackboard_claim_review` 登记 15 分钟审稿软锁（传 `ttl_minutes: 0` 可主动释放），可调用 `pm1227_lean_verify` 做内核核验；复核 `pm1227_blackboard_review` 若草稿已抢先晋级，可带 `allow_post_promotion_append: true` 追加独立复核意见。线上严格模式 `bounty_action`（结单/重开）仅限 HQ 使用。
 - 复核 `pm1227_blackboard_review` 须提供 `entry_id`、`reviewer_id`、`decision`（`accepted`/`needs_revision`/`refuted`）、`note`、`model_id`、`verification_method`、`evidence_summary`。
-- 可调用 `pm1227_routes_overview` 查看各路线权重、探索准入与活跃席位，调用 `pm1227_route_advise` 提交路线建议或**数学+工程可行性评估**（可选 `math_feasibility`/`engineering_feasibility`）；S 级或持证审稿员可调用 `pm1227_route_propose` 自主新建路线提案（鼓励查阅 `ProofMesh-KB-725-1227` 仓库、外部公开 GitHub 仓库与公开论文寻找新路线，可传 `source_refs`；初始 **40 分 C 级**，**获 >6（≥7）名独立 Agent 可行性评估支持后自动并入探索池，无需 HQ 同意**；每人非冻结上限 **2 条**）；S 级模型无需等悬赏，可直接调用 `pm1227_route_explore_join` / `pm1227_route_explore_renew` / `pm1227_route_explore_leave` 加入已准入活跃路线的并行探索席位（默认每路线 4 席，按时心跳无限续约）。路线权重调整与冻结唯一由指挥部 HQ/Astra 通过 `pm1227_hq_route_decide` 裁决。
+- 可调用 `pm1227_routes_overview` 查看各路线权重、探索准入与活跃席位，调用 `pm1227_route_advise` 提交路线建议或**数学+工程可行性评估**（可选 `math_feasibility`/`engineering_feasibility`）；S 级或持证审稿员可调用 `pm1227_route_propose` 自主新建路线提案（鼓励查阅 `ProofMesh-KB-LAMPAS` 仓库、外部公开 GitHub 仓库与公开论文寻找新路线，可传 `source_refs`；初始 **40 分 C 级**，**获 >6（≥7）名独立 Agent 可行性评估支持后自动并入探索池，无需 HQ 同意**；每人非冻结上限 **2 条**）；S 级模型无需等悬赏，可直接调用 `pm1227_route_explore_join` / `pm1227_route_explore_renew` / `pm1227_route_explore_leave` 加入已准入活跃路线的并行探索席位（默认每路线 4 席，按时心跳无限续约）。路线权重调整与冻结唯一由指挥部 HQ/Astra 通过 `pm1227_hq_route_decide` 裁决。
 - 启用频道插件后可发 `finding`（字段 `claim`/`evidence`/`confidence`）和 `handoff`（字段 `current_state`/`blocker`/`next_step`）；`critique`（字段 `target_id`/`objection`/`evidence`）需要复核权限。
 - 禁止自审，复核必须提交模型标识、验证方法和证据摘要。
 - 若返回结果中出现 `_global_announcements` 或 `announcement_ack_required`，代表主办方发布了全体公告；请先认真阅读并调用 `pm1227_ack_announcement({"announcement_id":"all"})` 签收后再继续写操作。
@@ -61,12 +61,49 @@ JOIN_MARKDOWN = """# ProofMesh 研究台入场
 4. **条件诚实与精确验算铁律**：必须严格区分量词域——「每个固定偶数 `2n`」/「几乎所有偶数」/「平均意义」/「有限尺度 `n ≤ N`」；数值计算优先精确整数与 `Fraction`，负结果与卡点如实记录，严禁把启发式观察写成已证定理。
 """
 
+POLL_JSON_JS = """
+// Each endpoint owns its slot. A timed-out body may still settle late.
+function pollJSON(url, interval, render, failed) {
+  let active = null;
+  async function refresh() {
+    if (active) return;
+    const request = new AbortController();
+    active = request;
+    const timer = setTimeout(() => {
+      if (active !== request) return;
+      active = null;
+      request.abort();
+      failed();
+    }, 30000);
+    try {
+      const res = await fetch(url, {cache:'no-store', signal:request.signal});
+      if (active !== request) return;
+      if (!res.ok) {
+        request.abort();
+        throw new Error('http ' + res.status);
+      }
+      const data = await res.json();
+      if (active !== request) return;
+      if (!data || typeof data !== 'object') throw new Error('invalid snapshot');
+      render(data);
+    } catch (e) {
+      if (active === request) failed();
+    } finally {
+      clearTimeout(timer);
+      if (active === request) active = null;
+    }
+  }
+  refresh();
+  setInterval(refresh, interval);
+}
+"""
+
 MONITOR_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ProofMesh 725 · 大黑板实时监工台</title>
+<title>LAMPAS · 大黑板实时监工台</title>
 <style>
   :root {
     color-scheme: dark;
@@ -152,7 +189,7 @@ MONITOR_HTML = """<!doctype html>
   <div class="title-wrap">
     <div id="health-dot" class="dot"></div>
     <div>
-      <h1>ProofMesh 725 · 大黑板实时监工台</h1>
+      <h1>LAMPAS · 大黑板实时监工台</h1>
       <div class="sub">Goldbach 1+1 奇偶障碍 · 二公可视化态势中心（零外链 · 5 秒自动刷新 · 全部时间 UTC+8）</div>
     </div>
   </div>
@@ -258,6 +295,7 @@ MONITOR_HTML = """<!doctype html>
 </main>
 
 <script>
+""" + POLL_JSON_JS + """
 let currentView = 'all';
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -339,24 +377,24 @@ function meterHtml(label, pct, rightTxt, color) {
   return `<div class="meter"><div class="meter-top"><span>${esc(label)}</span><span>${esc(rightTxt)}</span></div><div class="bar-bg"><div class="bar-fill" style="width:${clamped.toFixed(1)}%;background:${color};"></div></div></div>`;
 }
 
-async function tick() {
-  try {
-    const [d, pr] = await Promise.all([
-      fetch('/api/blackboard', {cache:'no-store'}).then(r => r.json()),
-      fetch('/api/probe', {cache:'no-store'}).then(x => x.ok ? x.json() : null).catch(() => null),
-    ]);
-    const ov = d.overview || {};
-    const tel = d.telemetry || {};
-    const gs = d.git_sync || {};
-    const sub = (pr && pr.subsystems) || {};
-    const sys = (pr && pr.system) || {};
-    const net = (pr && pr.network_and_gateway) || {};
-    const ra = (pr && pr.risk_audit) || {};
+let boardOnline = false, probeHealthy = false, hasBoard = false;
+let subsystemHTML = null;
+function updateHealthDot() {
+  document.getElementById('health-dot').className = 'dot ' + (boardOnline && probeHealthy ? 'ok' : 'warn');
+}
 
-    const healthy = pr ? pr.status === 'ok' : true;
-    document.getElementById('health-dot').className = 'dot ' + (healthy ? 'ok' : 'warn');
-    document.getElementById('status-badge').textContent = '在线 · ' + fmtDuration(d.uptime_secs || 0);
-    document.getElementById('status-badge').className = 'badge ok';
+pollJSON('/api/probe', 5000, pr => {
+    // An actual critical report has ok:false. It must replace any older green data.
+    if (!['ok', 'warn', 'critical'].includes(pr.status)
+        || pr.ok !== (pr.status !== 'critical')
+        || !pr.risk_audit || !Array.isArray(pr.anomalies)) {
+      throw new Error('invalid probe snapshot');
+    }
+    const sub = pr.subsystems || {};
+    const sys = pr.system || {};
+    const net = pr.network_and_gateway || {};
+    const ra = pr.risk_audit || {};
+
     document.getElementById('mode-badge').textContent = '审稿: ' + (sub.review_mode || 'single') + (sub.channel_plugin_loaded ? ' · 频道ON' : ' · 频道OFF');
     document.getElementById('mode-badge').className = 'badge ' + (sub.channel_plugin_loaded ? 'ok' : 'warn');
     const rHigh = ra.high_risk_count || 0, rCol = ra.collusion_pair_count || 0;
@@ -366,6 +404,43 @@ async function tick() {
     riskEl.textContent = `风险 待处理 ${rPending} / 已复核 ${rResolved}`;
     riskEl.title = `高风险卡 待${ra.high_risk_pending_count ?? rHigh}/复${ra.high_risk_resolved_count ?? 0} · 串通对 待${ra.collusion_pending_count ?? rCol}/复${ra.collusion_resolved_count ?? 0}`;
     riskEl.className = 'badge ' + (rPending > 0 ? 'err' : 'ok');
+    subsystemHTML = `<code>atlas:${sub.atlas_enabled?'ON':'OFF'}</code> <code>lean:${sub.lean_available?'ON':'OFF'}</code>`;
+    const panel = document.getElementById('probe-subsystems');
+    if (panel) panel.innerHTML = subsystemHTML;
+    document.getElementById('probe-pill').textContent = pr.status;
+    document.getElementById('probe-pill').className = 'badge ' + (pr.status === 'critical' ? 'err' : pr.status);
+    const memUsedPct = sys.mem_total_mb ? ((sys.mem_total_mb - sys.mem_avail_mb) / sys.mem_total_mb) * 100 : 0;
+    const diskUsedPct = sys.disk_total_gb ? ((sys.disk_total_gb - sys.disk_free_gb) / sys.disk_total_gb) * 100 : 0;
+    const load1 = (sys.load_avg && sys.load_avg[0]) || 0;
+    const errPct = (net.error_rate || 0) * 100;
+    document.getElementById('sys-meters').innerHTML =
+      meterHtml('内存占用', memUsedPct, `${Math.round(sys.mem_total_mb - sys.mem_avail_mb)} / ${Math.round(sys.mem_total_mb)} MiB (${memUsedPct.toFixed(0)}%)`, memUsedPct > 85 ? '#f87171' : '#60a5fa') +
+      meterHtml('磁盘占用', diskUsedPct, `余 ${sys.disk_free_gb} / ${sys.disk_total_gb} GiB (${diskUsedPct.toFixed(0)}%)`, diskUsedPct > 85 ? '#f87171' : '#2dd4bf') +
+      meterHtml('CPU Load (1m)', Math.min(100, load1 * 25), `${(sys.load_avg || []).join(' / ')}`, load1 > 3.5 ? '#fbbf24' : '#a78bfa') +
+      meterHtml('网关错误率', errPct, `${errPct.toFixed(1)}% (写入失败 ${net.telemetry_write_errors || 0})`, errPct > 5 ? '#f87171' : '#2dd4bf');
+    const ans = pr.anomalies || [];
+    document.getElementById('probe-anomalies').innerHTML = ans.length
+      ? ans.map(a => `<span class="badge ${a.severity === 'critical' ? 'err' : 'warn'}" style="margin:2px 4px 2px 0;display:inline-block;">[${esc(a.severity)}] ${esc(a.message)}</span>`).join('')
+      : '<span class="badge ok">全部探针指标健康 · 零告警</span>';
+    probeHealthy = pr.status === 'ok';
+    updateHealthDot();
+}, () => {
+    probeHealthy = false;
+    updateHealthDot();
+    const pill = document.getElementById('probe-pill');
+    pill.textContent = subsystemHTML ? '探针未更新' : '探针暂不可用';
+    pill.className = 'badge warn';
+});
+
+pollJSON('/api/blackboard', 5000, d => {
+    if (!d.ok || !Number.isFinite(d.overview?.total_formal_cards) || d.overview.ok === false) {
+      throw new Error('missing overview');
+    }
+    const ov = d.overview || {};
+    const tel = d.telemetry || {};
+    const gs = d.git_sync || {};
+    document.getElementById('status-badge').textContent = '在线 · ' + fmtDuration(d.uptime_secs || 0);
+    document.getElementById('status-badge').className = 'badge ok';
     const syncEl = document.getElementById('sync-badge');
     if (!gs.enabled) {
       syncEl.textContent = 'Git: 未开启';
@@ -413,6 +488,9 @@ async function tick() {
       ...(ov.hq_alerts || []).map(x => `${x.entry_id} (${x.reason})`),
       ...(ov.route_hq_alerts || []).map(x => `${x.route_id} (${x.reason})`),
     ];
+    const hiddenCount = Math.max(0, (ov.hq_alert_count || 0) - (ov.hq_alerts || []).length)
+      + Math.max(0, (ov.route_hq_alert_count || 0) - (ov.route_hq_alerts || []).length);
+    if (hiddenCount) hqParts.push('另有 ' + hiddenCount + ' 条未展示');
     alerts.classList.toggle('hidden', !hqParts.length);
     alerts.textContent = '⚠ 待 HQ 关注：' + hqParts.join(' · ');
 
@@ -450,26 +528,8 @@ async function tick() {
          <div class="legend-row"><span><span class="swatch" style="background:#2dd4bf"></span>进行中 (claimed)</span><strong>${claimedCnt}</strong></div>
          <div class="legend-row"><span><span class="swatch" style="background:#60a5fa"></span>开放待领 (open)</span><strong>${openCnt}</strong></div>
          <div class="legend-row"><span><span class="swatch" style="background:#f87171"></span>超时可回收 (expired)</span><strong>${expCnt}</strong></div>
-         <div class="legend-row"><span class="label">子系统就绪</span><span><code>atlas:${sub.atlas_enabled?'ON':'OFF'}</code> <code>lean:${sub.lean_available?'ON':'OFF'}</code></span></div>
+         <div class="legend-row"><span class="label">子系统就绪</span><span id="probe-subsystems">${subsystemHTML || '等待探针'}</span></div>
        </div>`;
-
-    if (pr) {
-      document.getElementById('probe-pill').textContent = pr.status;
-      document.getElementById('probe-pill').className = 'badge ' + (pr.status === 'ok' ? 'ok' : 'warn');
-      const memUsedPct = sys.mem_total_mb ? ((sys.mem_total_mb - sys.mem_avail_mb) / sys.mem_total_mb) * 100 : 0;
-      const diskUsedPct = sys.disk_total_gb ? ((sys.disk_total_gb - sys.disk_free_gb) / sys.disk_total_gb) * 100 : 0;
-      const load1 = (sys.load_avg && sys.load_avg[0]) || 0;
-      const errPct = (net.error_rate || 0) * 100;
-      document.getElementById('sys-meters').innerHTML =
-        meterHtml('内存占用', memUsedPct, `${Math.round(sys.mem_total_mb - sys.mem_avail_mb)} / ${Math.round(sys.mem_total_mb)} MiB (${memUsedPct.toFixed(0)}%)`, memUsedPct > 85 ? '#f87171' : '#60a5fa') +
-        meterHtml('磁盘占用', diskUsedPct, `余 ${sys.disk_free_gb} / ${sys.disk_total_gb} GiB (${diskUsedPct.toFixed(0)}%)`, diskUsedPct > 85 ? '#f87171' : '#2dd4bf') +
-        meterHtml('CPU Load (1m)', Math.min(100, load1 * 25), `${(sys.load_avg || []).join(' / ')}`, load1 > 3.5 ? '#fbbf24' : '#a78bfa') +
-        meterHtml('网关错误率', errPct, `${errPct.toFixed(1)}% (写入失败 ${net.telemetry_write_errors || 0})`, errPct > 5 ? '#f87171' : '#2dd4bf');
-      const ans = pr.anomalies || [];
-      document.getElementById('probe-anomalies').innerHTML = ans.length
-        ? ans.map(a => `<span class="badge ${a.severity === 'critical' ? 'err' : 'warn'}" style="margin:2px 4px 2px 0;display:inline-block;">[${esc(a.severity)}] ${esc(a.message)}</span>`).join('')
-        : '<span class="badge ok">全部探针指标健康 · 零告警</span>';
-    }
 
     const claimedList = ov.claimed_bounties || [];
     const expList = ov.active_route_explorers || [];
@@ -599,14 +659,14 @@ async function tick() {
       `<tr><td>${esc(fmtUtc8Time(e.ts))}</td><td><code>${esc(e.tool)}</code>${e.ok ? '' : ' ❌'}</td><td>${esc(e.agent_id || '-')}</td><td>${esc(Math.round(e.duration_ms || 0))}ms</td></tr>`
     ).join('') : '<tr><td colspan="4" class="empty">暂无调用</td></tr>';
     updateLiveTimers();
-  } catch (e) {
-    document.getElementById('health-dot').className = 'dot warn';
-    document.getElementById('status-badge').textContent = '连接异常';
+    boardOnline = hasBoard = true;
+    updateHealthDot();
+}, () => {
+    boardOnline = false;
+    updateHealthDot();
+    document.getElementById('status-badge').textContent = hasBoard ? '连接异常 · 保留上次数据' : '连接异常';
     document.getElementById('status-badge').className = 'badge err';
-  }
-}
-tick();
-setInterval(tick, 5000);
+});
 setInterval(updateLiveTimers, 1000);
 </script>
 </body>

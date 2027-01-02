@@ -2,7 +2,7 @@
 """1227 科研大黑板 + 工具库注册表契约（纯标准库，零第三方依赖）。
 
 定位：
-- 与独立科研知识大仓（如 `ProofMesh-org/ProofMesh-KB-725-1227`）解耦挂载；
+- 与独立科研知识大仓（如 `ProofMesh-org/ProofMesh-KB-LAMPAS`）解耦挂载；
 - 大黑板置顶视图 **只返回核心摘要、状态分布、开放悬赏、死路墓碑与精确 GitHub 索引链接**，
   避免 10–50 个 Agent 并发协作时的上下文爆炸；
 - 所有新投递卡片强制写入 `kb/v3/_drafts/`（`draft` 门卫状态），未经非作者复核或 Lean 4.36.0
@@ -37,6 +37,7 @@ from _blackboard_announcements import _AnnouncementMixin
 from _blackboard_bounties import _BountyMixin
 from _blackboard_drafts import _DraftMixin
 from _blackboard_routes import _RouteMixin
+from _hq_lemma_gap import alert_status
 from _blackboard_common import (
     CHANNEL_FIELDS, CHANNEL_FIELD_LIMIT, CHANNEL_LIST_LIMIT, DEFAULT_BOUNTY_TTL_MINUTES,
     DEFAULT_KB_GITHUB_URL, DEFAULT_KB_REF, KNOWN_FAMILIES, SHORT_BOUNTY_TTL_MINUTES,
@@ -67,9 +68,11 @@ def resolve_kb_repo_dir(repo_root: Path | None = None) -> Path | None:
         ext = repo_root / "external_kb"
         if ext.is_dir():
             return ext
-        sibling = repo_root.parent / "ProofMesh-KB-725-1227"
-        if sibling.is_dir():
-            return sibling
+        # Existing checkouts retain their local directory name after a GitHub rename.
+        for name in ("ProofMesh-KB-LAMPAS", "ProofMesh-KB-725-1227"):
+            sibling = repo_root.parent / name
+            if sibling.is_dir():
+                return sibling
     return None
 
 
@@ -211,7 +214,7 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
                         "title": str(doc.get("title") or doc.get("goal") or doc.get("statement") or p.stem)[:96],
                         "trust_state": ts,
                         "needs_recheck": bool(doc.get("needs_recheck", False)),
-                        "hq_reason": doc.get("hq_reason"),
+                        **alert_status(self, doc),
                         "path": rel,
                         "github_url": self.github_blob(rel),
                     }
@@ -288,7 +291,13 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
         # 从卡片派生队列，避免晋级时双写或重复告警。
         alerts = [
             {"entry_id": card["entry_id"], "reason": card["hq_reason"], "github_url": card["github_url"]}
-            for cards in (drafts, *by_cat.values()) for card in cards if card.get("hq_reason")
+            for cards in (drafts, *by_cat.values()) for card in cards
+            if card.get("hq_reason") and card["hq_reason"] != "lemma_gap"
+        ] + [
+            {"entry_id": card["entry_id"], "reason": "lemma_gap", "event_id": event_id,
+             "github_url": card["github_url"]}
+            for cards in (drafts, *by_cat.values()) for card in cards
+            for event_id in card.get("pending_lemma_gap_ids", [])
         ]
         total_cards = sum(len(v) for v in by_cat.values())
         routes_ov = self.routes_overview()
@@ -320,6 +329,10 @@ class BlackboardStore(_AnnouncementMixin, _BountyMixin, _DraftMixin, _RouteMixin
             "draft_backlog": draft_backlog,
             "hq_alerts": alerts[:limit],
             "hq_alert_count": len(alerts),
+            "acknowledged_lemma_gap_count": sum(
+                card.get("acknowledged_lemma_gap_count", 0)
+                for cards in (drafts, *by_cat.values()) for card in cards
+            ),
             "route_hq_alerts": routes_ov["hq_alerts"][:limit],
             "route_hq_alert_count": routes_ov["hq_alert_count"],
             "routes_board": routes_ov["routes"][:limit],

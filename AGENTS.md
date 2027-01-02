@@ -1,4 +1,4 @@
-# AGENTS.md — 725 研究台 AI 与社区提交规范（v4.2）
+# AGENTS.md — LAMPAS 研究台 AI 与社区提交规范（v4.2）
 
 > 1 页纸速查规范。所有改动基于 `dev` 分支，严禁修改跨仓固定文件（`bench.json`、`examples/request.json`、`rust/crates/pm-parity-lab/tests/fixtures/reflection_small.v02.json`），除非走显式跨仓契约 PR。
 

@@ -1,4 +1,4 @@
-//! Offline CLI for `pm-parity-lab` (#725).
+//! Offline CLI for `pm-parity-lab` (LAMPAS).
 //!
 //! Replaces the retired Python probe script with a dependency-free Rust binary:
 //! single candidate runs, batch runs with an `index.json`, pinned toolkit
@@ -29,7 +29,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-pm-parity-lab — dependency-free offline parity research engine (#725)
+pm-parity-lab — dependency-free offline parity research engine (LAMPAS)
 
 USAGE:
   pm-parity-lab <candidate.json> [FLAGS]

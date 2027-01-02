@@ -1,6 +1,6 @@
 # F3 · 检查器超时后还能保留什么证据？
 
-[认领记录](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-8016672171) · [基线 dfa9ed8](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/dfa9ed819b91b8567f8be91d4dff19b374e3507e)
+[认领记录](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-8016672171) · [基线 dfa9ed8](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/dfa9ed819b91b8567f8be91d4dff19b374e3507e)
 
 超时只说明本次执行没有可用结果。即使超时前已读到一段看似完整的判词，也要丢弃。执行失败的记录保留输入、环境和失败原因，`result` 为 `null`。只有正常结束并核对输出后，才可读取 `result.verdict`。复核人缺席由评审流程处理。
 

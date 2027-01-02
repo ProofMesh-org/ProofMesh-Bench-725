@@ -99,13 +99,13 @@ def _safe_int_header(value: str | None) -> int | None:
     if value is None:
         return None
     text = value.strip()
-    if not text:
+    if not text or len(text) > 20:
         return None
     try:
         num = int(text)
     except ValueError:
         return None
-    return num if num >= 0 else None
+    return num if 0 <= num < (1 << 63) else None
 
 
 def _check_and_bind_identity(

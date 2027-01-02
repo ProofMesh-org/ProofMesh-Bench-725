@@ -25,7 +25,7 @@ from handoff import KB_CATEGORIES  # noqa: E402
 
 KB_SEED_CANDIDATES = (
     REPO_ROOT / "external_kb",
-    REPO_ROOT.parent / "ProofMesh-KB-725-1227",
+    REPO_ROOT.parent / "ProofMesh-KB-LAMPAS",
 )
 
 
@@ -239,7 +239,7 @@ class T03PublishIsolationTests(unittest.TestCase):
     def test_audit_corpus_gate_blocks_invalid_card(self) -> None:
         kb_src = _find_kb_repo()
         if kb_src is None:
-            self.skipTest("ProofMesh-KB-725-1227 checkout not available locally")
+            self.skipTest("ProofMesh-KB-LAMPAS checkout not available locally")
         with tempfile.TemporaryDirectory() as td:
             work, _remote = _init_repo_with_remote(Path(td))
             shutil.copytree(kb_src / "kb" / "v3", work / "kb" / "v3")
@@ -255,7 +255,7 @@ class T04CanonicalPromotionAndAuditTests(unittest.TestCase):
     def test_six_promoted_card_types_pass_real_audit_corpus(self) -> None:
         kb_src = _find_kb_repo()
         if kb_src is None:
-            self.skipTest("ProofMesh-KB-725-1227 checkout not available locally")
+            self.skipTest("ProofMesh-KB-LAMPAS checkout not available locally")
 
         with tempfile.TemporaryDirectory() as td:
             kb_copy = Path(td) / "kb-repo"

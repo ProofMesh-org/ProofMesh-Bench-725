@@ -20,10 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MIN_PARTIAL_EVIDENCE: f32 = 15.0;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_CONNECTIONS: usize = 16;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_HEADERS: usize = 100;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_ACCEPT_POLL: Duration = Duration::from_millis(10);
 const MAX_KB_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SKIP_DIRS: [&str; 4] = [".git", ".lake", "target", "node_modules"];
 
@@ -255,7 +261,9 @@ pub struct ResidentStats {
 struct ResidentSnapshot {
     docs: Vec<SearchDocument>,
     id_to_idx: HashMap<String, usize>,
-    /// 词元 -> `(doc_idx, weight)` 倒排表，按 `doc_idx` 升序排列。
+    /// 同一小写键下可能有不同 Lean 拼写或多个槽位。仅为冲突键保留其余候选。
+    id_alternates: HashMap<String, Vec<usize>>,
+    /// 词元 -> `(doc_idx, weight)` 倒排表，权重降序，同权重按 `doc_idx` 升序。
     inverted: HashMap<String, Vec<(u32, f32)>>,
     /// 邻接表：出边（当前文档引用/反驳/取代的目标）。
     graph_out: HashMap<String, Vec<(String, String)>>,
@@ -269,9 +277,14 @@ struct ResidentSnapshot {
     last_refresh_ms: u64,
 }
 
+fn posting_order(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+}
+
 impl ResidentSnapshot {
     fn from_docs(docs: Vec<SearchDocument>, generation: u64, last_refresh_ms: u64) -> Self {
         let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(docs.len());
+        let mut id_alternates: HashMap<String, Vec<usize>> = HashMap::new();
         let mut inverted: HashMap<String, Vec<(u32, f32)>> = HashMap::new();
         let mut graph_out: HashMap<String, Vec<(String, String)>> = HashMap::new();
         let mut graph_in: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -281,13 +294,23 @@ impl ResidentSnapshot {
         let mut edge_count = 0usize;
 
         for (idx, doc) in docs.iter().enumerate() {
-            id_to_idx.insert(doc.doc_id.to_lowercase(), idx);
+            if let Some(other) = id_to_idx.insert(doc.doc_id.to_lowercase(), idx) {
+                id_alternates
+                    .entry(doc.doc_id.to_lowercase())
+                    .or_default()
+                    .push(other);
+            }
             match doc.kind.as_str() {
                 "lean_decl" => lean_doc_count += 1,
                 "ledger_failure" => ledger_doc_count += 1,
                 _ => kb_doc_count += 1,
             }
-            index_doc_tokens(idx as u32, doc, &mut inverted);
+            for (token, weight) in doc_token_weights(doc) {
+                inverted
+                    .entry(token)
+                    .or_default()
+                    .push((idx as u32, weight));
+            }
             for (rel, target) in doc.all_edges() {
                 if target.trim().is_empty() {
                     continue;
@@ -307,16 +330,13 @@ impl ResidentSnapshot {
 
         // 按权重降序排列倒排表，确保高频词元也能快速取出高分 Top-K 候选并顺序访存。
         for postings in inverted.values_mut() {
-            postings.sort_unstable_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
+            postings.sort_unstable_by(posting_order);
         }
 
         let mut snap = Self {
             docs,
             id_to_idx,
+            id_alternates,
             inverted,
             graph_out,
             graph_in,
@@ -446,7 +466,6 @@ impl ResidentSnapshot {
     /// 增量插入或覆盖单条文档（实时生效，无需全库重建）。
     fn upsert_in_place(&mut self, doc: SearchDocument) {
         let key = doc.doc_id.to_lowercase();
-        let is_new = !self.id_to_idx.contains_key(&key);
         let idx = if let Some(&old_idx) = self.id_to_idx.get(&key) {
             // 更新统计计数：先减旧后加新。
             let old = &self.docs[old_idx];
@@ -461,6 +480,15 @@ impl ResidentSnapshot {
                 for (rel, target) in old_edges {
                     if let Some(in_list) = self.graph_in.get_mut(&target) {
                         in_list.retain(|(r, src)| !(r == &rel && src == &key));
+                    }
+                }
+            }
+            // 先撤掉旧标题和旧标签的倒排项，避免旧词继续命中或被计入中文已知词表。
+            for token in doc_token_weights(old).keys() {
+                if let Some(list) = self.inverted.get_mut(token) {
+                    list.retain(|&(idx, _)| idx as usize != old_idx);
+                    if list.is_empty() {
+                        self.inverted.remove(token);
                     }
                 }
             }
@@ -479,21 +507,12 @@ impl ResidentSnapshot {
             "ledger_failure" => self.ledger_doc_count += 1,
             _ => self.kb_doc_count += 1,
         }
-        if is_new {
-            index_doc_tokens(idx as u32, doc_ref, &mut self.inverted);
-        } else {
-            // 覆盖旧 doc_id 时重建该文档相关的倒排权重：先追加新词元权重，再去重旧项。
-            let mut weights: HashMap<String, f32> = HashMap::new();
-            collect_doc_token_weights(doc_ref, &mut weights);
-            let idx_u32 = idx as u32;
-            for (tok, w) in weights {
-                let list = self.inverted.entry(tok).or_default();
-                if let Some(slot) = list.iter_mut().find(|(d, _)| *d == idx_u32) {
-                    slot.1 = w;
-                } else {
-                    list.push((idx_u32, w));
-                }
-            }
+        // 高频词仅扫描倒排表头部。增量写入须与整库重建保持同序。
+        for (token, weight) in doc_token_weights(doc_ref) {
+            let list = self.inverted.entry(token).or_default();
+            let posting = (idx as u32, weight);
+            let pos = list.partition_point(|p| posting_order(p, &posting).is_lt());
+            list.insert(pos, posting);
         }
         for (rel, target) in doc_ref.all_edges() {
             if target.trim().is_empty() {
@@ -637,6 +656,23 @@ impl ResidentSnapshot {
         out
     }
 
+    fn exact_match(&self, text: &str, q: &ResidentQuery) -> Option<usize> {
+        if text.is_empty() {
+            return None;
+        }
+        let key = text.to_lowercase();
+        let primary = self.id_to_idx.get(&key)?;
+        // 先做槽位、信任等过滤，再优先选择大小写完全相同的声明。
+        self.id_alternates
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(primary))
+            .copied()
+            .filter(|&idx| self.matches_filters(&self.docs[idx], q))
+            .max_by_key(|&idx| self.docs[idx].doc_id == text)
+    }
+
     fn query(&self, q: &ResidentQuery) -> ResidentQueryResponse {
         let t0 = Instant::now();
         let total_indexed = self.docs.len();
@@ -682,7 +718,6 @@ impl ResidentSnapshot {
             lists.sort_by_key(|p| p.len());
 
             let total_f = total_indexed as f32;
-            let exact_idx_opt = self.id_to_idx.get(&q_trim.to_lowercase()).copied();
 
             // 高频过滤查询（所有词元 df 都很高）时，按降序扫描有限候选池，避免 100k 全表扫描；
             // 有任意低 df 词元时，低 df 词元全量扫描，确保精准召回零损失。
@@ -719,6 +754,12 @@ impl ResidentSnapshot {
             let check_fields =
                 (tokens.len() == 2 && !keyword_pair) || (tokens.len() == 3 && missing);
 
+            // 只在 CJK 查询需要额外匹配证据时核对原文中的标签，
+            // 避免纯英文检索和完整词组检索在每个候选上重复分词。
+            let cjk_query = tokens
+                .iter()
+                .any(|t| t.starts_with(is_cjk))
+                .then(|| q_trim.to_ascii_lowercase());
             let mut touched_results: Vec<(f32, usize)> = Vec::new();
             SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
@@ -747,20 +788,9 @@ impl ResidentSnapshot {
                         if doc.is_strict_unconditional() && !q.unconditional_only {
                             score *= 1.05;
                         }
-                        if Some(idx) == exact_idx_opt {
-                            score += 20.0;
-                        }
                         touched_results.push((score, idx));
                         if touched_results.len() >= target_collect {
                             break;
-                        }
-                    }
-                    if let Some(exact_idx) = exact_idx_opt {
-                        if !touched_results.iter().any(|(_, i)| *i == exact_idx) {
-                            let doc = &self.docs[exact_idx];
-                            if self.matches_filters(doc, q) {
-                                touched_results.push((20.0, exact_idx));
-                            }
                         }
                     }
                     return;
@@ -786,14 +816,6 @@ impl ResidentSnapshot {
                     }
                 }
 
-                if let Some(exact_idx) = exact_idx_opt {
-                    if sc.hits[exact_idx] == 0 {
-                        sc.touched.push(exact_idx as u32);
-                    }
-                    sc.scores[exact_idx] += 20.0;
-                    sc.hits[exact_idx] = tokens.len() as u16;
-                }
-
                 for ti in 0..sc.touched.len() {
                     let idx = sc.touched[ti] as usize;
                     let base_score = sc.scores[idx];
@@ -805,17 +827,29 @@ impl ResidentSnapshot {
                     if !self.matches_filters(doc, q) {
                         continue;
                     }
-                    let coverage = (hit_terms as f32) / (tokens.len() as f32);
+                    let mut coverage = hit_terms as f32 / tokens.len() as f32;
                     if check_fields {
                         if hit_terms + 1 < tokens.len()
                             || !supports_short_query(doc, &tokens, base_score * coverage)
                         {
                             continue;
                         }
-                    } else if hit_terms < min_terms
-                        && (hit_terms < 3 || base_score * coverage < MIN_PARTIAL_EVIDENCE)
-                    {
-                        continue;
+                    } else if hit_terms < min_terms {
+                        // 扩库会让问句中的跨词双字片段进入已知词表，稀释主题词的覆盖率。
+                        // 两个互不重叠的完整标签可缓和惩罚，仍须达到原有 IDF 门槛。
+                        // 仅命中两个词时至少要覆盖半句，以排除长问句中的偶然重叠。
+                        if hit_terms < 2 || (hit_terms == 2 && coverage < 0.5) {
+                            continue;
+                        }
+                        let paired = base_score * coverage.sqrt() >= MIN_PARTIAL_EVIDENCE
+                            && cjk_query
+                                .as_deref()
+                                .is_some_and(|text| matches_tag_pair(doc, text));
+                        if paired {
+                            coverage = coverage.sqrt();
+                        } else if hit_terms < 3 || base_score * coverage < MIN_PARTIAL_EVIDENCE {
+                            continue;
+                        }
                     }
                     let mut score = base_score * (0.5 + 0.5 * coverage);
                     if doc.verification_status == "verified" {
@@ -830,13 +864,26 @@ impl ResidentSnapshot {
             scored = touched_results;
         }
 
+        // 精确 ID 独立于分词和高频截断（如 R.x 会被拆成两个单字母）。
+        // 仍须通过全部过滤，且同一文档只返回一次。
+        if let Some(idx) = self.exact_match(q_trim, q) {
+            let best = scored.iter().map(|&(score, _)| score).fold(0.0, f32::max);
+            scored.retain(|&(_, i)| i != idx);
+            scored.push((best + 20.0, idx));
+        }
         let total_matched = scored.len();
-        scored.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
+
+        // 大量同分候选时只排序需要返回的部分，截断与排序使用同一全序。
+        let rank = |a: &(f32, usize), b: &(f32, usize)| {
+            b.0.total_cmp(&a.0)
                 .then_with(|| self.docs[a.1].doc_id.cmp(&self.docs[b.1].doc_id))
-        });
-        scored.truncate(limit);
+                .then_with(|| a.1.cmp(&b.1))
+        };
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, rank);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(rank);
 
         let hits: Vec<ResidentHit> = scored
             .into_iter()
@@ -1659,44 +1706,62 @@ fn supports_short_query(doc: &SearchDocument, terms: &[String], evidence: f32) -
     terms.iter().filter(|term| fields.contains(term)).count() >= 2
 }
 
-fn collect_doc_token_weights(doc: &SearchDocument, weights: &mut HashMap<String, f32>) {
-    for tok in tokenize_text(&doc.doc_id) {
-        *weights.entry(tok).or_insert(0.0) += 4.0;
-    }
-    for tok in tokenize_text(&doc.title) {
-        *weights.entry(tok).or_insert(0.0) += 3.0;
-    }
+/// 在原问句中定位完整标签，避免去重、删除未知双字后拼出并不存在的短语。
+/// 使用每个标签的首次匹配区间，重复、嵌套和部分相交都不能算两份证据。
+fn matches_tag_pair(doc: &SearchDocument, query: &str) -> bool {
+    let mut first_end = usize::MAX;
+    let mut last_start = 0;
     for tag in &doc.tags {
-        for tok in tokenize_text(tag) {
-            *weights.entry(tok).or_insert(0.0) += 2.0;
+        let tag = tag.trim().to_ascii_lowercase();
+        if tag.chars().filter(|c| c.is_alphanumeric()).nth(1).is_none() {
+            continue;
         }
-    }
-    for tok in tokenize_text(&doc.summary) {
-        *weights.entry(tok).or_insert(0.0) += 1.5;
-    }
-    // 正文每词上限计权，避免超长文本淹没短标题匹配。
-    let mut body_tf: HashMap<String, u32> = HashMap::new();
-    for tok in tokenize_text(&doc.search_text) {
-        let c = body_tf.entry(tok).or_insert(0);
-        if *c < 5 {
-            *c += 1;
+        let Some((start, _)) = query.match_indices(&tag).find(|&(i, _)| {
+            let word = u8::is_ascii_alphanumeric;
+            let split_word = |left: &str, right: &str| {
+                left.as_bytes().last().is_some_and(word)
+                    && right.as_bytes().first().is_some_and(word)
+            };
+            !split_word(&query[..i], &tag) && !split_word(&tag, &query[i + tag.len()..])
+        }) else {
+            continue;
+        };
+        let end = start + tag.len();
+        if start >= first_end || end <= last_start {
+            return true;
         }
+        first_end = first_end.min(end);
+        last_start = last_start.max(start);
     }
-    for (tok, tf) in body_tf {
-        *weights.entry(tok).or_insert(0.0) += (tf as f32).sqrt();
-    }
+    false
 }
 
-fn index_doc_tokens(
-    doc_idx: u32,
-    doc: &SearchDocument,
-    inverted: &mut HashMap<String, Vec<(u32, f32)>>,
-) {
-    let mut weights: HashMap<String, f32> = HashMap::new();
-    collect_doc_token_weights(doc, &mut weights);
-    for (tok, w) in weights {
-        inverted.entry(tok).or_default().push((doc_idx, w));
+fn doc_token_weights(doc: &SearchDocument) -> HashMap<String, f32> {
+    // 长字段更容易偶然重叠。以固定词数为基准做平方根长度归一化，
+    // 避免更新单篇文档时依赖全库平均长度。ID 和标题按词去重。
+    fn field(weights: &mut HashMap<String, f32>, text: &str, boost: f32, pivot: usize, cap: u32) {
+        let tokens = tokenize_text(text);
+        let scale = boost * (pivot as f32 / tokens.len().max(pivot) as f32).sqrt();
+        let mut counts = HashMap::new();
+        for token in tokens {
+            let count = counts.entry(token).or_insert(0u32);
+            *count = (*count + 1).min(cap);
+        }
+        for (token, count) in counts {
+            *weights.entry(token).or_default() += scale * (count as f32).sqrt();
+        }
     }
+
+    let mut weights = HashMap::new();
+    field(&mut weights, &doc.doc_id, 4.0, 16, 1);
+    field(&mut weights, &doc.title, 3.0, 16, 1);
+    let tags: HashSet<_> = doc.tags.iter().flat_map(|tag| tokenize_text(tag)).collect();
+    for token in tags {
+        *weights.entry(token).or_default() += 3.0;
+    }
+    field(&mut weights, &doc.summary, 1.5, 64, 5);
+    field(&mut weights, &doc.search_text, 1.0, 256, 5);
+    weights
 }
 
 /// 分发单条 JSON 请求（供 `--stdio` 与 `--http` 共用）。
@@ -1811,68 +1876,192 @@ pub fn serve_http(engine: Arc<ResidentEngine>, addr_str: &str) -> Result<(), Str
     let actual_addr = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!("pm-atlas resident HTTP listening on http://{actual_addr}");
 
+    serve_http_listener(engine, listener).map_err(|e| format!("resident HTTP failed: {e}"))
+}
+
+fn serve_http_listener(engine: Arc<ResidentEngine>, listener: TcpListener) -> io::Result<()> {
+    // Poll shutdown even if no client connects after /shutdown.
+    listener.set_nonblocking(true)?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    for stream in listener.incoming() {
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(MAX_HTTP_CONNECTIONS);
+    let result = loop {
         if shutdown.load(Ordering::SeqCst) {
-            break;
+            break Ok(());
         }
-        let Ok(stream) = stream else {
+        workers.retain(|worker| !worker.is_finished());
+        if workers.len() == MAX_HTTP_CONNECTIONS {
+            // Leave excess connections in the bounded OS accept queue.
+            thread::sleep(HTTP_ACCEPT_POLL);
             continue;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(HTTP_ACCEPT_POLL);
+                continue;
+            }
+            Err(e) => break Err(e),
         };
         let eng = Arc::clone(&engine);
         let sd = Arc::clone(&shutdown);
-        thread::spawn(move || {
+        match thread::Builder::new().spawn(move || {
             let _ = handle_http_connection(stream, &eng, &sd);
-        });
+        }) {
+            Ok(worker) => workers.push(worker),
+            Err(e) => break Err(e),
+        }
+    };
+    drop(listener);
+    for worker in workers {
+        let _ = worker.join();
     }
-    Ok(())
+    result
+}
+
+// One deadline per I/O phase. Partial progress never restarts the clock.
+// Work inside the search engine is not charged against either I/O budget.
+struct HttpIo {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl HttpIo {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+    }
+}
+
+impl Read for HttpIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for HttpIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+type HttpError = (u16, &'static str);
+
+fn request_io_error(e: io::Error) -> HttpError {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => (408, "request_timeout"),
+        _ => (400, "invalid_request"),
+    }
+}
+
+fn http_line(
+    reader: &mut impl BufRead,
+    limit: usize,
+    overflow: HttpError,
+) -> Result<String, HttpError> {
+    let mut line = String::new();
+    let n = reader
+        .take((limit + 1) as u64)
+        .read_line(&mut line)
+        .map_err(request_io_error)?;
+    if n > limit {
+        return Err(overflow);
+    }
+    if !line.ends_with('\n') {
+        return Err((400, "incomplete_line"));
+    }
+    Ok(line)
+}
+
+fn read_http_request(mut reader: impl BufRead) -> Result<(String, String, Vec<u8>), HttpError> {
+    let request = http_line(&mut reader, MAX_HTTP_LINE_BYTES, (414, "uri_too_long"))?;
+    let mut parts = request.split_ascii_whitespace();
+    let (Some(method), Some(path), Some("HTTP/1.0" | "HTTP/1.1"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err((400, "invalid_request_line"));
+    };
+    let mut length = None;
+    let mut remaining = MAX_HTTP_HEADER_BYTES;
+    let overflow = (431, "headers_too_large");
+    for n in 0..=MAX_HTTP_HEADERS {
+        let line = http_line(&mut reader, remaining.min(MAX_HTTP_LINE_BYTES), overflow)?;
+        remaining -= line.len();
+        if matches!(line.as_str(), "\r\n" | "\n") {
+            break;
+        }
+        if n == MAX_HTTP_HEADERS {
+            return Err(overflow);
+        }
+        let (key, value) = line.split_once(':').ok_or((400, "invalid_header"))?;
+        if key.is_empty()
+            || key
+                .bytes()
+                .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+        {
+            return Err((400, "invalid_header"));
+        }
+        if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((400, "unsupported_transfer_encoding"));
+        }
+        if key.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            let invalid = (400, "invalid_content_length");
+            if length.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            length = Some(value.parse::<usize>().map_err(|_| invalid)?);
+        }
+    }
+    let length = length.unwrap_or(0);
+    if length > MAX_HTTP_BODY_BYTES {
+        return Err((413, "body_too_large"));
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).map_err(request_io_error)?;
+    Ok((method.to_owned(), path.to_owned(), body))
 }
 
 fn handle_http_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     engine: &ResidentEngine,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Ok(());
-    }
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let mut content_length = 0usize;
-    loop {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
-            break;
+    // Accepted sockets may inherit nonblocking mode on some platforms.
+    stream.set_nonblocking(false)?;
+    let mut stream = HttpIo {
+        stream,
+        deadline: Instant::now() + HTTP_IO_TIMEOUT,
+    };
+    let (method, path, body_bytes) = match read_http_request(BufReader::new(&mut stream)) {
+        Ok(request) => request,
+        Err((status, error)) => {
+            return write_http_json(
+                &mut stream,
+                status,
+                &serde_json::json!({"ok": false, "error": error}),
+            );
         }
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-    }
+    };
 
-    if content_length > MAX_HTTP_BODY_BYTES {
-        return write_http_json(
-            &mut stream,
-            413,
-            &serde_json::json!({"ok": false, "error": "body_too_large"}),
-        );
-    }
-
-    let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body_bytes)?;
-    }
-
-    let (status, payload) = match (method, path) {
+    let (status, payload) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => (
             200,
             serde_json::json!({"ok": true, "service": "pm-atlas-resident/v3"}),
@@ -1928,13 +2117,17 @@ fn handle_http_connection(
     write_http_json(&mut stream, status, &payload)
 }
 
-fn write_http_json(stream: &mut TcpStream, status: u16, val: &serde_json::Value) -> io::Result<()> {
+fn write_http_json(stream: &mut HttpIo, status: u16, val: &serde_json::Value) -> io::Result<()> {
     let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    stream.deadline = Instant::now() + HTTP_IO_TIMEOUT;
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
     let head = format!(
@@ -2431,6 +2624,94 @@ pub fn _summarize_kinds(docs: &[SearchDocument]) -> BTreeMap<String, usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_request_exact_limits_and_framing() {
+        let request = b"POST /query HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        let (method, path, body) = read_http_request(&request[..]).unwrap();
+        assert_eq!(
+            (method.as_str(), path.as_str(), body.as_slice()),
+            ("POST", "/query", &b"{}"[..])
+        );
+        let check = |headers: &str| {
+            let text = format!("POST /query HTTP/1.1\r\n{headers}\r\n");
+            read_http_request(text.as_bytes()).unwrap_err().0
+        };
+        assert_eq!(check("Content-Length: 1\r\n"), 400);
+        assert_eq!(check("Content-Length: +2\r\n"), 400);
+        assert_eq!(check("Content-Length: 0\r\nContent-Length: 0\r\n"), 400);
+        assert_eq!(check("Transfer-Encoding: chunked\r\n"), 400);
+        assert_eq!(
+            check(&format!("Content-Length: {}\r\n", MAX_HTTP_BODY_BYTES + 1)),
+            413
+        );
+        assert_eq!(
+            read_http_request(&b"GET /health HTTP/1.0\n"[..])
+                .unwrap_err()
+                .0,
+            400
+        );
+        let mut lines = std::io::Cursor::new(vec![b'a'; MAX_HTTP_LINE_BYTES * 2]);
+        assert_eq!(read_http_request(&mut lines).unwrap_err().0, 414);
+        assert_eq!(lines.position(), (MAX_HTTP_LINE_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn http_header_count_and_total_include_the_terminator() {
+        let parse = |headers: &str| {
+            let text = format!("GET /health HTTP/1.1\r\n{headers}\r\n");
+            read_http_request(text.as_bytes())
+        };
+        let full = "X: x\r\n".repeat(MAX_HTTP_HEADERS);
+        assert!(parse(&full).is_ok());
+        assert_eq!(parse(&(full + "Y: y\r\n")).unwrap_err().0, 431);
+        let field = |len: usize| format!("X:{}\r\n", "x".repeat(len - 4));
+        assert!(parse(&field(MAX_HTTP_LINE_BYTES)).is_ok());
+        assert_eq!(parse(&field(MAX_HTTP_LINE_BYTES + 1)).unwrap_err().0, 431);
+        let bulk =
+            field(MAX_HTTP_LINE_BYTES).repeat(MAX_HTTP_HEADER_BYTES / MAX_HTTP_LINE_BYTES - 1);
+        assert!(parse(&(bulk.clone() + &field(MAX_HTTP_LINE_BYTES - 2))).is_ok());
+        assert_eq!(
+            parse(&(bulk + &field(MAX_HTTP_LINE_BYTES - 1)))
+                .unwrap_err()
+                .0,
+            431
+        );
+    }
+
+    #[test]
+    fn http_shutdown_drains_without_another_accept() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, stopped) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let engine = Arc::new(ResidentEngine::from_documents(Vec::new()));
+            let _ = done.send(serve_http_listener(engine, listener));
+        });
+        let call = |method: &str, path: &str| {
+            let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                client,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            let mut text = String::new();
+            client.read_to_string(&mut text).unwrap();
+            assert!(text.starts_with("HTTP/1.1 200 OK"));
+            serde_json::from_str::<serde_json::Value>(text.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(call("GET", "/health")["ok"], true);
+        assert_eq!(call("POST", "/shutdown")["shutdown"], true);
+        stopped
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

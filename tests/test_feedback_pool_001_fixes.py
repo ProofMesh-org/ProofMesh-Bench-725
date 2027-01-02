@@ -66,16 +66,30 @@ class FeedbackPool001FixesTests(unittest.TestCase):
             },
         )
 
+    @patch.dict(os.environ, {"PM1227_LEAN_ALLOWLIST": "rev-one,alice-s"})
     def test_reviewer_can_call_lean_verify_and_draft_question_denied(self) -> None:
-        # draft_question 仍被 403 拦截。
+        # 名单不能替代工具权限，draft_question 即使在名单中也应被 403 拦截。
         st_d, _ = self._mcp("tok-alice", "pm1227_lean_verify", {"source": "theorem t : True := by trivial", "declaration": "t"})
         self.assertEqual(st_d, 403)
 
-        # scope=reviewer 不再被白名单误拦 403。
+        # 审稿权限和在线核验名单均符合时，允许调用。
         with patch("mcp_server.verify_lean_source", return_value={"status": "kernel_checked", "exit_code": 0, "axioms": []}):
             st_r, resp_r = self._mcp("tok-rev1", "pm1227_lean_verify", {"source": "theorem t : True := by trivial", "declaration": "t"})
         self.assertEqual(st_r, 200)
         self.assertFalse(resp_r["result"]["isError"], resp_r)
+
+    def test_reviewer_without_explicit_lean_admission_cannot_start_verification(self) -> None:
+        args = {"source": "theorem t : True := by trivial", "declaration": "t"}
+        with patch("mcp_server.verify_lean_source") as verify:
+            for allowed in ("", "*", "rev-one-other"):
+                with self.subTest(allowed=allowed), patch.dict(os.environ, {"PM1227_LEAN_ALLOWLIST": allowed}):
+                    status, response = self._mcp("tok-rev1", "pm1227_lean_verify", args)
+                    self.assertEqual(status, 200)
+                    self.assertTrue(response["result"]["isError"])
+                    body = json.loads(response["result"]["content"][0]["text"])
+                    self.assertEqual(body["reason"], "lean_verify_restricted")
+                    self.assertFalse(body["retryable"])
+            verify.assert_not_called()
 
     def test_needs_revision_quota_unblock_revises_and_withdraw(self) -> None:
         # alice 连交 3 份草稿并全部被退修（needs_revision）。

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-DEFAULT_KB_GITHUB_URL = "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227"
+DEFAULT_KB_GITHUB_URL = "https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS"
 DEFAULT_KB_REF = "main"
 DEFAULT_BOUNTY_TTL_MINUTES = 60
 SHORT_BOUNTY_TTL_MINUTES = 30

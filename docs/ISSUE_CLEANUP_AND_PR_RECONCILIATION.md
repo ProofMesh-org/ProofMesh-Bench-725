@@ -1,12 +1,12 @@
 # V3.0 · PR 差异核对与 P0-4 Issue 执行单
 
-2026-12-27 只读快照，仓库 `ProofMesh-org/ProofMesh-Bench-725`。三个 PR 均开放，目标均为 `dev`。核对 GitHub head 与本地提交，三者共同 merge-base 为 `4dec9b541ac2b516649a3fa6b10f6df2a7fe634a`。先独立审查 [#106](https://github.com/ProofMesh-org/ProofMesh-Bench-725/pull/106)，再逐块移植其余增量。以下没有执行合并或 Issue 写入。
+2026-12-27 只读快照，仓库 `ProofMesh-org/ProofMesh-Bench-LAMPAS`。三个 PR 均开放，目标均为 `dev`。核对 GitHub head 与本地提交，三者共同 merge-base 为 `4dec9b541ac2b516649a3fa6b10f6df2a7fe634a`。先独立审查 [#106](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/pull/106)，再逐块移植其余增量。以下没有执行合并或 Issue 写入。
 
 | PR | 已核对的 head | 独立差异 |
 |---|---|---|
-| [#105](https://github.com/ProofMesh-org/ProofMesh-Bench-725/pull/105) | `origin/pr-105` · `60b70397e50dd727c1e330ca402f316c6a9c932e` | 2 文件 +72/−12 |
+| [#105](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/pull/105) | `origin/pr-105` · `60b70397e50dd727c1e330ca402f316c6a9c932e` | 2 文件 +72/−12 |
 | #106 | `origin/pr-106` · `b74ac9c4f12d87f4f7fb6032b5f16ed4edcdc3cf` | 10 文件 +1433/−108 |
-| [#107](https://github.com/ProofMesh-org/ProofMesh-Bench-725/pull/107) | `wt-725-v3-hardening` · `a4b97dde09ce94b79883cacae5539a70ac5f671e` | 9 文件 +1119/−507 |
+| [#107](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/pull/107) | `wt-725-v3-hardening` · `a4b97dde09ce94b79883cacae5539a70ac5f671e` | 9 文件 +1119/−507 |
 
 ### 文件级取舍
 
@@ -34,7 +34,7 @@
 
 ## P0-4 · 人工执行区
 
-只读核对了九个 Issue 的标题、正文与状态。#95、#62、#59、#11 开放，#85 已于 2026-12-27 关闭（`completed`），当前跳过且不补评。#38、#36、#40、#102 开放。远端附注标签 [archive/v2.2-final](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/archive/v2.2-final) 解引用至 `246e88c1fef1a44bee3d5d0c13aa5990272b5582`。
+只读核对了九个 Issue 的标题、正文与状态。#95、#62、#59、#11 开放，#85 已于 2026-12-27 关闭（`completed`），当前跳过且不补评。#38、#36、#40、#102 开放。远端附注标签 [archive/v2.2-final](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/archive/v2.2-final) 解引用至 `246e88c1fef1a44bee3d5d0c13aa5990272b5582`。
 
 以下整块供已登录的维护者在 Bash 4+ 与 jq 环境审阅后执行。先只读核对全部九项，保存三项待编辑 Issue 的原始标题与正文至当前目录下的私有快照目录。每次写入前紧邻重查目标的状态和更新时间。有变化即中止并重新人工核对，#85 只作关闭状态断言，重开也不自动处理。检查与写入之间没有原子锁，中断后核对已完成动作和快照，不要整块盲重跑。
 
@@ -42,8 +42,8 @@
 (
 set -euo pipefail
 umask 077
-repo=ProofMesh-org/ProofMesh-Bench-725
-archive='https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/archive/v2.2-final'
+repo=ProofMesh-org/ProofMesh-Bench-LAMPAS
+archive='https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/archive/v2.2-final'
 backup=$(mktemp -d ./p0-4-issues.XXXXXXXX)
 printf 'Issue snapshots in %s\n' "$backup"
 declare -A expected=(

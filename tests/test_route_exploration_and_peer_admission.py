@@ -84,9 +84,9 @@ class RouteExplorationAndPeerAdmissionTests(unittest.TestCase):
                 "route_id": "route-peer-new",
                 "agent_id": "s-agent-1",
                 "title": "外部文献启发的新双线性拆分",
-                "summary": "结合 725-1227 现有屏障与 arXiv 2026 方法",
+                "summary": "结合 LAMPAS 现有屏障与 arXiv 2026 方法",
                 "rationale": "从现有误差项构造出可独立验证的新边界拆分策略。",
-                "source_refs": ["https://github.com/ProofMesh-org/ProofMesh-KB-725-1227", "https://arxiv.org/abs/2401.00001"],
+                "source_refs": ["https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS", "https://arxiv.org/abs/2401.00001"],
             },
         )
         self.assertEqual(st, 200)

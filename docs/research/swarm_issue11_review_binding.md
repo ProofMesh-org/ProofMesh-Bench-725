@@ -9,7 +9,7 @@ python -B -m unittest discover -s tests -p "test_swarm*.py"
 
 ## 公开复算
 
-基线为 [dev 的公开案例包](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/swarm/examples/case_pack_b1_b2)。
+基线为 [dev 的公开案例包](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/swarm/examples/case_pack_b1_b2)。
 [示例入口](../../research/swarm/review_binding.py) 调用 [replay_case_pack](../../research/swarm/swarm_cli.py)，保留原判。
 旧见证 n=12 在修订版的 [40, 10000] 外，仍为 `inapplicable`。当前两条证据是该次 F3 复算和带版本的缺口卡。
 身份、承诺、盐、意见、缺席和撤回均为公开模拟。没有发生实际撤回或异人盲审。

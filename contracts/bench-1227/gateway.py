@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import math
 import json
 import os
 import re
 import secrets
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -26,6 +29,7 @@ import tempfile
 import time
 from collections import deque
 from datetime import datetime, timezone
+from http.client import LineTooLong
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -38,11 +42,13 @@ try:
     import calibration
     from blackboard import provisioned_family
     from extensions import CHANNEL_LIST, CHANNEL_POST
+    from _mcp_telemetry import bounded_text
     from _mcp_specs import TOOL_SPECS, _CALIBRATION_SPECS
     from _gateway_auth import GatewayAuth, _challenge_id, _secret_matches, _token_path
     from _gateway_pages import JOIN_MARKDOWN, MONITOR_HTML
     from _gateway_probe import build_probe_snapshot
-    from _public_board import build_public_board_snapshot
+    from _hq_lemma_gap import ReceiptError, manage_lemma_gap
+    from _public_board import _AGENT_LOOKUP_ID_RE, build_public_agent_profile, build_public_board_snapshot
     from _public_board_page import PUBLIC_BOARD_HTML
     from _model_catalog import ModelCatalogError, catalog_payload
     from _risk_audit import resolve_risk_item, resolve_risk_items, scan_kb_risk
@@ -94,6 +100,36 @@ def _inject_announcements_into_response(resp: dict[str, Any], active_anns: list[
     content.append({"type": "text", "text": banner_text})
     new_result = dict(result, content=content)
     return dict(resp, result=new_result)
+
+
+class _HeaderReader:
+    """Bound the entire header section in addition to the stdlib line/count limits."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self.remaining = 128 * 1024
+
+    def readline(self, size: int = -1) -> bytes:
+        limit = self.remaining + 1
+        line = self.stream.readline(min(size, limit) if size >= 0 else limit)
+        self.remaining -= len(line)
+        if self.remaining < 0:
+            raise LineTooLong("header section")
+        return line
+
+
+def _http_limits() -> tuple[float, int]:
+    try:
+        idle = float(os.environ.get("PM1227_HTTP_IDLE_TIMEOUT_SECS", "30"))
+    except ValueError:
+        idle = 30.0
+    try:
+        connections = int(os.environ.get("PM1227_HTTP_MAX_CONNECTIONS", "128"))
+    except ValueError:
+        connections = 128
+    if not math.isfinite(idle) or idle <= 0:
+        idle = 30.0
+    return min(120.0, max(0.1, idle)), min(512, max(1, connections))
 
 
 class BlackboardGatewayServer:
@@ -159,36 +195,135 @@ class BlackboardGatewayServer:
         self.writer_lock = threading.RLock()
         self.git_sync = git_sync
         self.started_at = time.monotonic()
+        self._lifecycle_lock = threading.RLock()
+        self._serving_thread: threading.Thread | None = None
+        self._closed = False
+        raw_ttl = os.environ.get("PM1227_SNAPSHOT_CACHE_TTL_SECS", "").strip()
+        default_ttl = snapshot_cache_ttl_secs is None and not raw_ttl
         if snapshot_cache_ttl_secs is None:
-            raw_ttl = os.environ.get("PM1227_SNAPSHOT_CACHE_TTL_SECS", "").strip()
             try:
                 snapshot_cache_ttl_secs = float(raw_ttl) if raw_ttl else 0.0
             except ValueError:
                 snapshot_cache_ttl_secs = 0.0
         self._snapshot_cache_ttl = max(0.0, float(snapshot_cache_ttl_secs))
+        # Only the telemetry dashboard has a non-zero default. Respect explicit zero.
+        self._dashboard_ttl = 1.0 if default_ttl else self._snapshot_cache_ttl
+        raw_min_refresh = os.environ.get("PM1227_SNAPSHOT_MIN_REFRESH_SECS", "").strip()
+        try:
+            min_refresh = float(raw_min_refresh) if raw_min_refresh else 0.0
+        except ValueError:
+            min_refresh = 0.0
+        self._snapshot_min_refresh = max(0.0, min_refresh)
         self._snapshot_cache_lock = threading.Lock()
         self._snapshot_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._snapshot_dirty: dict[str, bool] = {}
+        self._snapshot_build_locks: dict[str, threading.Lock] = {}
+        self._agent_profile_cache: dict[str, tuple[float, tuple[int, dict[str, Any]]]] = {}
+        self._agent_profile_build_locks: dict[str, tuple[threading.Lock, int]] = {}
+        self._snapshot_generation = 0
+        self._http_idle_timeout, self._http_max_connections = _http_limits()
+        self._raise_nofile_soft_limit()
         self._httpd = self._build_httpd()
 
+    @staticmethod
+    def _raise_nofile_soft_limit(target: int = 65536) -> None:
+        """在 Unix 环境下尽力提高进程文件描述符软上限，防止高并发下撞爆默认 1024。"""
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            desired = min(target, hard) if hard > 0 else target
+            if soft < desired:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+        except Exception:
+            pass
+
+    def _get_build_lock(self, table: dict[str, threading.Lock], key: str) -> threading.Lock:
+        with self._snapshot_cache_lock:
+            lk = table.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                table[key] = lk
+            return lk
+
     def _get_cached_snapshot(self, key: str, builder: Any) -> dict[str, Any]:
-        ttl = self._snapshot_cache_ttl
+        ttl = self._dashboard_ttl if key == "blackboard" else self._snapshot_cache_ttl
         if ttl <= 0.0:
             return builder()
+        min_refresh = self._snapshot_min_refresh
         now = time.monotonic()
         with self._snapshot_cache_lock:
             hit = self._snapshot_cache.get(key)
-            if hit is not None and (now - hit[0]) < ttl:
-                return hit[1]
-        data = builder()
-        with self._snapshot_cache_lock:
-            self._snapshot_cache[key] = (time.monotonic(), data)
-        return data
+            dirty = self._snapshot_dirty.get(key, False)
+            if hit is not None:
+                age = now - hit[0]
+                if age < ttl and (not dirty or (min_refresh > 0.0 and age < min_refresh)):
+                    return hit[1]
+        # singleflight：缓存过期或脏标记允许刷新时，同一 key 仅放行 1 个线程重算。
+        build_lock = self._get_build_lock(self._snapshot_build_locks, key)
+        with build_lock:
+            now2 = time.monotonic()
+            with self._snapshot_cache_lock:
+                hit2 = self._snapshot_cache.get(key)
+                dirty2 = self._snapshot_dirty.get(key, False)
+                if hit2 is not None:
+                    age2 = now2 - hit2[0]
+                    if age2 < ttl and (not dirty2 or (min_refresh > 0.0 and age2 < min_refresh)):
+                        return hit2[1]
+                generation = self._snapshot_generation
+            data = builder()
+            with self._snapshot_cache_lock:
+                if generation == self._snapshot_generation and data.get("ok", True):
+                    self._snapshot_cache[key] = (time.monotonic(), data)
+                    self._snapshot_dirty[key] = False
+            return data
 
-    def _invalidate_snapshot_cache(self) -> None:
-        if self._snapshot_cache_ttl <= 0.0:
-            return
+    def _invalidate_snapshot_cache(self, *, immediate: bool = False) -> None:
+        # Agent profiles have their own TTL even if the general cache is off.
         with self._snapshot_cache_lock:
-            self._snapshot_cache.clear()
+            self._snapshot_generation += 1
+            if self._snapshot_min_refresh > 0.0 and not immediate:
+                for k in list(self._snapshot_cache.keys()):
+                    self._snapshot_dirty[k] = True
+            else:
+                self._snapshot_cache.clear()
+                self._snapshot_dirty.clear()
+            self._agent_profile_cache.clear()
+
+    def _agent_profile(self, agent_id: str) -> tuple[int, dict[str, Any]]:
+        if not _AGENT_LOOKUP_ID_RE.fullmatch(agent_id):
+            return build_public_agent_profile(self, agent_id)
+        key = f"public-board-agent:{agent_id}"
+        with self._snapshot_cache_lock:
+            hit = self._agent_profile_cache.get(key)
+            if hit and time.monotonic() - hit[0] < 15.0:
+                return hit[1]
+            # Count waiters as well as builders. Never retire a live lock on invalidation.
+            active = self._agent_profile_build_locks.get(key)
+            lock, users = active if active is not None else (threading.Lock(), 0)
+            self._agent_profile_build_locks[key] = (lock, users + 1)
+        try:
+            with lock:
+                with self._snapshot_cache_lock:
+                    hit = self._agent_profile_cache.get(key)
+                    if hit and time.monotonic() - hit[0] < 15.0:
+                        return hit[1]
+                    generation = self._snapshot_generation
+                result = build_public_agent_profile(self, agent_id)
+                if result[0] in (200, 404):
+                    with self._snapshot_cache_lock:
+                        cache = self._agent_profile_cache
+                        if generation == self._snapshot_generation:
+                            if key not in cache and len(cache) >= 128:
+                                del cache[min(cache, key=lambda k: cache[k][0])]
+                            cache[key] = (time.monotonic(), result)
+                return result
+        finally:
+            with self._snapshot_cache_lock:
+                _, users = self._agent_profile_build_locks[key]
+                if users == 1:
+                    del self._agent_profile_build_locks[key]
+                else:
+                    self._agent_profile_build_locks[key] = (lock, users - 1)
 
     @property
     def server_address(self) -> tuple[str, int]:
@@ -200,13 +335,54 @@ class BlackboardGatewayServer:
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = gw._http_idle_timeout
+            _body_pending = False
+
+            def _check_framing(self) -> bool:
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.headers.defects or self.headers.get("Transfer-Encoding") is not None:
+                    error = "invalid_request_framing"
+                elif len(lengths) > 1 or (lengths and not re.fullmatch(r"[0-9]{1,20}", lengths[0].strip(" \t"))):
+                    error = "invalid_content_length"
+                else:
+                    self._body_length = int(lengths[0]) if lengths else 0
+                    self._body_pending = self._body_length > 0 or self.command == "POST"
+                    return True
+                self.close_connection = True
+                self._send_json(400, {"ok": False, "error": error})
+                return False
+
+            def handle_expect_100(self) -> bool:
+                return self._check_framing() and super().handle_expect_100()
+
+            def parse_request(self) -> bool:
+                self._body_pending = False
+                stream = self.rfile
+                self.rfile = _HeaderReader(stream)
+                try:
+                    return super().parse_request() and self._check_framing()
+                finally:
+                    self.rfile = stream
+
+            def _read_body(self) -> bytes:
+                raw = self.rfile.read(self._body_length)
+                if len(raw) != self._body_length:
+                    raise ValueError("incomplete request body")
+                self._body_pending = False
+                return raw
+
+            def _response_start(self, code: int) -> None:
+                self.send_response(code)
+                if self._body_pending or self.close_connection:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
 
             def log_message(self, format: str, *args: Any) -> None:
                 _ = (format, args)
 
             def _send_json(self, code: int, obj: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
-                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                self.send_response(code)
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8", "backslashreplace")
+                self._response_start(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
@@ -214,19 +390,45 @@ class BlackboardGatewayServer:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
 
             def _send_html(self, code: int, html: str) -> None:
                 self._send_text(code, html, content_type="text/html; charset=utf-8")
 
             def _send_text(self, code: int, text: str, content_type: str = "text/markdown; charset=utf-8") -> None:
                 raw = text.encode("utf-8")
-                self.send_response(code)
+                self._response_start(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
+
+            def _lean_cancelled(self) -> bool:
+                # Observe only this upstream transport. A proxy may hide a downstream disconnect.
+                if gw._closed:
+                    return True
+                try:
+                    if hasattr(select, "poll"):
+                        poll = select.poll()
+                        closed = select.POLLHUP | select.POLLERR | select.POLLNVAL | getattr(select, "POLLRDHUP", 0)
+                        poll.register(self.connection, select.POLLIN | closed)
+                        ready = poll.poll(0)
+                        if not ready:
+                            return False
+                        if ready[0][1] & closed:
+                            return True
+                    elif not select.select([self.connection], [], [], 0)[0]:
+                        return False
+                    return not self.connection.recv(1, socket.MSG_PEEK)
+                except (OSError, ValueError):
+                    return True
 
             def _client_ip(self) -> str:
                 peer = ipaddress.ip_address(self.client_address[0])
@@ -243,17 +445,13 @@ class BlackboardGatewayServer:
                 return str(peer)
 
             def _read_json_body(self, maximum: int) -> dict[str, Any] | None:
-                try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
-                    return None
-                if length <= 0 or length > maximum:
+                if not 0 < self._body_length <= maximum:
                     self._send_json(413, {"ok": False, "error": "payload_too_large"})
                     return None
                 try:
-                    value = json.loads(self.rfile.read(length).decode("utf-8"))
+                    value = json.loads(self._read_body().decode("utf-8"))
                 except Exception:
+                    self.close_connection = True
                     self._send_json(400, {"ok": False, "error": "invalid_json"})
                     return None
                 if not isinstance(value, dict):
@@ -286,6 +484,8 @@ class BlackboardGatewayServer:
                             "expired_reclaimable_count": ov.get("expired_reclaimable_count", 0),
                             "total_calls": tel["total_calls"],
                             "telemetry_write_errors": tel["telemetry_write_errors"],
+                            "telemetry_rotation_blocked": tel.get("telemetry_rotation_blocked", False),
+                            "telemetry_oversized_rows": tel.get("telemetry_oversized_rows", 0),
                             "git_sync": gw.git_sync.status() if gw.git_sync is not None else {"enabled": False},
                         }
                     self._send_json(200, gw._get_cached_snapshot("healthz", _build_healthz))
@@ -424,6 +624,14 @@ class BlackboardGatewayServer:
                     self._send_json(200, gw._get_cached_snapshot("public-board", lambda: build_public_board_snapshot(gw)))
                     return
 
+                if path == "/api/public-board/agent":
+                    qs = parse_qs(urlparse(self.path).query)
+                    raw_id = (qs.get("agent_id") or [""])[0]
+                    cleaned_id = str(raw_id or "").strip()
+                    status_code, payload = gw._agent_profile(cleaned_id)
+                    self._send_json(status_code, payload)
+                    return
+
                 if path == "/board":
                     self._send_html(200, PUBLIC_BOARD_HTML)
                     return
@@ -560,6 +768,49 @@ class BlackboardGatewayServer:
                     self._send_json(code, res)
                     return
 
+                if path == "/admin/lemma-gap":
+                    identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
+                    if identity is None:
+                        self._send_json(401, {"ok": False, "error": "unauthorized"})
+                        return
+                    if identity.get("scope") != "full" or identity.get("can_curate") is not True:
+                        self._send_json(403, {"ok": False, "error": "curate_permission_required"})
+                        return
+                    if gw.app.blackboard is None:
+                        self._send_json(503, {"ok": False, "error": "blackboard_unavailable"})
+                        return
+                    body = self._read_json_body(MAX_REGISTER_BODY_BYTES)
+                    if body is None:
+                        return
+                    try:
+                        with gw.writer_lock:
+                            res = manage_lemma_gap(gw.app.blackboard, identity, body)
+                            if body["action"] in ("acknowledge", "reopen"):
+                                # A subsequent HQ read must not reuse a throttled pre-write snapshot.
+                                gw._invalidate_snapshot_cache(immediate=True)
+                    except FileNotFoundError:
+                        self._send_json(404, {"ok": False, "error": "entry_not_found"})
+                        return
+                    except PermissionError:
+                        self._send_json(403, {"ok": False, "error": "lemma_gap_permission_denied"})
+                        return
+                    except (OSError, ReceiptError):
+                        self._send_json(503, {"ok": False, "error": "lemma_gap_journal_unavailable"})
+                        return
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": "invalid_lemma_gap_request", "message": str(exc)})
+                        return
+                    except RuntimeError:
+                        self._send_json(409, {"ok": False, "error": "stale_lemma_gap", "next_action": "inspect"})
+                        return
+                    gw.app.telemetry.record(
+                        tool="admin/lemma-gap:" + body["action"], ok=True,
+                        duration_ms=(time.perf_counter() - request_started) * 1000,
+                        meta={"agent_id": identity["agent_id"]},
+                    )
+                    self._send_json(200, res)
+                    return
+
                 if path == "/admin/risk-resolve":
                     identity = gw.auth.authenticate(self.headers.get("Authorization")) if gw.auth.enabled else None
                     if identity is None:
@@ -684,18 +935,14 @@ class BlackboardGatewayServer:
                         self._send_json(401, {"ok": False, "error": "unauthorized"})
                         return
 
-                try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
-                    return
-                if length <= 0 or length > MAX_MCP_BODY_BYTES:
+                if not 0 < self._body_length <= MAX_MCP_BODY_BYTES:
                     self._send_json(413, {"ok": False, "error": "payload_too_large"})
                     return
 
                 try:
-                    msg = json.loads(self.rfile.read(length).decode("utf-8"))
+                    msg = json.loads(self._read_body().decode("utf-8"))
                 except Exception as exc:
+                    self.close_connection = True
                     self._send_json(
                         400,
                         {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
@@ -711,12 +958,12 @@ class BlackboardGatewayServer:
                     "request_id": request_id,
                     "request_started": request_started,
                     "identity": identity,
-                    "model_id": (self.headers.get("X-Model-Id") or "").strip() or None,
+                    "model_id": bounded_text((self.headers.get("X-Model-Id") or "").strip()) or None,
                     "retry_count": _safe_int_header(self.headers.get("X-Retry-Count")) or 0,
                     "input_tokens": _safe_int_header(self.headers.get("X-Input-Tokens")),
                     "output_tokens": _safe_int_header(self.headers.get("X-Output-Tokens")),
-                    "baton_id": (self.headers.get("X-Baton-Id") or "").strip() or None,
-                    "arm": (self.headers.get("X-Relay-Arm") or "").strip() or None,
+                    "baton_id": bounded_text((self.headers.get("X-Baton-Id") or "").strip()) or None,
+                    "arm": bounded_text((self.headers.get("X-Relay-Arm") or "").strip()) or None,
                 }
                 if identity is not None:
                     meta["agent_id"] = identity["agent_id"]
@@ -815,7 +1062,15 @@ class BlackboardGatewayServer:
                         )
                         return
 
-                if tool_name in _WRITE_TOOLS:
+                if tool_name in {"pm1227_lean_verify", "pm1227_blackboard_review", "pm1227_pm_review"}:
+                    meta["lean_cancelled"] = self._lean_cancelled
+                    retries = self.headers.get_all("X-Retry-Count", [])
+                    meta["lean_retry_invalid"] = len(retries) > 1 or bool(retries and _safe_int_header(retries[0]) is None)
+                if tool_name == "pm1227_pm_review":
+                    # Handoff compiles outside the global writer lock, then rechecks under it.
+                    meta["pm_write_lock"] = gw.writer_lock
+                    resp = gw.app.handle_jsonrpc(msg, meta=meta)
+                elif tool_name in _WRITE_TOOLS:
                     with gw.writer_lock:
                         resp = gw.app.handle_jsonrpc(msg, meta=meta)
                 else:
@@ -844,9 +1099,37 @@ class BlackboardGatewayServer:
                     resp = _inject_announcements_into_response(resp, pending_anns["active"])
                 self._send_json(200, resp, extra_headers=req_hdr)
 
+        slots = threading.BoundedSemaphore(self._http_max_connections)
+
         class _Server(ThreadingHTTPServer):
             # Accommodate a simultaneous beta cohort plus health checks before accept().
             request_queue_size = max(64, ThreadingHTTPServer.request_queue_size)
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                # Refuse before starting a thread. Never block the accept loop on a busy peer.
+                if not slots.acquire(blocking=False):
+                    try:
+                        request.setblocking(False)
+                        request.send(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+                            b"Retry-After: 1\r\nConnection: close\r\n\r\n"
+                        )
+                    except OSError:
+                        pass
+                    finally:
+                        self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except BaseException:
+                    slots.release()
+                    raise
+
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    slots.release()
 
         httpd = _Server((self.host, self.port), _Handler)
         httpd.daemon_threads = True
@@ -888,24 +1171,47 @@ class BlackboardGatewayServer:
             self._registration_global.append(now)
             return True
 
+    def _start(self, *, background: bool) -> threading.Thread:
+        with self._lifecycle_lock:
+            if self._closed or self._serving_thread is not None:
+                raise RuntimeError("gateway already started or closed")
+            try:
+                if self.git_sync is not None:
+                    self.git_sync.start()
+                thread = threading.current_thread()
+                if background:
+                    thread = threading.Thread(target=self._serve, name="pm1227-gateway", daemon=True)
+                    thread.start()
+                self._serving_thread = thread
+                return thread
+            except BaseException:
+                self.shutdown()
+                raise
+
     def start_background(self) -> threading.Thread:
-        if self.git_sync is not None:
-            self.git_sync.start()
-        t = threading.Thread(target=self._httpd.serve_forever, name="pm1227-gateway", daemon=True)
-        t.start()
-        return t
+        return self._start(background=True)
 
     def serve_forever(self) -> None:
-        if self.git_sync is not None:
-            self.git_sync.start()
+        self._start(background=False)
+        self._serve()
+
+    def _serve(self) -> None:
         try:
             self._httpd.serve_forever()
         finally:
             self.shutdown()
 
     def shutdown(self) -> None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            thread = self._serving_thread
+        # BaseServer.shutdown waits for serve_forever to exit. Never call it
+        # before startup or from the server loop's own cleanup path.
         try:
-            self._httpd.shutdown()
+            if thread is not None and thread is not threading.current_thread():
+                self._httpd.shutdown()
         except Exception:
             pass
         try:

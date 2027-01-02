@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ProofMesh-Bench-725 盲测候选侧 `bridge-v1` 格式与用量预检工具（仅标准库）。
+"""ProofMesh-Bench-LAMPAS 盲测候选侧 `bridge-v1` 格式与用量预检工具（仅标准库）。
 
 用途：
 - 在运行 `blind.py freeze` 之前，检查候选侧生成的 `responses.json` 是否存在

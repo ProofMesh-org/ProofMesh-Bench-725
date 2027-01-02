@@ -1,4 +1,4 @@
-//! Large-limit segmented sieve regression and benchmark evidence for #725 Slice 1.
+//! Large-limit segmented sieve regression and benchmark evidence for LAMPAS Slice 1.
 
 use pm_parity_lab::sieve::{Deadline, Tables, MAX_SUPPORTED_N};
 use std::time::Instant;

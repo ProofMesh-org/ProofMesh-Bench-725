@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -11,6 +12,36 @@ from _blackboard_common import (
     _format_iso, _is_bounty_expired, _lease_minutes, _max_lease_minutes, _parse_iso,
     _reap_expired_bounties, _requires_double_review, _resolve_model_tier, _safe_id, _task_type,
 )
+
+_PARTIAL_OR_NON_CLOSING_RE = re.compile(
+    r"(partial|部分结果|未达验收|悬赏仍开放|不结单|不结原单|不结甲|障碍稿|未完成|保留未决|未证|不抵|非.+全题结案)",
+    re.IGNORECASE,
+)
+
+
+def _is_partial_or_non_closing_delivery(doc: dict[str, Any], review_note: str = "") -> bool:
+    """判定已审通过的卡片是否属于障碍稿、部分结果或明确未结单的阶段交付。"""
+    if str(doc.get("delivery_kind") or "") == "barrier_report":
+        return True
+    if str(doc.get("category") or "") == "barriers":
+        return True
+    if doc.get("needs_hq_review") is True:
+        return True
+    text = f"{doc.get('title') or ''} {review_note or ''}"
+    return bool(_PARTIAL_OR_NON_CLOSING_RE.search(text))
+
+
+def _should_auto_complete_after_peer_promotion(
+    doc: dict[str, Any],
+    result_state: str,
+    review_note: str = "",
+) -> bool:
+    """仅对非部分/非障碍的 Lean 证书或可复用工具在独立审稿通过后直接自动结案。"""
+    if result_state not in ("reviewed", "verified"):
+        return False
+    if _is_partial_or_non_closing_delivery(doc, review_note):
+        return False
+    return str(doc.get("delivery_kind") or "") in ("formal_certificate", "reusable_tool") or result_state == "verified"
 
 
 class _BountyMixin:
@@ -55,6 +86,9 @@ class _BountyMixin:
                 if delivered_entry_id:
                     target["delivered_entry_id"] = delivered_entry_id
                 target["lease_expires_at"] = None
+                target.pop("awaiting_hq_acceptance", None)
+                target.pop("in_review_reason", None)
+                target.pop("in_review_draft_ids", None)
             else:
                 target["status"] = "open"
                 target["claimed_by"] = None
@@ -76,6 +110,7 @@ class _BountyMixin:
         reviewer_id: str,
         expected_generation: int | None,
         expected_revision: int | None = None,
+        in_review_reason: str = "awaiting_hq_acceptance",
     ) -> dict[str, Any] | None:
         """非 HQ 审稿晋级后（未传 bounty_action），将对应活跃悬赏自动转入 in_review 防超时重开。"""
         if expected_generation is None or int(expected_generation) <= 0:
@@ -102,6 +137,12 @@ class _BountyMixin:
             target["delivered_by"] = author_id or target.get("claimed_by")
             target["reviewed_by"] = reviewer_id
             target["awaiting_hq_acceptance"] = True
+            target["in_review_reason"] = str(in_review_reason or "awaiting_hq_acceptance")
+            cur_drafts = [str(d) for d in (target.get("in_review_draft_ids") or []) if str(d) != str(entry_id)]
+            if cur_drafts:
+                target["in_review_draft_ids"] = cur_drafts
+            else:
+                target.pop("in_review_draft_ids", None)
             target["lease_expires_at"] = None
             target["updated_at"] = now
             doc["updated_at"] = now
@@ -642,7 +683,7 @@ class _BountyMixin:
             note_line = f"\n- **本轮修剪备注**：{note.strip()}" if note.strip() else ""
 
             md = (
-                "# ProofMesh 725-1227 · 科研大黑板（置顶一页总览）\n\n"
+                "# LAMPAS · 科研大黑板（置顶一页总览）\n\n"
                 "> 只保留核心状态、活跃路线、悬赏缺口与死路墓碑；详情一律通过 GitHub 索引链接按需读取。\n\n"
                 f"- **独立知识大仓**：[{self.github_url}]({self.github_url})\n"
                 f"- **正式卡片数**：`{total_cards}`（待复核草稿：`{draft_cnt}`，状态分布：`{json.dumps(counts, ensure_ascii=False)}`）\n"

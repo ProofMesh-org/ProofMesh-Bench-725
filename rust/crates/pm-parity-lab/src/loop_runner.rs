@@ -1,4 +1,4 @@
-//! End-to-end failure-driven research loop (`pm-parity-lab run-loop`, #725 Slice 6).
+//! End-to-end failure-driven research loop (`pm-parity-lab run-loop`, LAMPAS Slice 6).
 
 use crate::dual_rep::{evaluate_dual_representations, DualRepEvaluation, DualRepFixture};
 use crate::harman_opt::{solve_harman_lp, HarmanSolution, Rational};

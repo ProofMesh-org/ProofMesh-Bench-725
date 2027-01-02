@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ProofMesh 725 独立监控探针（纯标准库，零第三方依赖）。
+"""LAMPAS 独立监控探针（纯标准库，零第三方依赖）。
 
 用法示例：
   python3 scripts/monitor_probe.py --base-url https://bb.example.org --once --check-join
@@ -114,7 +114,7 @@ def format_summary(rec: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ProofMesh 725 独立监控探针")
+    parser = argparse.ArgumentParser(description="LAMPAS 独立监控探针")
     parser.add_argument("--base-url", required=True, help="网关地址，如 https://bb.example.org")
     parser.add_argument("--once", action="store_true", help="仅探测一次后退出（critical 返回退出码 2）")
     parser.add_argument("--interval", type=float, default=300.0, help="周期扫描间隔秒数（默认 300s）")

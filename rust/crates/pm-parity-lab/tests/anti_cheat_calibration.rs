@@ -1,5 +1,5 @@
 //! Integration tests for the engine-v1.2 five-class anti-cheat calibration
-//! suite (#725 Round 5).
+//! suite (LAMPAS Round 5).
 //!
 //! The suite must detect all five adversarial fixtures (100% detection, 0%
 //! false pass).  The injected `+0.20` positive signal must be seen on all nine

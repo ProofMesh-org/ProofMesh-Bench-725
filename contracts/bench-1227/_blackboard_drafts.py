@@ -11,10 +11,11 @@ from typing import Any
 
 from _blackboard_common import (
     STANDARD_LEAN_AXIOMS, VALID_CATEGORIES, VALID_REVIEW_DECISIONS, _REVIEW_PLACEHOLDERS,
-    _atomic_write_json, _atomic_write_text, _cross_platform_lock, _format_iso, _is_bounty_expired,
+    _atomic_write_json, _cross_platform_lock, _format_iso, _is_bounty_expired,
     _is_core, _parse_iso, _requires_double_review, _review_gate, _review_placeholder,
     _safe_id, provisioned_family, validate_review_evidence,
 )
+from _hq_lemma_gap import alert_status
 from _model_catalog import resolve_catalog_model
 
 _CONDITIONALITY_VALUES = ("unconditional", "conditional", "finite_numeric", "counterexample", "refuted")
@@ -548,8 +549,7 @@ class _DraftMixin:
                         "under_review_by": doc.get("under_review_by") if lease_active else None,
                         "review_lease_expires_at": doc.get("review_lease_expires_at") if lease_active else None,
                         "core_route": _is_core(doc),
-                        "needs_hq_review": bool(doc.get("needs_hq_review")),
-                        "hq_reason": doc.get("hq_reason"),
+                        **alert_status(self, doc),
                         "path": rel,
                         "local_draft_only": True,
                         "read_via": "pm1227_blackboard_get_draft",
@@ -571,6 +571,7 @@ class _DraftMixin:
         doc = _strip_review_lock(json.loads(card_path.read_text(encoding="utf-8")))
         return {
             "ok": True,
+            "hq_alert_status": alert_status(self, doc),
             "entry_id": eid,
             "category": cat,
             "path": rel,
@@ -788,6 +789,7 @@ class _DraftMixin:
                     "ok": True,
                     "entry_id": eid,
                     "status": "promoted",
+                    "hq_alert_status": alert_status(self, card_doc),
                     "local_draft_only": False,
                     "category": cat,
                     "path": rel,
@@ -832,6 +834,7 @@ class _DraftMixin:
             "ok": True,
             "entry_id": eid,
             "status": "draft",
+            "hq_alert_status": alert_status(self, doc),
             "local_draft_only": True,
             "path": f"kb/v3/_drafts/{eid}.json",
             "draft": doc,
@@ -1085,8 +1088,6 @@ class _DraftMixin:
                                 f"无条件 verified 卡片禁止依赖非 verified/unconditional 上游：{rel_name} -> {target_id} "
                                 f"(trust={t_trust}, conditionality={t_cond})；请先声明 assumptions 或改用 reviewed"
                             )
-            if pending_lean_write is not None:
-                _atomic_write_text(pending_lean_write[0], pending_lean_write[1])
             final_doc = self._build_canonical_promoted_doc(
                 entry_id=eid,
                 category=cat,
@@ -1103,7 +1104,32 @@ class _DraftMixin:
             )
 
             out_rel = f"kb/v3/{cat}/{eid}.json"
-            _atomic_write_json(self.root / out_rel, final_doc)
+            if pending_lean_write is None:
+                _atomic_write_json(self.root / out_rel, final_doc)
+            else:
+                from _handoff_drafts import _atomic_write_bytes
+                from verifier import LeanAdmissionError, check_online_lean
+
+                source_path, source_text = pending_lean_write
+                source_bytes = source_text.encode("utf-8")
+                document = (json.dumps(final_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                check_online_lean()
+                try:
+                    existing = source_path.read_bytes()
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None and existing != source_bytes:
+                    raise FileExistsError(f"禁止覆盖已有 Lean 源码：{eid}")
+                if existing is None:
+                    _atomic_write_bytes(source_path, source_bytes, before_replace=check_online_lean)
+                try:
+                    check_online_lean()
+                    _atomic_write_bytes(self.root / out_rel, document, before_replace=check_online_lean)
+                except LeanAdmissionError:
+                    # The callback aborts before the document rename. Never delete an existing artifact.
+                    if existing is None and source_path.read_bytes() == source_bytes:
+                        source_path.unlink()
+                    raise
             draft_path.unlink()
 
             stale: list[str] = []
@@ -1157,8 +1183,7 @@ class _DraftMixin:
                         "appended_post_promotion": True,
                         "trust_state": str(f_doc.get("trust_state") or "reviewed"),
                         "verification_status": str(f_doc.get("verification_status") or "reviewed"),
-                        "needs_hq_review": bool(f_doc.get("needs_hq_review")),
-                        "hq_reason": f_doc.get("hq_reason"),
+                        **alert_status(self, f_doc),
                         "model_family": display_family,
                         "model_family_verified": family is not None,
                         "path": f_rel,
@@ -1203,6 +1228,8 @@ class _DraftMixin:
         # 阶段 2（锁外）：执行耗时 Lean 内核核验（及可选三路重放门禁），不阻塞并发 post_card / list_drafts / 其他复核。
         replay_res: dict[str, Any] | None = None
         if need_lean_outside_lock:
+            from verifier import check_online_lean
+
             assert isinstance(lean_source, str) and isinstance(lean_declaration, str)
             if require_irreplaceable and not (isinstance(removed_source, str) and removed_source.strip()):
                 raise ValueError("启用 require_irreplaceable 必须同时提供 removed_source")
@@ -1235,6 +1262,7 @@ class _DraftMixin:
                     )
             # 阶段 3（短锁）：复核草稿字节摘要未发生变化后原子提交晋级。
             with _cross_platform_lock(self._drafts_dir() / ".drafts.lock"):
+                check_online_lean()
                 if not draft_path.is_file():
                     raise RuntimeError(f"Lean 核验期间草稿已被处理或删除：{eid}")
                 cur_bytes = draft_path.read_bytes()
@@ -1243,6 +1271,7 @@ class _DraftMixin:
                 doc = json.loads(cur_bytes.decode("utf-8"))
                 pending, review_record, refute_targets = _prepare_and_gate(doc)
                 bounty_id = doc.get("bounty_id")
+                check_online_lean()
                 if pending:
                     doc["trust_state"] = "draft"
                     doc["verification_status"] = pending
@@ -1262,14 +1291,36 @@ class _DraftMixin:
                     delivered_entry_id=eid,
                 )
         elif bounty_id and not bounty_action and pending not in ("needs_second_review", "disputed") and result_state in ("reviewed", "verified"):
-            bounty_updated = self._mark_bounty_in_review_after_promotion(
-                str(bounty_id),
-                eid,
-                str(doc.get("author_id") or ""),
-                rid,
-                doc.get("claim_generation"),
-                expected_revision=doc.get("bounty_revision"),
+            from _blackboard_bounties import (
+                _is_partial_or_non_closing_delivery,
+                _should_auto_complete_after_peer_promotion,
             )
+            note_text = str(review_record.get("note") or "")
+            if _should_auto_complete_after_peer_promotion(doc, result_state, note_text):
+                bounty_updated = self._update_bounty_after_review(
+                    str(bounty_id),
+                    "complete",
+                    rid,
+                    doc.get("claim_generation"),
+                    doc.get("claim_status"),
+                    expected_revision=doc.get("bounty_revision"),
+                    delivered_entry_id=eid,
+                )
+            else:
+                reason = (
+                    "barrier_or_partial"
+                    if _is_partial_or_non_closing_delivery(doc, note_text)
+                    else "awaiting_hq_acceptance"
+                )
+                bounty_updated = self._mark_bounty_in_review_after_promotion(
+                    str(bounty_id),
+                    eid,
+                    str(doc.get("author_id") or ""),
+                    rid,
+                    doc.get("claim_generation"),
+                    expected_revision=doc.get("bounty_revision"),
+                    in_review_reason=reason,
+                )
 
         extra_read_hint = (
             {"read_via": "pm1227_blackboard_get_draft"}
@@ -1293,4 +1344,5 @@ class _DraftMixin:
             "lean_receipt": lean_receipt,
             "marked_stale_entries": marked_stale,
             "bounty_updated": bounty_updated,
+            "hq_alert_status": alert_status(self, doc),
         }

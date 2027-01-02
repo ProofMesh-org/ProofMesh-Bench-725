@@ -167,6 +167,7 @@ def _call_pm_tool(
         entry_id = args.get("entry_id")
         if args.get("sync_knowledge") and (not entry_id or app.kb_v3_root is None):
             raise ValueError("sync_knowledge requires entry_id and a configured KB")
+        writer = (meta or {}).get("pm_write_lock")
         if entry_id and app.kb_v3_root is not None and not pm.dry_run:
             # Never pass reviewer's lean_receipt through as verification evidence.
             out = review_pm_handoff(
@@ -176,11 +177,14 @@ def _call_pm_tool(
                 **review,
                 sync_knowledge=args.get("sync_knowledge", False),
                 lean_command=app.lean_command,
+                lean_guard=lambda: app.lean_slot(meta),
+                writer_lock=writer,
             )
             if args.get("refresh_atlas") and app.atlas_client is not None:
                 out["atlas_stats"] = app.atlas_client.refresh()
         else:
-            out = pm.review_delivery(**review)
+            with writer if writer is not None else nullcontext():
+                out = pm.review_delivery(**review)
         app.telemetry.record(
             tool=name,
             ok=True,
@@ -312,7 +316,7 @@ def _call_blackboard_tool(
     if name == "pm1227_blackboard_review":
         bb = app._require_blackboard()
         has_lean = args.get("lean_source") is not None or args.get("lean_declaration") is not None
-        with app._lean_semaphore if has_lean else nullcontext():
+        with app.lean_slot(meta) if has_lean else nullcontext():
             res = bb.review_draft(
                 str(args["entry_id"]),
                 str(args["reviewer_id"]),

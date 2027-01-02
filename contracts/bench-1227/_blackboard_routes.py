@@ -27,7 +27,10 @@ ROUTE_EXPLORE_MAX_SEATS_DEFAULT = 4
 ROUTE_EXPLORE_MIN_RATIONALE_LEN = 12
 
 
-def _max_route_explore_seats() -> int:
+def _max_route_explore_seats(route_id: str = "") -> int:
+    # The S24 main route has eight seats in total, independent of the default.
+    if route_id == "route-s24-even-rank-kernel":
+        return 8
     raw = os.environ.get("PM1227_ROUTE_EXPLORE_MAX_SEATS", "").strip()
     if raw:
         try:
@@ -123,7 +126,6 @@ class _RouteMixin:
         """读取 `blackboard/routes_board.json` 摘要、探索准入状态、活跃探索席位与待 HQ 复审预警列表。"""
         doc = self._load_routes_board()
         now_dt = self._now_utc()
-        max_seats = _max_route_explore_seats()
         items: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []
         my_active_route_id: str | None = None
@@ -154,7 +156,7 @@ class _RouteMixin:
                 "admitted_by": route.get("admitted_by") or ("hq" if admitted and route.get("origin") != "member_proposal" else None),
                 "independent_support_count": indep_sup,
                 "exploration_admission_threshold": ROUTE_EXPLORE_PEER_ADMIT_MIN_SUPPORT,
-                "max_explorers": max_seats,
+                "max_explorers": _max_route_explore_seats(str(route["route_id"])),
                 "active_explorers_count": len(active_exp),
                 "active_explorers": [dict(e) for e in active_exp],
                 "advisory_counts": counts,
@@ -427,7 +429,7 @@ class _RouteMixin:
             raise ValueError("sources_checked 必须为字符串数组")
         clean_sources = [s.strip()[:260] for s in (sources_checked or []) if s.strip()][:10]
 
-        max_seats = _max_route_explore_seats()
+        max_seats = _max_route_explore_seats(rid)
         lease_mins = _lease_minutes({"task_type": "explore"}, ttl_minutes)
         now_dt = self._now_utc()
         now_iso = _format_iso(now_dt)

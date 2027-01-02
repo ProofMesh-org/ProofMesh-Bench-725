@@ -24,10 +24,9 @@ import math
 import stat
 import os
 import sys
-import threading
 import time
 from collections import Counter, deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,7 +44,10 @@ from atlas_client import ResidentAtlasClient, query_atlas  # noqa: E402
 from blackboard import BlackboardStore, resolve_kb_repo_dir  # noqa: E402
 from extensions import ExtensionContext, ExtensionRegistry, resolve_extension_dirs  # noqa: E402
 from handoff import handoff_from_dict, review_pm_handoff  # noqa: E402
-from verifier import DEFAULT_LEAN_TIMEOUT_SECS, sanitize_lean_result, three_way_replay, verify_lean_source  # noqa: E402
+from verifier import (  # noqa: E402
+    DEFAULT_LEAN_TIMEOUT_SECS, LeanAdmissionError, _effective_timeout_bounds, check_online_lean, online_lean_budget,
+    sanitize_lean_result, three_way_replay, verify_lean_source,
+)
 
 from _mcp_specs import TOOL_SPECS, _CALIBRATION_SPECS
 from _mcp_telemetry import TelemetryLogger, _TelemetryStats
@@ -67,7 +69,7 @@ class Research1227App:
         blackboard: BlackboardStore | None = None,
         telemetry_path: str | Path | None = None,
         lean_command: list[str] | None = None,
-        lean_max_concurrency: int = 2,
+        lean_max_concurrency: int = 1,
         extension_registry: ExtensionRegistry | None = None,
         repo_root: str | Path | None = None,
     ) -> None:
@@ -78,8 +80,8 @@ class Research1227App:
         self.blackboard = blackboard
         self.telemetry = TelemetryLogger(Path(telemetry_path or "telemetry_calls.jsonl"))
         self.lean_command = lean_command
-        self.lean_max_concurrency = max(1, int(lean_max_concurrency))
-        self._lean_semaphore = threading.Semaphore(self.lean_max_concurrency)
+        # Keep the constructor compatible. Multiple apps cannot multiply the single process slot.
+        self.lean_max_concurrency = 1
         self.extension_ctx = ExtensionContext(
             repo_root=self.repo_root,
             kb_v3_root=self.kb_v3_root or (blackboard.root if blackboard else self.repo_root) / "kb" / "v3",
@@ -87,6 +89,35 @@ class Research1227App:
             atlas_client=self.atlas_client,
         )
         self.extension_registry = extension_registry or ExtensionRegistry()
+
+    @contextmanager
+    def lean_slot(self, meta: dict[str, Any] | None, requested: Any = None):
+        """Shared admission for explicit checks, board reviews and actual Host leaf checks."""
+        if os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}:
+            raise LeanAdmissionError("lean_verify_disabled")
+        meta = meta or {}
+        identity = meta.get("identity") or {}
+        allow_raw = os.environ.get("PM1227_LEAN_ALLOWLIST", "").strip()
+        allowed_ids = {x.strip() for x in allow_raw.split(",") if x.strip()}
+        cancelled = meta.get("lean_cancelled")
+        if cancelled is not None and (not allowed_ids or "*" in allowed_ids):
+            raise LeanAdmissionError("lean_verify_restricted")
+        if allow_raw and allow_raw != "*":
+            caller_id = str(identity.get("agent_id") or meta.get("agent_id") or "").strip()
+            if not identity.get("can_curate", False) and caller_id not in allowed_ids:
+                raise LeanAdmissionError("lean_verify_restricted")
+        if meta.get("retry_count") or meta.get("lean_retry_invalid"):
+            raise LeanAdmissionError("lean_retry_blocked")
+        default, ceiling = _effective_timeout_bounds()
+        if requested is None:
+            seconds = min(default, DEFAULT_LEAN_TIMEOUT_SECS)
+        elif (type(requested) not in (int, float) or requested <= 0
+              or (isinstance(requested, float) and not math.isfinite(requested))):
+            raise LeanAdmissionError("invalid_timeout")
+        else:
+            seconds = float(min(requested, ceiling, 600.0))
+        with online_lean_budget(seconds, cancelled):
+            yield seconds
 
     def _require_blackboard(self) -> BlackboardStore:
         if self.blackboard is None:
@@ -213,18 +244,7 @@ class Research1227App:
                 return result
 
             if name == "pm1227_lean_verify":
-                if os.environ.get("PM1227_DISABLE_LEAN_VERIFIED", "").strip().lower() in {"1", "true", "yes"}:
-                    res = {"ok": False, "status": "rejected", "reason": "lean_verify_disabled"}
-                    self.telemetry.record(
-                        tool=name,
-                        ok=False,
-                        duration_ms=(time.perf_counter() - t0) * 1000.0,
-                        error_category="lean_verify_disabled",
-                        meta=meta,
-                    )
-                    return _mcp_tool_result(res, is_error=True)
-                timeout_secs = float(args["timeout_secs"]) if args.get("timeout_secs") is not None else None
-                with self._lean_semaphore:
+                with self.lean_slot(meta, args.get("timeout_secs")) as timeout_secs:
                     if args.get("removed_source") is not None:
                         res = three_way_replay(
                             str(args["source"]),
@@ -243,6 +263,7 @@ class Research1227App:
                             timeout=timeout_secs,
                         )
                         ok = res["status"] == "kernel_checked"
+                    check_online_lean()
                 self.telemetry.record(
                     tool=name,
                     ok=ok,
@@ -304,6 +325,17 @@ class Research1227App:
                 is_error=True,
             )
 
+        except LeanAdmissionError as exc:
+            reason = str(exc)
+            self.telemetry.record(tool=name, ok=False, duration_ms=(time.perf_counter() - t0) * 1000,
+                                  error_category=reason, meta=meta)
+            failed = reason in {"timeout", "lean_disconnected", "lean_cleanup_unconfirmed", "lean_supervisor_unavailable"}
+            return _mcp_tool_result(
+                {"ok": False, "status": "unverified" if failed else "rejected", "reason": reason, "retryable": False,
+                 **({"verdict": "unverified"} if failed and args.get("removed_source") is not None else {}),
+                 "message": "请勿自动重试。请先确认上次核验状态、白名单权限和可用时段。"},
+                is_error=True,
+            )
         except pm_bridge.BridgeError as exc:
             self.telemetry.record(
                 tool=name,
@@ -438,7 +470,7 @@ def build_app_from_env() -> Research1227App:
         )
         for ext_dir in ext_dirs:
             ext_registry.load_dir(ext_dir, ext_ctx)
-    lean_max_concurrency = max(1, int(os.environ.get("PM1227_LEAN_MAX_CONCURRENCY", "2") or "2"))
+    lean_max_concurrency = max(1, int(os.environ.get("PM1227_LEAN_MAX_CONCURRENCY", "1") or "1"))
     return Research1227App(
         pm_client=pm_client,
         atlas_client=atlas_client,
