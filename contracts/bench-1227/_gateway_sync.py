@@ -6,9 +6,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from _blackboard_common import _cross_platform_lock
 from _gateway_protocol import _now_iso
@@ -179,24 +181,96 @@ class GitSyncWorker:
         except ValueError:
             return None
 
-    def _push_with_retry(self, current_sha: str | None) -> tuple[bool, str | None, int, str | None]:
-        """执行推送（冲突时在 writer_lock 下自动 rebase 重试一次），返回 (ok, sha, ahead, error)。"""
-        push = self._run_git("push", "origin", self.branch, timeout=60.0)
-        if push.returncode != 0:
-            with self.writer_lock:
-                pull = self._run_git("pull", "--rebase", "--autostash", "origin", self.branch, timeout=60.0)
-            if pull.returncode == 0:
-                push = self._run_git("push", "origin", self.branch, timeout=60.0)
-        head = self._run_git("rev-parse", "HEAD")
-        sha = head.stdout.strip() if head.returncode == 0 else current_sha
-        if push.returncode != 0:
-            err = _sanitize_error((push.stderr or push.stdout).strip())
-            ahead = self._remote_ahead_count()
-            return False, sha, (ahead if ahead is not None else 1), f"git_push_failed:{err}"
-        ahead = self._remote_ahead_count()
-        if ahead is not None and ahead > 0:
-            return False, sha, ahead, f"git_push_incomplete:ahead={ahead}"
-        return True, sha, 0, None
+    @contextmanager
+    def _write_locks(self) -> Iterator[None]:
+        # review_draft and CLI writers can bypass writer_lock. curate_digest
+        # nests the bounty lock and continues writing the board after releasing it.
+        with (
+            self.writer_lock,
+            _cross_platform_lock(self.repo_dir / "kb" / "v3" / "_drafts" / ".drafts.lock"),
+            _cross_platform_lock(self.repo_dir / "blackboard" / ".curate.lock"),
+            _cross_platform_lock(self.repo_dir / "blackboard" / ".bounties.lock"),
+            _cross_platform_lock(self.repo_dir / "blackboard" / ".routes.lock"),
+        ):
+            yield
+
+    def _operation_error(self) -> str | None:
+        # Linked worktrees have their own Git operation state.
+        git_dir = self._run_git("rev-parse", "--absolute-git-dir")
+        if git_dir.returncode != 0:
+            raise RuntimeError(f"git_dir_unavailable:{git_dir.stderr.strip()}")
+        root = Path(git_dir.stdout.rstrip("\n"))
+        if any((root / name).exists() for name in ("rebase-merge", "rebase-apply")):
+            return "git_rebase_in_progress"
+        for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            if (root / name).exists():
+                return f"git_{name[:-5].lower()}_in_progress"
+        unmerged = self._run_git("ls-files", "--unmerged")
+        if unmerged.returncode:
+            return f"git_ls_files_failed:{unmerged.stderr.strip()}"
+        return "git_unmerged_paths" if unmerged.stdout else None
+
+    def _tracked_dirty_paths(self) -> tuple[set[str], str | None]:
+        status = self._run_git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=no")
+        if status.returncode:
+            return set(), f"git_status_failed:{status.stderr.strip()}"
+        return {row[3:] for row in status.stdout.split("\0") if row}, None
+
+    def _retry_locked(self) -> str | None:
+        # Even a clean checkout can contain ignored files or receive manual
+        # edits. Keep every intermediate rebase state in a disposable worktree.
+        before, error = self._tracked_dirty_paths()
+        if error:
+            return error
+        original = self._run_git("rev-parse", "HEAD")
+        if original.returncode:
+            return f"git_head_failed:{original.stderr.strip()}"
+        with tempfile.TemporaryDirectory(prefix="blackboard-sync-") as tmp:
+            tree = str(Path(tmp) / "retry")
+            add = self._run_git("worktree", "add", "--detach", tree, original.stdout.strip())
+            if add.returncode:
+                return f"git_worktree_failed:{add.stderr.strip()}"
+            try:
+                try:
+                    rebase = self._run_git("-C", tree, "rebase", "--no-autostash", "--no-update-refs",
+                                           f"origin/{self.branch}", timeout=60.0)
+                except subprocess.TimeoutExpired:
+                    return "git_push_failed:rebase_failed:timeout"
+                if rebase.returncode:
+                    unmerged = self._run_git("-C", tree, "ls-files", "--unmerged")
+                    reason = "rebase_aborted" if unmerged.stdout else "rebase_failed"
+                    return f"git_push_failed:{reason}:{(rebase.stderr or rebase.stdout).strip()}"
+                head = self._run_git("-C", tree, "rev-parse", "HEAD")
+                if head.returncode:
+                    return f"git_head_failed:{head.stderr.strip()}"
+                delta = self._run_git("diff", "--name-only", "--no-renames", "-z",
+                                      original.stdout.strip(), head.stdout.strip(), "--")
+                if delta.returncode:
+                    return f"git_diff_failed:{delta.stderr.strip()}"
+                branch = self._run_git("symbolic-ref", "--short", "HEAD")
+                current = self._run_git("rev-parse", "HEAD")
+                if branch.returncode or branch.stdout.strip() != self.branch or current.stdout != original.stdout:
+                    return "git_branch_changed"
+                error = self._operation_error()
+                if error:
+                    return error
+                # Checkout can silently recreate a manually deleted file.
+                # Recheck after rebase, immediately before applying its result.
+                local, error = self._tracked_dirty_paths()
+                if error:
+                    return error
+                overlap = local.intersection(delta.stdout.split("\0"))
+                if overlap:
+                    return "git_push_failed:local_changes_overlap:" + ", ".join(sorted(overlap))
+                if local != before:
+                    return "git_push_failed:dirty_paths_changed:" + ", ".join(sorted(local ^ before))
+                checkout = self._run_git("checkout", "--no-overwrite-ignore", "-B", self.branch, head.stdout.strip())
+                if checkout.returncode:
+                    return f"git_push_failed:local_changes:{checkout.stderr.strip()}"
+            finally:
+                # Discard only our temporary tree, including any unmerged index.
+                self._run_git("worktree", "remove", "--force", tree)
+        return None
 
     def _run_validators(self) -> str | None:
         """提交前执行 validate_kb.py 与 audit_corpus.py 双闸门校验。"""
@@ -232,103 +306,112 @@ class GitSyncWorker:
         return None
 
     def _check_staged_whitelist(self) -> str | None:
-        diff = self._run_git("-c", "core.quotepath=false", "diff", "--cached", "--name-only")
+        diff = self._run_git("diff", "--cached", "--no-renames", "--name-only", "-z")
         if diff.returncode != 0:
             return f"git_diff_cached_failed:{diff.stderr.strip()}"
-        for line in diff.stdout.splitlines():
-            rel = line.strip()
+        for rel in diff.stdout.split("\0"):
             if rel and is_forbidden_sync_path(rel):
-                self._run_git("reset")
+                # Unstage only if the worktree still holds the staged version.
+                same = self._run_git("--literal-pathspecs", "diff", "--quiet", "--", rel)
+                if same.returncode == 0:
+                    self._run_git("--literal-pathspecs", "reset", "--", rel)
                 return f"forbidden_staged_path:{rel}"
         return None
 
+    def _commit_locked(self, changes: list[str]) -> tuple[str | None, str | None]:
+        error = self._check_staged_whitelist()
+        if error:
+            return None, error
+        specs, add_specs = [], []
+        for row in changes:
+            path = row[3:]
+            spec = f":(literal){path}"
+            specs.append(spec)
+            # A staged deletion (including the old side of git mv) is already
+            # absent from the index. Commit it, but only add it if recreated.
+            if row[0] != "D" or os.path.lexists(self.repo_dir / path):
+                add_specs.append(spec)
+        if add_specs:
+            add = self._run_git("add", "--", *add_specs)
+            if add.returncode:
+                return None, f"git_add_failed:{add.stderr.strip()}"
+        error = self._check_staged_whitelist()
+        if error:
+            return None, error
+        # Keep unrelated pre-staged edits in the index and out of the commit.
+        commit = self._run_git("commit", "--only", "-m", self.commit_message, "--", *specs)
+        if commit.returncode:
+            msg = (commit.stderr or commit.stdout).strip()
+            return None, None if "nothing to commit" in msg.lower() else f"git_commit_failed:{msg}"
+        head = self._run_git("rev-parse", "HEAD")
+        if head.returncode:
+            return None, f"git_head_failed:{head.stderr.strip()}"
+        return head.stdout.strip(), None
+
+    def _sync_local(self, *, retry: bool = False) -> tuple[str | None, str | None]:
+        # Re-scan after validation, including files created during push/fetch.
+        validated = False
+        while True:
+            with self._write_locks():
+                error = self._operation_error()
+                if error:
+                    return None, error
+                status = self._run_git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
+                                       "--", *self.SYNC_PATHS, *_EXCLUDED_PATHSPECS)
+                if status.returncode:
+                    return None, f"git_status_failed:{status.stderr.strip()}"
+                changes = [row for row in status.stdout.split("\0") if row]
+                if not changes or validated:
+                    sha, error = self._commit_locked(changes) if changes else (None, None)
+                    if retry and not error:
+                        error = self._retry_locked()
+                    return sha, error
+            error = self._run_validators()
+            if error:
+                return None, error
+            validated = True
+
     def sync_once(self) -> dict[str, Any]:
-        """最小锁粒度同步：锁内仅做状态快照与 git add/commit，校验与网络推送在锁外执行。"""
-        with self.writer_lock:
-            if not (self.repo_dir / ".git").exists():
-                self._set_result(error="kb_repo_not_git_checkout", dirty=False)
-                return self.status()
-
-            existing = [p for p in self.SYNC_PATHS if (self.repo_dir / p).exists()]
-            pathspecs = [*existing, *_EXCLUDED_PATHSPECS] if existing else []
-
-            has_changes = False
-            if existing:
-                st = self._run_git("-c", "core.quotepath=false", "status", "--porcelain", "--", *pathspecs)
-                if st.returncode != 0:
-                    self._set_result(error=f"git_status_failed:{st.stderr.strip()}", dirty=True)
-                    return self.status()
-                has_changes = bool(st.stdout.strip())
-
-        if not has_changes:
-            if self.auto_push:
-                ahead = self._remote_ahead_count()
-                if ahead is not None and ahead > 0:
-                    head = self._run_git("rev-parse", "HEAD")
-                    sha = head.stdout.strip() if head.returncode == 0 else None
-                    ok, new_sha, rem_ahead, err = self._push_with_retry(sha)
-                    self._set_result(
-                        pushed_commit=(new_sha if ok else None),
-                        remote_ahead=rem_ahead,
-                        error=err,
-                        dirty=not ok,
-                    )
-                    return self.status()
-            self._set_result(remote_ahead=0, error=None, dirty=False)
+        """本地提交与变基共用写锁；校验、推送与抓取均在锁外。"""
+        if not (self.repo_dir / ".git").exists():
+            self._set_result(error="kb_repo_not_git_checkout", dirty=False)
             return self.status()
 
-        # 慢校验（validate_kb.py / audit_corpus.py）在 writer_lock 外执行，避免阻塞普通黑板写入。
-        val_err = self._run_validators()
-        if val_err is not None:
-            self._set_result(error=val_err, dirty=True)
-            return self.status()
-
-        with (
-            self.writer_lock,
-            _cross_platform_lock(self.repo_dir / "kb" / "v3" / "_drafts" / ".drafts.lock"),
-            _cross_platform_lock(self.repo_dir / "blackboard" / ".bounties.lock"),
-        ):
-            # 清理历史残留暂存，防止夹带禁止路径被一并提交。
-            staged_err = self._check_staged_whitelist()
-            if staged_err is not None:
-                self._set_result(error=staged_err, dirty=True)
-                return self.status()
-
-            add = self._run_git("add", "--", *pathspecs)
-            if add.returncode != 0:
-                self._set_result(error=f"git_add_failed:{add.stderr.strip()}", dirty=True)
-                return self.status()
-
-            staged_err = self._check_staged_whitelist()
-            if staged_err is not None:
-                self._set_result(error=staged_err, dirty=True)
-                return self.status()
-
-            commit = self._run_git("commit", "-m", self.commit_message)
-            if commit.returncode != 0:
-                msg = (commit.stderr or commit.stdout).strip()
-                if "nothing to commit" not in msg.lower():
-                    self._set_result(error=f"git_commit_failed:{msg}", dirty=True)
-                    return self.status()
-                sha = None
-            else:
-                head = self._run_git("rev-parse", "HEAD")
-                sha = head.stdout.strip() if head.returncode == 0 else None
-
-        # 网络推送在 writer_lock 外执行，防止远端抖动拖慢所有 /mcp 写入。
-        if self.auto_push:
-            ok, new_sha, rem_ahead, err = self._push_with_retry(sha)
-            self._set_result(
-                commit=sha,
-                pushed_commit=(new_sha if ok else None),
-                remote_ahead=rem_ahead,
-                error=err,
-                dirty=not ok,
-            )
+        sha, error = self._sync_local()
+        if error:
+            self._set_result(error=error, dirty=True)
             return self.status()
 
         ahead = self._remote_ahead_count()
-        self._set_result(commit=sha, remote_ahead=(ahead if ahead is not None else 0), error=None, dirty=False)
+        if not self.auto_push or not (sha or ahead):
+            self._set_result(commit=sha, remote_ahead=ahead or 0)
+            return self.status()
+
+        push = self._run_git("push", "origin", self.branch, timeout=60.0)
+        if push.returncode:
+            fetch = self._run_git("fetch", "origin", self.branch, timeout=60.0)
+            if fetch.returncode:
+                error = f"git_push_failed:fetch_failed:{(fetch.stderr or fetch.stdout).strip()}"
+            else:
+                extra, error = self._sync_local(retry=True)
+                sha = extra or sha
+                if not error:
+                    push = self._run_git("push", "origin", self.branch, timeout=60.0)
+            if not error and push.returncode:
+                error = f"git_push_failed:{(push.stderr or push.stdout).strip()}"
+
+        ahead = self._remote_ahead_count()
+        if not error and ahead:
+            error = f"git_push_incomplete:ahead={ahead}"
+        head = self._run_git("rev-parse", "HEAD")
+        pushed = head.stdout.strip() if head.returncode == 0 else sha
+        self._set_result(
+            commit=sha,
+            pushed_commit=None if error else pushed,
+            remote_ahead=ahead if ahead is not None else int(bool(error)),
+            error=error,
+            dirty=bool(error),
+        )
         return self.status()
 
     def _loop(self) -> None:
