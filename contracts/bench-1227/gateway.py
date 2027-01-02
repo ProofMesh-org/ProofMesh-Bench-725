@@ -118,6 +118,10 @@ class _HeaderReader:
         return line
 
 
+# Budget until serialized MCP dispatch, never a timeout on an in-flight mutation.
+_WRITE_ADMISSION_SECS = 20.0
+
+
 def _http_limits() -> tuple[float, int]:
     try:
         idle = float(os.environ.get("PM1227_HTTP_IDLE_TIMEOUT_SECS", "30"))
@@ -410,6 +414,24 @@ class BlackboardGatewayServer:
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     self.close_connection = True
 
+            def _dispatch_locked_write(
+                self, msg: dict[str, Any], meta: dict[str, Any], deadline: float,
+            ) -> tuple[dict[str, Any] | None, str | None]:
+                lock = gw.writer_lock
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not lock.acquire(timeout=remaining):
+                    return None, "lock_busy"
+                try:
+                    # Same best-effort upstream transport probe as Lean. Recheck the
+                    # clock after acquisition: the waiting thread can wake up late.
+                    if self._lean_cancelled():
+                        return None, "client_disconnected"
+                    if time.monotonic() >= deadline:
+                        return None, "lock_busy"
+                    return gw.app.handle_jsonrpc(msg, meta=meta), None
+                finally:
+                    lock.release()
+
             def _lean_cancelled(self) -> bool:
                 # Observe only this upstream transport. A proxy may hide a downstream disconnect.
                 if gw._closed:
@@ -644,6 +666,7 @@ class BlackboardGatewayServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 request_started = time.perf_counter()
+                write_deadline = time.monotonic() + _WRITE_ADMISSION_SECS
                 path = urlparse(self.path).path
                 if path == "/register":
                     if gw.registration_passkey is None or gw.auth.token_file is None:
@@ -1071,8 +1094,32 @@ class BlackboardGatewayServer:
                     meta["pm_write_lock"] = gw.writer_lock
                     resp = gw.app.handle_jsonrpc(msg, meta=meta)
                 elif tool_name in _WRITE_TOOLS:
-                    with gw.writer_lock:
-                        resp = gw.app.handle_jsonrpc(msg, meta=meta)
+                    resp, refusal = self._dispatch_locked_write(msg, meta, write_deadline)
+                    if refusal is not None:
+                        self.close_connection = True
+                        gw.app.telemetry.record(
+                            tool=tool_name, ok=False, error_category=refusal, meta=meta,
+                            duration_ms=(time.perf_counter() - request_started) * 1000,
+                        )
+                        if refusal == "client_disconnected":
+                            return
+                        req_hdr["Retry-After"] = "1"
+                        if "id" not in msg:  # No JSON-RPC response to a notification.
+                            self._response_start(503)
+                            self.send_header("Content-Length", "0")
+                            for key, value in req_hdr.items():
+                                self.send_header(key, value)
+                            self.end_headers()
+                            return
+                        self._send_json(
+                            503,
+                            {"jsonrpc": "2.0", "id": msg["id"], "error": {
+                                "code": -32001, "message": refusal,
+                                "data": {"request_id": request_id, "dispatched": False},
+                            }},
+                            extra_headers=req_hdr,
+                        )
+                        return
                 else:
                     resp = gw.app.handle_jsonrpc(msg, meta=meta)
                 if tool_name in _SYNC_TRIGGER_TOOLS and resp is not None:
