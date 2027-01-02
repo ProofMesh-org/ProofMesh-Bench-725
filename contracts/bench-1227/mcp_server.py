@@ -52,9 +52,23 @@ from verifier import (  # noqa: E402
 from _mcp_specs import TOOL_SPECS, _CALIBRATION_SPECS
 from _mcp_telemetry import TelemetryLogger, _TelemetryStats
 from _mcp_tools import _call_blackboard_tool, _call_pm_tool, _mcp_tool_result
+from _public_errors import (  # noqa: E402
+    describe_exception, errno_name, log_server_error, new_trace_id, public_error, redact_paths, system_error,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "proofmesh-research-1227", "version": "3.0.0"}
+
+
+
+def _scrub_failed_result(res: Any) -> Any:
+    """Strip server paths from error text that pm-atlas returns (e.g. corrupt_kb_json: <path>)."""
+    if isinstance(res, dict) and not res.get("ok", True):
+        res = dict(res)
+        for key in ("error", "message", "detail", "stderr"):
+            if isinstance(res.get(key), str):
+                res[key] = redact_paths(res[key])
+    return res
 
 
 class Research1227App:
@@ -225,7 +239,7 @@ class Research1227App:
                     extra=query_details,
                     meta=meta,
                 )
-                return _mcp_tool_result(res, is_error=not ok)
+                return _mcp_tool_result(_scrub_failed_result(res), is_error=not ok)
 
             if name == "pm1227_atlas_refresh":
                 res = self._require_atlas().refresh()
@@ -237,7 +251,7 @@ class Research1227App:
                     error_category="none" if ok else "atlas_error",
                     meta=meta,
                 )
-                return _mcp_tool_result(res, is_error=not ok)
+                return _mcp_tool_result(_scrub_failed_result(res), is_error=not ok)
 
             result = _call_pm_tool(self, name, args, t0, meta)
             if result is not None:
@@ -343,30 +357,38 @@ class Research1227App:
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 error_category=exc.error_code or "bridge_error",
                 retrieval_status=retrieval_status,
-                error_message=str(exc),
+                error_message=describe_exception(exc),
                 extra=query_details,
                 meta=meta,
             )
+            net_err = system_error(exc)
+            if net_err is not None:
+                # Network/OS failure talking to the PM service: fixed text, detail stays server-side.
+                message = f"上游 PM 服务网络错误（{errno_name(net_err) or type(net_err).__name__}）。"
+            else:
+                message = redact_paths(str(exc))
             return _mcp_tool_result(
-                {"ok": False, "error": exc.error_code or "bridge_error", "message": str(exc)},
+                {"ok": False, "error": exc.error_code or "bridge_error", "message": message},
                 is_error=True,
             )
         except Exception as exc:
             err_cat = type(exc).__name__
+            # The gateway request id doubles as the trace id; stdio calls get a fresh one.
+            trace_id = (meta or {}).get("request_id") or new_trace_id()
+            if system_error(exc) is not None:
+                log_server_error(trace_id, f"tool:{name}", exc)
             self.telemetry.record(
                 tool=name,
                 ok=False,
                 duration_ms=(time.perf_counter() - t0) * 1000.0,
                 error_category=err_cat,
                 retrieval_status=retrieval_status,
-                error_message=str(exc),
+                error_message=describe_exception(exc),
                 extra=query_details,
-                meta=meta,
+                meta={**(meta or {}), "request_id": trace_id},
             )
-            return _mcp_tool_result(
-                {"ok": False, "error": err_cat, "message": str(exc)},
-                is_error=True,
-            )
+            # Full text stays server-side (telemetry, stderr); clients never see server paths.
+            return _mcp_tool_result(public_error(exc, trace_id=trace_id), is_error=True)
 
     def handle_jsonrpc(
         self,
