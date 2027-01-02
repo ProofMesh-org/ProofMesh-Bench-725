@@ -211,7 +211,7 @@ fn verify_experiment_c_report(raw: &Json, full_scale: bool) {
         "C_large_scale_cegis_parity_sieve"
     );
     assert_eq!(string(raw, "engine_version"), "1.2.1");
-    assert_eq!(string(raw, "seed"), "LAMPAS");
+    assert_eq!(string(raw, "seed"), "725");
     assert_eq!(string(raw, "status"), "complete");
     assert!(!boolean(raw, "calibration_mode"));
     assert_eq!(string(raw, "engine_source_sha256").len(), 64);
@@ -610,7 +610,7 @@ fn verify_experiment_c_report(raw: &Json, full_scale: bool) {
     assert_eq!(
         positive.len(),
         0,
-        "seed LAMPAS must be reported honestly as a negative sweep"
+        "seed 725 must be reported honestly as a negative sweep"
     );
     // The parity-blind decoy clears its numeric rows but is never positive.
     let decoy = top_k
@@ -726,7 +726,7 @@ fn sample_lists_match_the_v12_experiment_c_specification() {
     }
     assert!(EXPERIMENT_C_LARGE_N.is_multiple_of(2));
     assert_eq!(EXPERIMENT_C_LARGE_N % 6, 2);
-    let config = ExperimentCConfig::full(LAMPAS);
+    let config = ExperimentCConfig::full(725);
     assert_eq!(config.search_n, EXPERIMENT_C_SEARCH_N.to_vec());
     assert_eq!(config.holdout_n, EXPERIMENT_C_HOLDOUT_N.to_vec());
     assert_eq!(config.large_n, Some(EXPERIMENT_C_LARGE_N));
@@ -763,7 +763,7 @@ fn full_experiment_c_cli_run_writes_honest_artifacts() {
             "--prefix",
             "experiment_c",
             "--seed",
-            "LAMPAS",
+            "725",
             "--timeout-secs",
             "600",
         ])
@@ -825,7 +825,7 @@ fn full_experiment_c_cli_run_writes_honest_artifacts() {
 
     // ---- local (no large scale) artifact round trip ----
     let cheap = ExperimentCConfig {
-        seed: LAMPAS,
+        seed: 725,
         search_n: EXPERIMENT_C_SEARCH_N.to_vec(),
         holdout_n: vec![400_000, 400_002, 400_004, 500_000, 500_002, 500_004],
         large_n: None,
@@ -851,7 +851,7 @@ fn full_experiment_c_cli_run_writes_honest_artifacts() {
 #[test]
 fn same_seed_canonical_sha_is_deterministic() {
     let config = ExperimentCConfig {
-        seed: LAMPAS,
+        seed: 725,
         search_n: EXPERIMENT_C_SEARCH_N.to_vec(),
         holdout_n: vec![400_000, 400_002, 400_004, 500_000, 500_002, 500_004],
         large_n: None,

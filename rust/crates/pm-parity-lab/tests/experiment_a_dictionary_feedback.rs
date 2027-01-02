@@ -11,7 +11,7 @@ use pm_parity_lab::operator_grammar::expand_dictionary_from_separator;
 use pm_parity_lab::symbolic_dict::{DictTerm, TermKind};
 
 const BUDGET: usize = 2;
-const SEED: u64 = LAMPAS;
+const SEED: u64 = 725;
 
 fn requirements_tail_first() -> Vec<DictionaryRequirement> {
     vec![

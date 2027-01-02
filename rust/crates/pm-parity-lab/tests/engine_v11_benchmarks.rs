@@ -48,15 +48,15 @@ fn run_cli(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn v11_four_benchmarks_pass_and_canonical_core_is_deterministic() {
-    let first = run_v11_benchmarks(LAMPAS).expect("first benchmark run");
-    let second = run_v11_benchmarks(LAMPAS).expect("second benchmark run");
+    let first = run_v11_benchmarks(725).expect("first benchmark run");
+    let second = run_v11_benchmarks(725).expect("second benchmark run");
     assert_eq!(first.canonical_text, second.canonical_text);
     assert_eq!(first.canonical_sha256, second.canonical_sha256);
     assert_eq!(
         first.canonical_sha256,
         sha256_hex(first.canonical_text.as_bytes())
     );
-    assert_eq!(first.seed, LAMPAS);
+    assert_eq!(first.seed, 725);
     assert_eq!(first.benchmarks_passed, BENCHMARK_COUNT);
     assert!(first.all_passed);
     assert_eq!(first.benchmarks_passed, 4);
@@ -70,7 +70,7 @@ fn v11_four_benchmarks_pass_and_canonical_core_is_deterministic() {
         canonical.get("engine_version").and_then(Json::as_str),
         Some("1.1.0")
     );
-    assert_eq!(canonical.get("seed").and_then(Json::as_str), Some("LAMPAS"));
+    assert_eq!(canonical.get("seed").and_then(Json::as_str), Some("725"));
     let benchmarks = canonical
         .get("benchmarks")
         .and_then(Json::as_array)
@@ -529,7 +529,7 @@ fn v11_cli_writes_artifacts_repeats_canonical_hash_and_rejects_bad_flags() {
     let output_a = run_cli(&[
         "run-v11-benchmarks",
         "--seed",
-        "LAMPAS",
+        "725",
         "--out-dir",
         temp_a.path().to_str().unwrap(),
     ]);
@@ -541,7 +541,7 @@ fn v11_cli_writes_artifacts_repeats_canonical_hash_and_rejects_bad_flags() {
     let output_b = run_cli(&[
         "run-v11-benchmarks",
         "--seed",
-        "LAMPAS",
+        "725",
         "--out-dir",
         temp_b.path().to_str().unwrap(),
     ]);
@@ -621,12 +621,12 @@ fn v11_cli_writes_artifacts_repeats_canonical_hash_and_rejects_bad_flags() {
         temp_a.path().to_str().unwrap(),
     ]);
     assert!(!missing_seed.status.success());
-    let missing_out_dir = run_cli(&["run-v11-benchmarks", "--seed", "LAMPAS"]);
+    let missing_out_dir = run_cli(&["run-v11-benchmarks", "--seed", "725"]);
     assert!(!missing_out_dir.status.success());
     let unknown_flag = run_cli(&[
         "run-v11-benchmarks",
         "--seed",
-        "LAMPAS",
+        "725",
         "--out-dir",
         temp_a.path().to_str().unwrap(),
         "--bogus",

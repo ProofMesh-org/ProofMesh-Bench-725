@@ -1907,7 +1907,7 @@ mod tests {
 
     #[test]
     fn cegis_high_priority_audit_enumerates_all_fifteen_pairings_and_r2_blocks() {
-        let report = crate::cegis_v12::run_cegis_v12(LAMPAS).unwrap();
+        let report = crate::cegis_v12::run_cegis_v12(725).unwrap();
         let limit = 4.min(report.high_priority_candidates.len());
         let audits = evaluate_cegis_high_priority(&report, limit).unwrap();
         assert_eq!(audits.len(), limit);
@@ -2073,7 +2073,7 @@ mod tests {
 
     #[test]
     fn non_barrier_breaking_candidates_are_rejected_by_the_high_priority_audit() {
-        let report = crate::cegis_v12::run_cegis_v12(LAMPAS).unwrap();
+        let report = crate::cegis_v12::run_cegis_v12(725).unwrap();
         let mut candidate = report.high_priority_candidates[0].clone();
         candidate.dot_with_separator = crate::harman_opt::Rational::ZERO;
         assert!(HighPriorityCandidate::from_cegis(&candidate, 1).is_err());

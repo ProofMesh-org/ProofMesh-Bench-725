@@ -818,7 +818,7 @@ fn run_v11_benchmarks_cli(args: &[String]) -> LabResult<()> {
 fn run_experiment_c_cli(args: &[String]) -> LabResult<()> {
     let mut out_dir: Option<PathBuf> = None;
     let mut prefix = "experiment_c".to_string();
-    let mut seed: u64 = LAMPAS;
+    let mut seed: u64 = 725;
     let mut timeout_secs: u64 = 600;
     let mut top_k: usize = EXPERIMENT_C_TOP_K;
     let mut large_n: Option<u32> = Some(EXPERIMENT_C_LARGE_N);

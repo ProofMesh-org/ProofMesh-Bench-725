@@ -1470,9 +1470,9 @@ mod tests {
 
     #[test]
     fn cegis_loop_breaks_the_obstruction_and_reports_every_generation() {
-        let report = run_cegis_v12(LAMPAS).unwrap();
+        let report = run_cegis_v12(725).unwrap();
         assert_eq!(report.engine_version, ENGINE_VERSION);
-        assert_eq!(report.seed, LAMPAS);
+        assert_eq!(report.seed, 725);
         assert_eq!(report.generations_requested, DEFAULT_GENERATIONS);
         assert_eq!(report.generations_completed, DEFAULT_GENERATIONS);
         assert_eq!(report.grid_operators, 333);
@@ -1563,8 +1563,8 @@ mod tests {
 
     #[test]
     fn same_seed_is_deterministic_and_seed_moves_the_batches() {
-        let first = run_cegis_v12(LAMPAS).unwrap();
-        let second = run_cegis_v12(LAMPAS).unwrap();
+        let first = run_cegis_v12(725).unwrap();
+        let second = run_cegis_v12(725).unwrap();
         assert_eq!(first.to_json(), second.to_json());
         let other = run_cegis_v12(726).unwrap();
         assert_eq!(other.total_generated, first.total_generated);
@@ -1600,9 +1600,9 @@ mod tests {
 
     #[test]
     fn budget_and_generation_bounds_fail_closed() {
-        assert!(run_cegis_v12_with(LAMPAS, 0, 10).is_err());
-        assert!(run_cegis_v12_with(LAMPAS, 1, 0).is_err());
-        let limited = run_cegis_v12_with(LAMPAS, 3, 5).unwrap();
+        assert!(run_cegis_v12_with(725, 0, 10).is_err());
+        assert!(run_cegis_v12_with(725, 1, 0).is_err());
+        let limited = run_cegis_v12_with(725, 3, 5).unwrap();
         assert!(limited.generations.iter().any(|g| g.budget_exhausted));
         assert_eq!(limited.total_generated, 15);
         assert!(limited.total_barrier_breaking <= 15);
