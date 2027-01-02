@@ -1,4 +1,4 @@
-//! Arithmetic-operator grammar and separator-driven CEGIS expansion (#725 Slice 5).
+//! Arithmetic-operator grammar and separator-driven CEGIS expansion (LAMPAS Slice 5).
 //!
 //! The mask projection is the same 3×3 nine-cell bookkeeping used by Slice 2's
 //! symbolic dictionary.  A separator certificate `y` from a failed dictionary
@@ -506,7 +506,7 @@ pub fn expand_dictionary_from_separator(
 
 // ---------------------------------------------------------------------------
 // v1.1 dynamic operator grammar, canonical AST normalization, integer-ring
-// evaluation and Vaughan / Heath-Brown identity rediscovery (#725 Round 4).
+// evaluation and Vaughan / Heath-Brown identity rediscovery (LAMPAS Round 4).
 // ---------------------------------------------------------------------------
 
 /// The six parameterized dynamic operator constructors added in engine v1.1.

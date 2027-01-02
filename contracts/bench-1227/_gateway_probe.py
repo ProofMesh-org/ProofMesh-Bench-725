@@ -1,4 +1,4 @@
-"""Built-in cross-platform monitoring probe for ProofMesh 725 gateway."""
+"""Built-in cross-platform monitoring probe for LAMPAS gateway."""
 
 from __future__ import annotations
 

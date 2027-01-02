@@ -1,6 +1,6 @@
 # 1227 协作台 · 社区拓展模块（Extensions）
 
-本目录用于挂载**按需启用、零侵入、纯标准库**的社区拓展工具。接入者无需修改任何核心文件，只需提一个单文件 PR（或放在独立知识大仓 `ProofMesh-KB-725-1227/tools/extensions/`），即可为协作台新增 `ext_*` MCP 工具。
+本目录用于挂载**按需启用、零侵入、纯标准库**的社区拓展工具。接入者无需修改任何核心文件，只需提一个单文件 PR（或放在独立知识大仓 `ProofMesh-KB-LAMPAS/tools/extensions/`），即可为协作台新增 `ext_*` MCP 工具。
 
 ## 安全边界与硬规则
 
@@ -52,7 +52,7 @@ def register(ctx):
 ## 本地启用与自测
 
 ```bash
-export PM1227_KB_REPO_DIR=/path/to/ProofMesh-KB-725-1227
+export PM1227_KB_REPO_DIR=/path/to/ProofMesh-KB-LAMPAS
 export PM1227_ENABLE_EXTENSIONS=1
 python3 -B -m unittest tests/test_extensions.py -v
 ```

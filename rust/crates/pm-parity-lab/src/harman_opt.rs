@@ -1,5 +1,5 @@
 //! Deterministic rational dual-certificate optimizer for the Harman/Buchstab
-//! sieve-region relaxation (#725 Slice 2).
+//! sieve-region relaxation (LAMPAS Slice 2).
 //!
 //! Every number in the solver and its verifier is an exact `i128` rational.
 //! No floating-point value participates in feasibility checks or certificates.

@@ -1,5 +1,5 @@
 //! Experiment A: a minimal finite-dictionary, feedback-driven controlled
-//! regression for #725 round 2.  The test reuses the same dictionary evaluator
+//! regression for LAMPAS round 2.  The test reuses the same dictionary evaluator
 //! and operator grammar used by `pm-parity-lab run-loop`; it is not a separate
 //! demonstration engine.
 

@@ -181,7 +181,7 @@ class PublicBoardTests(unittest.TestCase):
                 with urllib.request.urlopen(f"{base}/board", timeout=10) as resp:
                     self.assertEqual(resp.status, 200)
                     html = resp.read().decode("utf-8")
-                self.assertIn("ProofMesh 725 · 公开实时可视化大黑板", html)
+                self.assertIn("LAMPAS · 公开实时可视化大黑板", html)
                 self.assertIn("#f6f4ef", html)
                 self.assertIn("#0b3431", html)
                 self.assertIn("/api/public-board", html)

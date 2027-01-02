@@ -683,7 +683,7 @@ class _BountyMixin:
             note_line = f"\n- **本轮修剪备注**：{note.strip()}" if note.strip() else ""
 
             md = (
-                "# ProofMesh 725-1227 · 科研大黑板（置顶一页总览）\n\n"
+                "# LAMPAS · 科研大黑板（置顶一页总览）\n\n"
                 "> 只保留核心状态、活跃路线、悬赏缺口与死路墓碑；详情一律通过 GitHub 索引链接按需读取。\n\n"
                 f"- **独立知识大仓**：[{self.github_url}]({self.github_url})\n"
                 f"- **正式卡片数**：`{total_cards}`（待复核草稿：`{draft_cnt}`，状态分布：`{json.dumps(counts, ensure_ascii=False)}`）\n"

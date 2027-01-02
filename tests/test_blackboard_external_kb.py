@@ -1,4 +1,4 @@
-"""独立知识大仓（ProofMesh-KB-725-1227）与大黑板 MCP 工具单测。"""
+"""独立知识大仓（ProofMesh-KB-LAMPAS）与大黑板 MCP 工具单测。"""
 
 from __future__ import annotations
 
@@ -66,14 +66,14 @@ def _init_fake_kb_repo(base: Path) -> Path:
                         "name": "Tool A",
                         "category": "verification",
                         "status": "active",
-                        "repo_url": "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227/tree/main/tools/a",
+                        "repo_url": "https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS/tree/main/tools/a",
                     },
                     {
                         "id": "tool-b",
                         "name": "Tool B",
                         "category": "retrieval",
                         "status": "active",
-                        "repo_url": "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227/tree/main/tools/b",
+                        "repo_url": "https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS/tree/main/tools/b",
                     },
                 ],
             },
@@ -86,7 +86,7 @@ def _init_fake_kb_repo(base: Path) -> Path:
 
 class BlackboardExternalKbTests(unittest.TestCase):
     def test_overview_claim_post_curate_and_tools_via_mcp(self) -> None:
-        gh = "https://github.com/ProofMesh-org/ProofMesh-KB-725-1227"
+        gh = "https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS"
         with tempfile.TemporaryDirectory() as td:
             repo = _init_fake_kb_repo(Path(td) / "kb_repo")
             bb = BlackboardStore(repo, github_repo_url=gh)

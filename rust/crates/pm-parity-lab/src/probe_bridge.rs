@@ -1,4 +1,4 @@
-//! Real numeric bridge from the `probes` engine to `loop_runner` (#725 Slice 7).
+//! Real numeric bridge from the `probes` engine to `loop_runner` (LAMPAS Slice 7).
 //!
 //! Slice 6 exposed experiment B as an engine baseline only: `probes::run_probe`
 //! produced `ProbeReport` rows while `loop_runner::run_loop` consumed abstract
@@ -55,7 +55,7 @@ pub const CALIBRATION_INJECTED_SIGNAL: f64 = 0.25;
 pub const SELECTION_RULE: &str = "frozen before holdout: exclude parity_blind and zero-support candidates; rank eligible candidates by mean normalized_advantage over the six search rows (N in {10000,10002,10004,100000,100002,100004}, residues 0,2,4 mod 6 at both scales), then search_pass_count, then search_mean_difference, then candidate id lexicographically; the rank-1 candidate is the winner and its config_sha256 is frozen before any holdout table is built";
 pub const THRESHOLD_RULE: &str = "row threshold = 5*sqrt(1/candidate_atom_count + 1/control_atom_count), where atoms with zero weight are excluded from counts and masses; normalized_advantage = signed_difference/threshold; pass = signed_difference > threshold; means are 0.0 when mass is zero with support_nonzero=false";
 pub const HOLDOUT_VERDICT_RULE: &str = "candidate_positive iff every one of the nine frozen holdout rows has signed_difference > threshold and every endpoint-stripped difference (r=1 and r=N-3 removed) is positive; otherwise no_holdout_improvement when the holdout mean difference is <= 0 or <= the frozen search mean difference, else negative_finding; parity_blind kernels are reported as parity_blind and are never eligible for selection";
-/// Character-support alignment policy for reflection kernels (#725 R6-1).
+/// Character-support alignment policy for reflection kernels (LAMPAS R6-1).
 ///
 /// For a character reflection kernel `chi_q(N + shift - k)` the candidate
 /// weight and the matched rough control are both restricted to the atoms
@@ -1071,7 +1071,7 @@ fn evaluate_row_modes(
                 let candidate_weight = spec.weight.weight(tables, k);
                 let control_weight = spec.control.weight(tables, k, z);
                 if let Some(modulus) = character_modulus {
-                    // #725 R6-1: align the character support of the
+                    // LAMPAS R6-1: align the character support of the
                     // candidate and its matched rough control.  Atoms with
                     // q | k or q | r are outside the character support on
                     // both sides and must not enter either mean.
@@ -2229,12 +2229,12 @@ pub fn write_json_artifacts(
 }
 
 // ---------------------------------------------------------------------------
-// Experiment C (#725 Round 5): dynamic-grammar candidate grid, frozen
+// Experiment C (LAMPAS Round 5): dynamic-grammar candidate grid, frozen
 // six-point holdout with Liouville-reversal / endpoint / small-prime controls
 // and one large-scale champion check.
 // ---------------------------------------------------------------------------
 
-/// Experiment C engine version.  1.2.1 (#725 R6-1) aligns the candidate and
+/// Experiment C engine version.  1.2.1 (LAMPAS R6-1) aligns the candidate and
 /// rough-control character supports modulo the reflection kernel conductor.
 pub const EXPERIMENT_C_ENGINE_VERSION: &str = "1.2.1";
 /// Stage 1 search split (mod 6 fully covered, two scales).
@@ -2972,7 +2972,7 @@ pub fn run_experiment_c(
             total_holdout_rows += row_count;
             total_holdout_pass_rows += pass_count;
             total_holdout_controls_rows += controls_count;
-            // #725 R6-1: character-support alignment audit for this candidate.
+            // LAMPAS R6-1: character-support alignment audit for this candidate.
             let symmetric_rows = rows_json
                 .iter()
                 .filter(|row| {
@@ -3370,7 +3370,7 @@ pub fn run_experiment_c(
             Json::String(sha256_hex(manifest.as_bytes())),
         ),
     ]);
-    // ---- character-support diagnostics (#725 R6-1) ----
+    // ---- character-support diagnostics (LAMPAS R6-1) ----
     let mut rows_checked = 0usize;
     let mut rows_symmetric = 0usize;
     let mut character_rows_checked = 0usize;

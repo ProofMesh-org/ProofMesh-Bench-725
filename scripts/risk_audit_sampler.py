@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""ProofMesh 725 安全风险抽样扫库脚本（纯标准库，零第三方依赖）。
+"""LAMPAS 安全风险抽样扫库脚本（纯标准库，零第三方依赖）。
 
 用法示例：
   # 离线本地扫库
-  python3 scripts/risk_audit_sampler.py --kb-repo ../ProofMesh-KB-725-1227 --once --sample-size 10 --out-md audit.md
+  python3 scripts/risk_audit_sampler.py --kb-repo ../ProofMesh-KB-LAMPAS --once --sample-size 10 --out-md audit.md
   # 在线调用 HQ 网关定期抽样扫库
   python3 scripts/risk_audit_sampler.py --base-url https://bb.example.org --hq-token <HQ_TOKEN> --interval 3600 --out-json audit.jsonl
 """
@@ -47,7 +47,7 @@ def _fetch_remote_audit(base_url: str, hq_token: str, *, sample_size: int, seed:
 def render_markdown(report: dict[str, Any]) -> str:
     tc = report.get("tier_counts") or {}
     lines = [
-        f"# ProofMesh 725 安全风险抽样扫库报告",
+        f"# LAMPAS 安全风险抽样扫库报告",
         "",
         f"- **扫描时间**：`{report.get('scanned_at', '-')}`",
         f"- **正式卡片总数**：`{report.get('total_formal_cards', 0)}`",
@@ -82,7 +82,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="ProofMesh 725 安全风险抽样扫库工具")
+    parser = argparse.ArgumentParser(description="LAMPAS 安全风险抽样扫库工具")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--kb-repo", default="", help="离线模式：本地知识仓目录")
     src.add_argument("--base-url", default="", help="在线模式：HQ 网关地址")
