@@ -27,6 +27,7 @@ _BRIDGE = str(Path(__file__).resolve().parents[1] / "pm-bridge")
 if _BRIDGE not in sys.path:
     sys.path.insert(0, _BRIDGE)
 
+from _blackboard_common import _cross_platform_lock
 from client import PMBridgeClient, file_lock, sync_directory
 from local_contract import AXIOMS
 
@@ -129,7 +130,7 @@ class ResearchHandoff(_HandoffPayload):
         if "verified" in (doc["trust_state"], doc["verification_status"]):
             raise ValueError("verified 必须经过受信 Host 和独立内核核验")
         root = Path(kb_v3_root)
-        with _entry_lock(root, entry_id):
+        with _entry_lock(root, entry_id), _cross_platform_lock(root / DRAFTS_DIRNAME / ".drafts.lock"):
             prior = _existing_entry(root, entry_id)
             if prior and (prior.parent.name == DRAFTS_DIRNAME or "pm_delivery_receipt" in _read(prior)):
                 raise ValueError("禁止覆盖已有草稿或 PM 晋级记录")
@@ -231,23 +232,25 @@ def check_pm_draft(
 
 
 def _commit_review_locked(root: Path, entry_id: str, doc: dict[str, Any], draft: dict[str, Any]) -> Path:
-    path = root / DRAFTS_DIRNAME / f"{entry_id}.json"
-    if _canonical_json_bytes(_read(path)) != _canonical_json_bytes(draft):
-        raise ValueError("复核期间草稿发生变化，拒绝晋级")
-    doc["review"]["reviewed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if doc["trust_state"] == "draft":
-        _write(path, doc)
-        return path
-    if doc["category"] not in KB_CATEGORIES or _existing_entry(root, entry_id) != path:
-        raise ValueError("禁止覆盖已晋级的记录")
-    target = root / doc["category"] / path.name
-    # The promoted JSON itself is the durable recovery record. Both PM receipts
-    # are saved atomically before removing the draft or attempting /knowledge.
-    _write(target, doc)
-    if _canonical_json_bytes(_read(path)) == _canonical_json_bytes(draft):
-        path.unlink()
-        sync_directory(path.parent)
-    return target
+    # Publish under the same lock as Git sync, after Lean and Host calls.
+    with _cross_platform_lock(root / DRAFTS_DIRNAME / ".drafts.lock"):
+        path = root / DRAFTS_DIRNAME / f"{entry_id}.json"
+        if _canonical_json_bytes(_read(path)) != _canonical_json_bytes(draft):
+            raise ValueError("复核期间草稿发生变化，拒绝晋级")
+        doc["review"]["reviewed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if doc["trust_state"] == "draft":
+            _write(path, doc)
+            return path
+        if doc["category"] not in KB_CATEGORIES or _existing_entry(root, entry_id) != path:
+            raise ValueError("禁止覆盖已晋级的记录")
+        target = root / doc["category"] / path.name
+        # The promoted JSON itself is the durable recovery record. Both PM receipts
+        # are saved atomically before removing the draft or attempting /knowledge.
+        _write(target, doc)
+        if _canonical_json_bytes(_read(path)) == _canonical_json_bytes(draft):
+            path.unlink()
+            sync_directory(path.parent)
+        return target
 
 
 def promote_draft_to_kb_v3(
