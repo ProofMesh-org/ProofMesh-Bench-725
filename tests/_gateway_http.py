@@ -335,11 +335,11 @@ class GatewayTelemetryCases:
         original = gw.writer_lock
 
         class ObservedLock:
-            def __enter__(self):
+            def acquire(self, **kwargs):
                 entered.set()
-                original.acquire()
+                return original.acquire(**kwargs)
 
-            def __exit__(self, *exc):
+            def release(self):
                 original.release()
 
         gw.writer_lock = ObservedLock()
