@@ -2,7 +2,7 @@
 """1227 科研大黑板 + 工具库注册表契约（纯标准库，零第三方依赖）。
 
 定位：
-- 与独立科研知识大仓（如 `ProofMesh-org/ProofMesh-KB-725-1227`）解耦挂载；
+- 与独立科研知识大仓（如 `ProofMesh-org/ProofMesh-KB-LAMPAS`）解耦挂载；
 - 大黑板置顶视图 **只返回核心摘要、状态分布、开放悬赏、死路墓碑与精确 GitHub 索引链接**，
   避免 10–50 个 Agent 并发协作时的上下文爆炸；
 - 所有新投递卡片强制写入 `kb/v3/_drafts/`（`draft` 门卫状态），未经非作者复核或 Lean 4.36.0
@@ -68,9 +68,11 @@ def resolve_kb_repo_dir(repo_root: Path | None = None) -> Path | None:
         ext = repo_root / "external_kb"
         if ext.is_dir():
             return ext
-        sibling = repo_root.parent / "ProofMesh-KB-725-1227"
-        if sibling.is_dir():
-            return sibling
+        # Existing checkouts retain their local directory name after a GitHub rename.
+        for name in ("ProofMesh-KB-LAMPAS", "ProofMesh-KB-725-1227"):
+            sibling = repo_root.parent / name
+            if sibling.is_dir():
+                return sibling
     return None
 
 

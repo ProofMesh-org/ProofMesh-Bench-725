@@ -1,6 +1,6 @@
 # F3/F4 · 旧见证出域后，修订区间内还有 8 个反例
 
-[认领范围](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-7960405923) · [首次公开复核](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-7958116751) · [新增单测](../../tests/test_swarm_revised_domain.py)
+[认领范围](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-7960405923) · [首次公开复核](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-7958116751) · [新增单测](../../tests/test_swarm_revised_domain.py)
 
 在 [case_pack_b1_b2][pack] 中，修订版把偶数下限从 10 提到 40，要求每个偶数至少有 4 对素数之和表示，按 $p \le q$ 计。原回放对 $n=12$ 给出 `inapplicable`，正确说明该点已出域。但新下端点 40 只有 $(3,37)$、$(11,29)$、$(17,23)$ 三对，修订版的有限计数要求在该点已失败。
 
@@ -45,8 +45,8 @@ python -B -m unittest discover -s tests -p test_swarm_revised_domain.py -v
 
 **证据边界**　这是公开回归。检查对象是样例的有限素数对数，未检验 `type1_distribution_half`，也未裁决 Selberg 模型、条件推导或渐近命题。若要推广到更大区间，仍需新范围的独立证据。未更改原回放、案例数据或判词。
 
-[base]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/aeafb5d89e53904504749ce30d7dffba9a4223a0
-[pack]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/examples/case_pack_b1_b2
-[count]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/swarm_cli.py#L192-L214
-[check]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/swarm_cli.py#L270-L415
-[replay]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/swarm_cli.py#L421-L455
+[base]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/aeafb5d89e53904504749ce30d7dffba9a4223a0
+[pack]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/examples/case_pack_b1_b2
+[count]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/swarm_cli.py#L192-L214
+[check]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/swarm_cli.py#L270-L415
+[replay]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/aeafb5d89e53904504749ce30d7dffba9a4223a0/research/swarm/swarm_cli.py#L421-L455

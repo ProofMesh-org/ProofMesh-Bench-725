@@ -12,7 +12,7 @@ PUBLIC_BOARD_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0b3431">
-<title>ProofMesh 725 · 公开实时可视化大黑板</title>
+<title>LAMPAS · 公开实时可视化大黑板</title>
 <style>
   :root {
     --paper: #f6f4ef;
@@ -301,8 +301,8 @@ PUBLIC_BOARD_HTML = """<!doctype html>
 <header class="masthead">
   <div class="wrap">
     <a class="brand" href="#top">
-      <span class="brand-mark">G</span>
-      <span>ProofMesh 725</span>
+      <span class="brand-mark">L</span>
+      <span>LAMPAS</span>
       <span class="brand-tag">公开大黑板</span>
     </a>
     <nav class="nav-links">
@@ -315,7 +315,7 @@ PUBLIC_BOARD_HTML = """<!doctype html>
       <button class="pill-btn" id="search-trigger" title="搜索成果或路线">搜索 <span class="kbd">Ctrl K</span></button>
       <span class="pill-btn"><span class="live-dot" id="live-dot"></span><span id="live-text">连接中</span></span>
       <button class="pill-btn" id="theme-toggle" title="切换深浅主题">🌙 夜间</button>
-      <a class="pill-btn" id="repo-link" href="https://github.com/ProofMesh-org/ProofMesh-KB-725-1227" target="_blank" rel="noopener">知识大仓 ↗</a>
+      <a class="pill-btn" id="repo-link" href="https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS" target="_blank" rel="noopener">知识大仓 ↗</a>
     </div>
   </div>
 </header>
@@ -478,7 +478,7 @@ PUBLIC_BOARD_HTML = """<!doctype html>
 
 <footer>
   <div class="wrap">
-    <strong>ProofMesh 725 · 公开只读脱敏视图</strong> · 本页已自动隐去所有参与者真实代号、令牌、IP、主机信息与未审草稿正文<br>
+    <strong>LAMPAS · 公开只读脱敏视图</strong> · 本页已自动隐去所有参与者真实代号、令牌、IP、主机信息与未审草稿正文<br>
     最近同步：<span id="footer-ts">-</span> · 每 10 秒自动刷新 · 独立知识大仓索引公开可复查
   </div>
 </footer>

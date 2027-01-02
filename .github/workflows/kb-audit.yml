@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ProofMesh-org/ProofMesh-KB-725-1227
+          repository: ProofMesh-org/ProofMesh-KB-LAMPAS
           ref: main
           path: external_kb
           persist-credentials: false

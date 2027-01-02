@@ -1,6 +1,6 @@
 # F2 · 揭示前的有限见证评审材料
 
-关联 [#11 的认领](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-7997326009)。基线为 [dev@dfa9ed8 的公开案例](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/swarm/examples/case_pack_b1_b2)。修订版的 `statement` 写明旧见证不适用，消融版提示旧反例应复现，见证的 `note` 给了解法和计数。即使删去作者和文件名，直接转发这些文本也会泄漏判词。
+关联 [#11 的认领](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-7997326009)。基线为 [dev@dfa9ed8 的公开案例](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/tree/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/swarm/examples/case_pack_b1_b2)。修订版的 `statement` 写明旧见证不适用，消融版提示旧反例应复现，见证的 `note` 给了解法和计数。即使删去作者和文件名，直接转发这些文本也会泄漏判词。
 
 [review_packet.py](../../research/swarm/review_packet.py) 从结构重建一份只含单点问题的 `review.json`。原材料、版本关联、封存值及命令输出留在保管端。**本例已公开，只能作公开复核。**
 

@@ -1,4 +1,4 @@
-//! Engine v1.2 five-class anti-cheat calibration suite (#725 Round 5).
+//! Engine v1.2 five-class anti-cheat calibration suite (LAMPAS Round 5).
 //!
 //! Five adversarial fixtures exercise the failure modes that historically
 //! produced false positives in parity-sieve screening:

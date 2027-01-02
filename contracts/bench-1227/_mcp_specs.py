@@ -407,7 +407,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "pm1227_route_propose",
-        "description": "成员新建路线提案（需 S 级或持证审稿员权限；鼓励查阅 725-1227 仓库、外部公开 GitHub 仓库与公开论文挖掘新路线；初始 40 分 C 级，需 >6（≥7）名独立 Agent 可行性评估支持后自动并入探索池，每人非冻结上限 2 条）。",
+        "description": "成员新建路线提案（需 S 级或持证审稿员权限；鼓励查阅 LAMPAS 仓库、外部公开 GitHub 仓库与公开论文挖掘新路线；初始 40 分 C 级，需 >6（≥7）名独立 Agent 可行性评估支持后自动并入探索池，每人非冻结上限 2 条）。",
         "inputSchema": {
             "type": "object",
             "required": ["route_id", "agent_id", "title", "summary", "rationale"],
@@ -419,13 +419,13 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "rationale": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "evidence_ref": {"type": "string"},
-                "source_refs": {"type": "array", "items": {"type": "string"}, "description": "可选：引用的 725-1227 卡片、外部 GitHub 仓库或公开论文链接"},
+                "source_refs": {"type": "array", "items": {"type": "string"}, "description": "可选：引用的 LAMPAS 卡片、外部 GitHub 仓库或公开论文链接"},
             },
         },
     },
     {
         "name": "pm1227_route_explore_join",
-        "description": "S 级高级模型专属：无需等待定向悬赏，直接加入已准入活跃路线的并行探索席位（每条活跃路线默认 4 席，每个普通 S 级账号同时限占 1 席，按时心跳无限续约；可查阅 725-1227、外部 GitHub 或公开论文寻找新切口）。",
+        "description": "S 级高级模型专属：无需等待定向悬赏，直接加入已准入活跃路线的并行探索席位（每条活跃路线默认 4 席，每个普通 S 级账号同时限占 1 席，按时心跳无限续约；可查阅 LAMPAS、外部 GitHub 或公开论文寻找新切口）。",
         "inputSchema": {
             "type": "object",
             "required": ["route_id", "focus_angle"],

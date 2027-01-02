@@ -1,4 +1,4 @@
-//! Integration tests for engine-v1.2 Experiment C (#725 Round 5).
+//! Integration tests for engine-v1.2 Experiment C (LAMPAS Round 5).
 //!
 //! The full-scale test runs the real CLI (`run-experiment-c`) with the frozen
 //! experimental specification: 756 deduplicated dynamic-grammar candidates,
@@ -135,7 +135,7 @@ fn verify_row_arithmetic(row: &Json, split: &str, expected_n: u32) {
     );
     assert!(integer(stripped, "endpoint_candidate_atoms_removed") >= 0);
     assert!(integer(stripped, "endpoint_control_atoms_removed") >= 0);
-    // #725 R6-1: character-support alignment audit is carried by every row.
+    // LAMPAS R6-1: character-support alignment audit is carried by every row.
     assert!(boolean(row, "modulus_support_symmetry_ok"));
     let character_modulus = row.get("character_modulus").and_then(Json::as_i64);
     let candidate_support: Vec<i64> = array(row, "candidate_character_support")
@@ -216,7 +216,7 @@ fn verify_experiment_c_report(raw: &Json, full_scale: bool) {
     assert!(!boolean(raw, "calibration_mode"));
     assert_eq!(string(raw, "engine_source_sha256").len(), 64);
 
-    // ---- character-support diagnostics (#725 R6-1) ----
+    // ---- character-support diagnostics (LAMPAS R6-1) ----
     let diagnostics = raw.get("diagnostics").unwrap();
     assert!(boolean(diagnostics, "modulus_support_symmetry_ok"));
     assert!(string(diagnostics, "character_support_policy").contains("gcd(k, q) = 1"));
@@ -948,7 +948,7 @@ fn experiment_c_cli_rejects_bad_arguments() {
     }
 }
 
-/// #725 R6-1 regression: the old Experiment C champion
+/// LAMPAS R6-1 regression: the old Experiment C champion
 /// `expc-4ce75be1224dda86` (weight `one`, control `rough_odd_unit_1/4`,
 /// kernel `chi5(r)` with shift 2) produced signed differences of `-0.25` at
 /// `N = 5,000,000 / 10,000,000` and `+0.25` elsewhere, because the rough

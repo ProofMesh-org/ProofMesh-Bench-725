@@ -1,5 +1,5 @@
 //! Exact rational analytic-inequality rule library and bounded derivation
-//! search with bottleneck identification (#725 Slice 6).
+//! search with bottleneck identification (LAMPAS Slice 6).
 
 use crate::harman_opt::Rational;
 use crate::json::Json;
