@@ -1,4 +1,4 @@
-//! Reflected-prime diagnostic and target-leaf budget gap reports (#725 Slice 2).
+//! Reflected-prime diagnostic and target-leaf budget gap reports (LAMPAS Slice 2).
 //!
 //! The finite scan evaluates `∑_{p<N} log(p) λ(N+shift-p)` and shifted
 //! correlations.  The report keeps the shift regime explicit and explains why

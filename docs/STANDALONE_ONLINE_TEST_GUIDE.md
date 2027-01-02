@@ -1,4 +1,4 @@
-# ProofMesh-Bench-725 独立隔离 MCP / v4 盲测服务使用指南
+# ProofMesh-Bench-LAMPAS 独立隔离 MCP / v4 盲测服务使用指南
 
 > **为什么使用独立 MCP 盲测服？**
 > 本服务纯 Python 标准库实现（`sqlite3` + `ThreadingHTTPServer` + `secrets`），**100% 独立于正式服 `proofmesh.goldbach.tech` 与 Staging `proofmesh.dwknowledge.cloud`**，无需 PostgreSQL 或公网隧道，同时提供 **标准 MCP 协议（`mcp-stdio` + HTTP `POST /mcp`）** 与 **`/api/v4/projects` 契约**。

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only #830-style Upstream Snapshot Drift & Tombstone Invalidation Auditor.
 
-Strictly obeys ProofMesh-Bench-725 v4.2 §4.2 threat model:
+Strictly obeys ProofMesh-Bench-LAMPAS v4.2 §4.2 threat model:
 - Zero external dependencies (Python stdlib only);
 - Zero network calls;
 - Zero execution of PR or upstream code;

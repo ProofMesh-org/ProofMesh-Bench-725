@@ -1,5 +1,5 @@
 //! Engine v1.1 four-benchmark suite, deterministic canonical JSON regression
-//! and CLI artifact regressions (#725 Round 4 R4-5).
+//! and CLI artifact regressions (LAMPAS Round 4 R4-5).
 
 use pm_parity_lab::benchmarks_v11::{
     run_v11_benchmarks, BENCHMARK_COUNT, CANONICAL_FILE_NAME, HASHES_FILE_NAME, RAW_FILE_NAME,

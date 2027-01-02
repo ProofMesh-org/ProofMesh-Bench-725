@@ -1,5 +1,5 @@
 //! Six-representation equivalence search and known-answer Lichtman benchmark
-//! (#725 Slice 5).
+//! (LAMPAS Slice 5).
 
 use crate::json::Json;
 use crate::provenance::contains_local_path;
@@ -809,7 +809,7 @@ pub fn representation_graph_json() -> Json {
 }
 
 // ---------------------------------------------------------------------------
-// Engine v1.2 (#725 Round 5): CEGIS high-priority six-representation pairing.
+// Engine v1.2 (LAMPAS Round 5): CEGIS high-priority six-representation pairing.
 // ---------------------------------------------------------------------------
 
 /// Number of unordered pairs of the six representations: C(6, 2) = 15.

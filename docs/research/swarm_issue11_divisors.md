@@ -2,7 +2,7 @@
 
 固定 $n=146$。在下面的有限模型中，仅给 $C_1,\ldots,C_{14}$ 无法确定目标 $P$。**预先固定两项额外计数时，恰有两种最小方案**，即 $\{15,21\}$ 和 $\{15,49\}$。允许先读基础计数再决定补测哪一项，最坏情况下仍需两项。后一结论只涉及项数。
 
-这是为 [#11](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-7999643814) 构造的公开反例。用 [dev 固定版检查器](https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/front2/cegis_barrier.py#L405) 的等式模式重放，保留失败与成功两类证书。材料公开，仅作有限回归，待独立复核。
+这是为 [#11](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-7999643814) 构造的公开反例。用 [dev 固定版检查器](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/front2/cegis_barrier.py#L405) 的等式模式重放，保留失败与成功两类证书。材料公开，仅作有限回归，待独立复核。
 
 ## 候选和信息边界
 

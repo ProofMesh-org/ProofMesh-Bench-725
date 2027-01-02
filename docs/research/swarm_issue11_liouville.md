@@ -46,5 +46,5 @@ python -B -X utf8 -m unittest discover -s tests -p "test_swarm_liouville_points.
 
 [单测](../../tests/test_swarm_liouville_points.py) 固定精确结果，用历史标签单独测试差异分类，允许原检查器将来纠正判词。本次未改原检查器或自动裁决流程。结论仅限这里的有限谓词，不外推至渐近命题，不计入盲测。
 
-[claim]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-7998798086
-[f3]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/swarm/swarm_cli.py#L360-L364
+[claim]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-7998798086
+[f3]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/swarm/swarm_cli.py#L360-L364

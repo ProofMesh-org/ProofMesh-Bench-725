@@ -1,4 +1,4 @@
-//! Engine v1.2: obstruction-driven CEGIS separation loop (#725 Round 5).
+//! Engine v1.2: obstruction-driven CEGIS separation loop (LAMPAS Round 5).
 //!
 //! The v1.1 symbolic dictionary lives inside a strict hyperplane obstruction:
 //! an exact integer separator `y` (unique up to scale) satisfies

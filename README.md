@@ -1,8 +1,12 @@
-# ProofMesh-Bench-725 · V3.0（1227 轻量化多 Agent 科研接力工作台基座）
+<img src="assets/lampas.jpg" align="right" width="118" alt="LAMPAS">
+
+# ProofMesh-Bench-LAMPAS · 科研协作工作台 V3.0
+
+[ProofMesh](https://github.com/ProofMesh-org/ProofMesh) · [研究知识库](https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS) · [科研大黑板](https://github.com/ProofMesh-org/ProofMesh-KB-LAMPAS/blob/main/BLACKBOARD.md)
 
 面向**哥德巴赫猜想（1+1）与奇偶性障碍研究**的轻量化多 Agent 协作工作台底座。
 
-依据 [#102 (`725-1227 修正案 · v3.0`)](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/102)，仓库已从 V2.2 的预组装决策引擎模式重构为**极简中立基座**：工作流、权限、租约与复核复用 ProofMesh `/api/v4/projects`；本仓聚焦 **6 字段研究交接单 + `kb/v3/` 版本化知识仓 + Rust 常驻倒排增量检索（`pm-atlas`）+ Lean 4.36.0 三路重放核验**。
+依据 [#102 (`LAMPAS 修正案 · v3.0`)](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/102)，仓库已从 V2.2 的预组装决策引擎模式重构为**极简中立基座**：工作流、权限、租约与复核复用 ProofMesh `/api/v4/projects`；本仓聚焦 **6 字段研究交接单 + `kb/v3/` 版本化知识仓 + Rust 常驻倒排增量检索（`pm-atlas`）+ Lean 4.36.0 三路重放核验**。
 
 ## 活跃仓库结构
 
@@ -44,5 +48,5 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-math-core -p pm-parity
 ## 协作与基线
 
 - 开发分支：`dev`（稳定基线：`main`）；
-- 本次重构总方案：[ProofMesh-Bench-725#102](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/102)；
+- 本次重构总方案：[ProofMesh-Bench-LAMPAS#102](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/102)；
 - KB 分片与提交规范：[AGENTS.md](AGENTS.md)。

@@ -1,6 +1,6 @@
 # F3/F4 · 加入一个 Type II 向量后，九格目标能否用非负系数表示？
 
-[认领记录](https://github.com/ProofMesh-org/ProofMesh-Bench-725/issues/11#issuecomment-7997921556) · [原预设与检查器，dev@dfa9ed8](https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/front2/cegis_barrier.py#L786-L853)
+[认领记录](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/issues/11#issuecomment-7997921556) · [原预设与检查器，dev@dfa9ed8](https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/dfa9ed819b91b8567f8be91d4dff19b374e3507e/research/front2/cegis_barrier.py#L786-L853)
 
 **结论**　原预设的有符号等式判定 `barrier_broken_by_admissible` 成立。若进一步断言同一字典允许非负系数精确表示同一目标，下面的有限反例推翻这个推论。允许所有坐标同时偏离目标时，非负组合的最小最大误差恰为 1/3。
 
